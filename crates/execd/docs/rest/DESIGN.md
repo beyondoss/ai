@@ -135,7 +135,11 @@ Response shapes (exact; tests assert these and nothing looser):
   can be read but not entered is `permission_denied`, not empty. The walk reads at most
   200,000 entries, as search's: then `truncated_by: "scan"`.
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
-  by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
+  by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`;
+  a match line whose match is further on is cut around it, below).
+  `skipped_unreadable` (absent when none) counts the files and folders below `path` that could not be read, so an empty
+  answer never passes for "not there". One that vanished mid-search is not counted; a `path` that cannot be read is the
+  error.
   `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
   **Bounded scan (F5):** one search reads at most 256 MiB of file content and reads at most 200,000 directory entries (counts, not
   time: the same tree ends at the same place on every host). Fixed, not a parameter: the caller narrows `path` or `glob`.
@@ -160,8 +164,9 @@ Response shapes (exact; tests assert these and nothing looser):
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
 - **Paths and sizes**: `path` in a stat or `PUT` answer echoes the request's `path` as written. A directory's `size` is
   `st_size`. Search `path` is relative to the requested directory (as list), or the path as requested when the root is a file.
-  Search `text` is `fs.rs` `clip`'s output exactly (500 characters plus its `… [truncated]` suffix), so agents see that a line
-  was cut, as ShellFs shows them today.
+  Search `text` over 500 characters is cut to 500, so agents see that a line was cut: the first 500 plus
+  `… [truncated]` (`fs.rs` `clip`), or, on a match line whose first match starts past character 250, the 500 around that
+  match as `… TEXT … [truncated; columns A-B of N]` (no `…` after TEXT when it ends the line), as ShellFs shows them.
 - **Query errors**: missing `q`, bad regex or bad glob → `400 invalid_query`; a malformed number (`depth`, `limit`, `before`,
   `after`, `offset`, `max`) → `400 invalid_request`. A `limit` above its max (10000) or below 1 → `400 invalid_request`, its
   `message` naming the bound. It is never clamped silently: as with Stripe's `limit`, the agent learns the ceiling once instead of

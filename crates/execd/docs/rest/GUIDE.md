@@ -750,7 +750,9 @@ c "$H/v1/files/search?path=.&q=hello&before=0&after=1"
 
 `q` is a regex. Other parameters: `literal`, `ignore_case`, `glob` (`!x` excludes), `before`, `after`, `limit` (default 100),
 `ignore` (`false` searches ignored files and `.git` too).
-Lines are 1-based and clipped at 500 characters. A bad regex:
+Lines are 1-based. A line over 500 characters is cut to 500 and ends `… [truncated]`; a match further along than that is
+shown with the text around it: `… TEXT … [truncated; columns A-B of N]`. `skipped_unreadable` is there when files or folders
+below `path` could not be read, and says how many. A bad regex:
 
 ```
 HTTP/1.1 400 Bad Request

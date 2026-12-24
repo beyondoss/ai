@@ -783,7 +783,7 @@ export interface components {
                 path: string;
                 /** @description 1-based. */
                 line: number;
-                /** @description Clipped at 500 characters plus a `… [truncated]` suffix. */
+                /** @description A line over 500 characters is cut to 500 of them. The first 500 are followed by `… [truncated]`; a match line whose first match starts past character 250 of them gives the characters around that match instead, as `… TEXT … [truncated; columns A-B of N]` (no `…` after TEXT when it ends the line). */
                 text: string;
                 /** @description False for a context line. */
                 is_match: boolean;
@@ -795,6 +795,8 @@ export interface components {
              * @enum {string}
              */
             truncated_by?: "limit" | "scan";
+            /** @description Files and folders below `path` that could not be read and so were not searched (no permission, or an I/O error); absent when none. One that vanished during the search is not counted. */
+            skipped_unreadable?: number;
         };
         /** @description The RPC envelope. Unknown members are ignored (unlike `/v1`). */
         RpcRequest: {

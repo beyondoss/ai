@@ -41,21 +41,16 @@ export { Files } from "./files.js";
 export type {
   DirEntry,
   EtagStat,
-  FilesOptions,
   Listing,
   ListOptions,
   ReadOptions,
+  SearchMatch,
+  SearchQuery,
+  SearchResult,
   Stat,
   Truncation,
   WriteOptions,
 } from "./files.js";
-
-export type {
-  SearchEngine,
-  SearchHit,
-  SearchQuery,
-  SearchResult,
-} from "./search.js";
 
 export { Job, PtyJob, signalName } from "./job.js";
 export type {

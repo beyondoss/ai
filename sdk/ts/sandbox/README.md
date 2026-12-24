@@ -18,9 +18,9 @@ const { exitCode, stdoutText } = await sb.exec("uname", ["-sr"]); // argv, not a
 await sb.files.write("/work/hello.txt", "hello\n"); // atomic, keeps the file's mode
 console.log(await sb.files.readText("/work/hello.txt"));
 
-const { hits } = await sb.files.search({
+const { matches } = await sb.files.search({
   pattern: "hel+o",
-  root: "/work",
+  path: "/work",
   before: 1,
   after: 1,
 });
@@ -32,7 +32,7 @@ const dev = await sb.jobs.start("npm", ["run", "dev"]); // survives this process
 
 **Proven, not claimed.** The package's tests run every call against a real `execd`, and it ships a conformance driver
 (`dist/driver.mjs`) for the shared scenarios of [`sdk/conformance`](../../conformance/README.md). Files are execd's `/v1`
-routes; only `mkdir` and `search` are commands. The types of every `/v1` request and answer are generated from execd's OpenAPI
+routes; only `mkdir` is a command. The types of every `/v1` request and answer are generated from execd's OpenAPI
 document (`mise run generate:ts-types`).
 
 ## Three layers, each usable alone
@@ -46,7 +46,7 @@ Transport  run, stream, jobs, files                    replace it with ssh, dock
 1. **Transport** is the whole interface a sandbox needs:
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
    `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal), and optionally
-   `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` and `search` is `not_offered`.
+   `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` is `not_offered`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
    a `401`, retrying that request once. That is the only retry the package makes. It never follows a
    redirect: that would replay the command, and your headers, at another address.
@@ -73,7 +73,7 @@ as text in one place (`text()` in `src/bytes.ts`).
 
 ### Files
 
-Paths are absolute, or relative to execd's root. Each call but `search` is one request; a refusal is a typed error with
+Paths are absolute, or relative to execd's root. Each call is one request; a refusal is a typed error with
 execd's `code`.
 
 | call                                                        | notes                                                                                                                                                       |
@@ -84,7 +84,7 @@ execd's `code`.
 | `delete(path, { recursive })`                               | the path itself, never a link's target; a non-empty directory needs `recursive` (`directory_not_empty`); a path ending in `.` or `..` is refused            |
 | `mkdir(path)`                                               | `mkdir -p`, the one command: execd has no route for it                                                                                                      |
 | `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy }`                                        |
-| `search({ pattern, root, literal, ignoreCase, glob, ... })` | a command: `rg`, else GNU or busybox `grep`, whose regex and ignore rules differ; `{ hits, truncated, note }`                                               |
+| `search({ pattern, path, literal, ignoreCase, glob, ... })` | execd's one engine; skips ignored files unless `ignore: false`; `{ matches, truncated, truncatedBy, skippedUnreadable }`                                    |
 
 A read or list gives up after 120 s of silence; a write or upload after 600 s.
 
@@ -344,7 +344,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 ## Bring your own transport
 
 `Transport` is the seam. A `Pick<Transport, "run" | "files">` is enough for `new Files(transport)`: without `files` only
-`mkdir` and `search` work. Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero
+`mkdir` works. Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero
 is a result.
 
 ## Write your own helper

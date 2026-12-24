@@ -7,11 +7,10 @@ import {
   NotOfferedError,
   SandboxError,
 } from "./errors.js";
-import { Searcher } from "./search-run.js";
-import type { SearchEngine, SearchQuery, SearchResult } from "./search.js";
 import type {
   FileRoutes,
   ListQuery,
+  SearchRouteQuery,
   Transport,
   WriteCondition,
 } from "./transport.js";
@@ -54,11 +53,6 @@ export interface ListOptions {
   ignore?: boolean | undefined;
 }
 
-export interface FilesOptions {
-  /** Search with this engine instead of the one the probe finds. */
-  searchEngine?: SearchEngine | undefined;
-}
-
 /** Whether an answer was cut short, and by what. */
 export type Truncation =
   | { truncated: false }
@@ -72,22 +66,52 @@ export type DirEntry = Schemas["FileList"]["entries"][number];
 
 export type Listing = Truncation & { entries: DirEntry[] };
 
+export interface SearchQuery {
+  /** A regex (Rust `regex` syntax), or plain text with `literal`. */
+  pattern: string;
+  /** The directory, or the one file, to search. */
+  path: string;
+  literal?: boolean | undefined;
+  ignoreCase?: boolean | undefined;
+  /** Search files (at any depth) matching this; `!x` excludes. */
+  glob?: string | undefined;
+  /** Lines of context before and after each match, at most 100. */
+  before?: number | undefined;
+  after?: number | undefined;
+  /** Matching lines, 1 to 10000; default 100. Context lines do not count. */
+  limit?: number | undefined;
+  /** `false`: search what `.gitignore` names, and `.git`, too. Default `true`. */
+  ignore?: boolean | undefined;
+}
+
+/** A matching line, or (`isMatch: false`) a line of its context. */
+export interface SearchMatch {
+  /** Relative to the directory searched; `path` as given when it is a file. */
+  path: string;
+  /** 1-based. */
+  line: number;
+  /** A line over 500 characters is cut to 500, around its match, and says so. */
+  text: string;
+  isMatch: boolean;
+}
+
+/** The matches, sorted by path and line. */
+export type SearchResult = Truncation & {
+  matches: SearchMatch[];
+  /** Files and folders that could not be read, so were not searched. */
+  skippedUnreadable: number;
+};
+
 /**
  * Layer 2: files over any {@link Transport}. Every call is a `/v1/files` route (`transport.files`) but
- * {@link Files.mkdir}, which execd has no route for, and {@link Files.search}, which are commands. Paths are absolute, or relative to
+ * {@link Files.mkdir}, which execd has no route for and is a command. Paths are absolute, or relative to
  * execd's root.
  */
 export class Files {
   readonly transport: Pick<Transport, "run" | "files">;
 
-  private readonly searcher: Searcher;
-
-  constructor(
-    transport: Pick<Transport, "run" | "files">,
-    options: FilesOptions = {},
-  ) {
+  constructor(transport: Pick<Transport, "run" | "files">) {
     this.transport = transport;
-    this.searcher = new Searcher(transport, options.searchEngine);
   }
 
   private routes(): FileRoutes {
@@ -225,11 +249,22 @@ export class Files {
   }
 
   /**
-   * Search file contents with `rg`, GNU `grep` or busybox `grep`, whichever the sandbox has, as commands: the
-   * engines differ (`.gitignore`, regex dialect).
+   * Search file contents, in execd: every sandbox gives the same answer. Binary files are skipped, and so
+   * are ignored files and `.git` unless `ignore` is `false`. A bad pattern or glob is `InvalidQueryError`.
    */
-  search(query: SearchQuery): Promise<SearchResult> {
-    return this.searcher.search(query);
+  async search(query: SearchQuery): Promise<SearchResult> {
+    const { pattern, path, glob } = query;
+    const q: SearchRouteQuery = { path, q: pattern };
+    if (glob !== undefined) q.glob = glob;
+    if (query.literal === true) q.literal = true;
+    if (query.ignoreCase === true) q.ignore_case = true;
+    if (query.before !== undefined) {
+      q.before = count("before", query.before, 0);
+    }
+    if (query.after !== undefined) q.after = count("after", query.after, 0);
+    if (query.limit !== undefined) q.limit = count("limit", query.limit, 0);
+    if (query.ignore === false) q.ignore = false;
+    return this.routes().search(q);
   }
 }
 

@@ -505,6 +505,7 @@ dependencies = [
  "beyond-test-support",
  "bytes",
  "getrandom 0.3.4",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "hegeltest",

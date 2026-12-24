@@ -21,6 +21,8 @@
  * 12. `upload` onto a file is `archive_conflict`; the contract says `not_a_directory`.
  * 13. `download` of a tree holding an unreadable file ends as a cut transfer (`protocol`); the contract says
  *    `permission_denied`.
+ * 14. `search` is not offered, so its cells are not in the matrix: `Files.search` is execd's one engine, and the
+ *    contract's cells need the sandbox's own (grep dialects and ignore rules, `rg`'s CRLF handling).
  */
 import type { Transfer } from "./bulk.js";
 import { utf8 } from "./bytes.js";
@@ -36,7 +38,9 @@ import {
 } from "./errors.js";
 import type { Stat } from "./files.js";
 import type { Sandbox } from "./sandbox.js";
-import type { SearchEngine } from "./search.js";
+
+/** The contract's search engines. The adapter only reports one: it offers no `search` (difference 14). */
+type SearchEngine = "rg" | "grep" | "busybox-grep";
 
 /** Probe results to force (`CONFORMANCE_CAPS`), so one sandbox can walk every rung. */
 export interface Caps {

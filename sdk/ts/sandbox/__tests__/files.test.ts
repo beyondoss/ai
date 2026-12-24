@@ -143,35 +143,40 @@ d("files over /v1", () => {
     );
   });
 
-  it("searches as a command, with context, limits and its errors", async () => {
-    // One engine whatever the machine has: `rg` 13 words a missing root in a way the shared classifier reads
-    // as a skipped path.
-    const sb = await Sandbox.connect({
-      url: execd!.url,
-      token: execd!.token,
-      files: { searchEngine: "grep" },
-    });
+  it("searches in execd, with context, limits, what it skipped and its errors", async () => {
+    const sb = await connect();
     const dir = scratch();
     mkdirSync(`${dir}/.git`);
     writeFileSync(`${dir}/.gitignore`, "*.log\n");
     writeFileSync(`${dir}/.git/x`, "needle\n");
+    writeFileSync(`${dir}/b.log`, "needle\n");
     writeFileSync(`${dir}/a.ts`, "one\nneedle here\nthree\nNEEDLE\n");
-    const q = { pattern: "needle", root: dir };
-    expect(await sb.files.search({ ...q, after: 1 })).toEqual({
+    writeFileSync(`${dir}/secret`, "needle\n", { mode: 0o000 });
+    const q = { pattern: "needle", path: dir };
+    expect(await sb.files.search({ ...q, before: 1, after: 1 })).toEqual({
       truncated: false,
-      note: null,
-      hits: [
-        { path: `${dir}/a.ts`, line: 2, text: "needle here", isMatch: true },
-        { path: `${dir}/a.ts`, line: 3, text: "three", isMatch: false },
+      skippedUnreadable: 1,
+      matches: [
+        { path: "a.ts", line: 1, text: "one", isMatch: false },
+        { path: "a.ts", line: 2, text: "needle here", isMatch: true },
+        { path: "a.ts", line: 3, text: "three", isMatch: false },
       ],
     });
     expect(
-      (await sb.files.search({ ...q, ignoreCase: true, limit: 1 })).truncated,
-    ).toBe(true);
+      await sb.files.search({ ...q, ignoreCase: true, limit: 1 }),
+    ).toMatchObject({ truncated: true, truncatedBy: "limit" });
+    const paths = async (options: object) =>
+      (await sb.files.search({ ...q, ...options })).matches.map((m) => m.path);
+    expect(await paths({ ignore: false })).toEqual([".git/x", "a.ts", "b.log"]);
+    expect(await paths({ glob: "!*.ts" })).toEqual([]);
+    expect(await paths({ pattern: "need.e", literal: true })).toEqual([]);
     expect(await code(sb.files.search({ ...q, pattern: "(" }))).toBe(
       "invalid_query",
     );
-    await expect(sb.files.search({ ...q, root: `${dir}/none` })).rejects
+    expect(await code(sb.files.search({ ...q, limit: 0 }))).toBe(
+      "invalid_request",
+    );
+    await expect(sb.files.search({ ...q, path: `${dir}/none` })).rejects
       .toMatchObject({ kind: "not_found" });
   });
 

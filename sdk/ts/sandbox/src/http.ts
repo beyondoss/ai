@@ -15,7 +15,14 @@ import {
   withAnswer,
   withStatus,
 } from "./errors.js";
-import type { DirEntry, EtagStat, Listing, Stat, Truncation } from "./files.js";
+import type {
+  DirEntry,
+  EtagStat,
+  Listing,
+  SearchResult,
+  Stat,
+  Truncation,
+} from "./files.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
@@ -44,6 +51,7 @@ import {
   type ReqOptions,
   type RunOptions,
   type RunResult,
+  type SearchRouteQuery,
   silenceMs,
   type StdinWritten,
   type StreamOptions,
@@ -846,6 +854,28 @@ class HttpFiles implements FileRoutes {
       return entry;
     });
     return { entries, ...this.truncation(v) };
+  }
+
+  async search(query: SearchRouteQuery): Promise<SearchResult> {
+    const v: Unchecked<Schemas["FileSearch"]> = await this.answer(
+      `search ${query.path}`,
+      target("/v1/files/search", query),
+      { method: "GET", deadlineMs: FILE_TIMEOUT_MS },
+    );
+    const matches = this.arrayOf(v.matches, (m) => {
+      const x: Unchecked<Schemas["FileSearch"]["matches"][number]> = m;
+      const { path, line, text: content, is_match: isMatch } = x;
+      if (
+        typeof path !== "string" || typeof line !== "number"
+        || typeof content !== "string" || typeof isMatch !== "boolean"
+      ) throw this.malformed("a match");
+      return { path, line, text: content, isMatch };
+    });
+    const { skipped_unreadable: skipped = 0 } = v;
+    if (typeof skipped !== "number") {
+      throw this.malformed("`skipped_unreadable`");
+    }
+    return { matches, skippedUnreadable: skipped, ...this.truncation(v) };
   }
 
   async uploadArchive(

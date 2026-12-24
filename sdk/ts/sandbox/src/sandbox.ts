@@ -2,7 +2,6 @@ import { download, upload } from "./bulk.js";
 import type { Transfer } from "./bulk.js";
 import { text, utf8 } from "./bytes.js";
 import { Files } from "./files.js";
-import type { FilesOptions } from "./files.js";
 import { HttpTransport } from "./http.js";
 import type { HttpTransportOptions } from "./http.js";
 import { Jobs } from "./jobs.js";
@@ -40,7 +39,6 @@ export interface ExecOptions extends Omit<RunOptions, "stdin"> {
 export type ConnectOptions =
   & (HttpTransportOptions | { transport: Transport })
   & {
-    files?: FilesOptions;
     /** The scope of `sb.jobs` (1 to 64 characters of `[0-9a-z-]`). Default `"default"`. */
     scope?: string;
   };
@@ -58,12 +56,11 @@ export class Sandbox {
   constructor(
     transport: Transport,
     options: {
-      files?: FilesOptions | undefined;
       scope?: string | undefined;
     } = {},
   ) {
     this.transport = transport;
-    this.files = new Files(transport, options.files);
+    this.files = new Files(transport);
     this.jobs = new Jobs(transport, options.scope);
   }
 
@@ -82,7 +79,6 @@ export class Sandbox {
       transport = http;
     }
     return new Sandbox(transport, {
-      files: options.files,
       scope: options.scope,
     });
   }

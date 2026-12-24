@@ -2,10 +2,10 @@
  * Layer 1: raw exec behind a small interface a user can replace (ssh, docker exec, a vendor SDK, a
  * test double). The HTTP implementation ({@link HttpTransport}) is the default, not the definition.
  * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else: files go
- * through {@link Transport.files}; `mkdir` and `search` are commands.
+ * through {@link Transport.files}; `mkdir` is a command.
  */
 
-import type { EtagStat, Listing, Stat } from "./files.js";
+import type { EtagStat, Listing, SearchResult, Stat } from "./files.js";
 import type { Operations, Schemas } from "./v1.js";
 
 /** Options of one exec call. */
@@ -444,6 +444,9 @@ export interface JobOps {
 /** The query of `GET /v1/files/list`. */
 export type ListQuery = Operations["listFiles"]["parameters"]["query"];
 
+/** The query of `GET /v1/files/search`. */
+export type SearchRouteQuery = Operations["searchFiles"]["parameters"]["query"];
+
 /** The conditions of a `PUT /v1/files`. */
 export type WriteCondition = NonNullable<
   Operations["writeFile"]["parameters"]["header"]
@@ -476,6 +479,9 @@ export interface FileRoutes {
 
   /** `GET /v1/files/list`. */
   list(query: ListQuery): Promise<Listing>;
+
+  /** `GET /v1/files/search`. */
+  search(query: SearchRouteQuery): Promise<SearchResult>;
 
   /**
    * `PUT /v1/files/archive`: a tar, merged into the directory `path`, all of it or none. `body` gives the tar's

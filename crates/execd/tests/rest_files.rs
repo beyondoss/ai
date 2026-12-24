@@ -1739,9 +1739,11 @@ fn hits(a: &Answer) -> Vec<Hit> {
     let v = a.json();
     // `truncated_by` is there exactly when the answer is cut.
     let cut = v["truncated"].as_bool().expect("truncated is a boolean");
+    // `skipped_unreadable` is there only when something was skipped.
+    let skipped = v.get("skipped_unreadable").is_some_and(|n| n != 0);
     assert_eq!(
         v.as_object().expect("an object").len(),
-        if cut { 3 } else { 2 },
+        2 + usize::from(cut) + usize::from(skipped),
         "members of {v}"
     );
     assert_eq!(v.get("truncated_by").is_some(), cut, "{v}");
@@ -1969,6 +1971,66 @@ async fn search_returns_context_lines() {
         .filter(|l| !l.starts_with("--"))
         .count();
     assert_eq!(n, got.len());
+}
+
+/// row: 24
+#[tokio::test]
+async fn search_says_how_much_it_could_not_read() {
+    let fx = Fx::new();
+    assert_ne!(
+        std::fs::metadata(&fx.work).unwrap().uid(),
+        0,
+        "this test must not run as root"
+    );
+    std::fs::create_dir_all(fx.p("s/shut")).unwrap();
+    std::fs::write(fx.p("s/ok.txt"), "needle\n").unwrap();
+    std::fs::write(fx.p("s/secret.txt"), "needle\n").unwrap();
+    std::fs::write(fx.p("s/shut/in.txt"), "needle\n").unwrap();
+    let mode = |name: &str, m| {
+        std::fs::set_permissions(fx.p(name), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode("s/secret.txt", 0o000);
+    mode("s/shut", 0o000);
+    let search = |path: String| {
+        let fx = &fx;
+        async move {
+            fx.get("/v1/files/search", &[("path", &path), ("q", "needle")], &[])
+                .await
+        }
+    };
+    let a = search(fx.rel("s")).await;
+    let root_file = search(fx.rel("s/secret.txt")).await;
+    let root_dir = search(fx.rel("s/shut")).await;
+    mode("s/shut", 0o755);
+    let paths: Vec<String> = hits(&a).into_iter().map(|h| h.path).collect();
+    assert_eq!(paths, ["ok.txt"]);
+    assert_eq!(a.json()["skipped_unreadable"], 2, "one file, one folder");
+    // What was asked for is not skipped: it is the error.
+    is_err(&root_file, 403, "permission_denied");
+    is_err(&root_dir, 403, "permission_denied");
+}
+
+/// row: 24
+#[tokio::test]
+async fn search_cuts_a_long_line_around_its_match() {
+    let fx = Fx::new();
+    let line = format!("{}needle{}", "é".repeat(600), "y".repeat(600));
+    std::fs::write(fx.p("long.txt"), format!("{line}\r\n")).unwrap();
+    let a = fx
+        .get(
+            "/v1/files/search",
+            &[("path", &fx.rel("long.txt")), ("q", "need.e")],
+            &[],
+        )
+        .await;
+    assert_eq!(
+        hits(&a)[0].text,
+        format!(
+            "… {}needle{} … [truncated; columns 351-850 of 1206]",
+            "é".repeat(250),
+            "y".repeat(244)
+        )
+    );
 }
 
 /// row: 24
