@@ -15,7 +15,6 @@ describe("the scripts are the spec's appendix", () => {
   const appendix = spec.slice(spec.indexOf("## 7. Appendix: the scripts"));
   const names: Array<keyof typeof scripts> = [
     "STAT_SCRIPT",
-    "READ_SCRIPT",
     "WRITE_STDIN_SCRIPT",
     "REMOVE_TEMP_SCRIPT",
     "GIT_SCRIPT",

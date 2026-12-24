@@ -31,27 +31,30 @@ const dev = await sb.jobs.start("npm", ["run", "dev"]); // survives this process
 ```
 
 **Proven, not claimed.** The package ships a conformance driver (`dist/driver.mjs`) that runs the shared scenarios of
-[`sdk/conformance`](../../conformance/README.md) against a real `execd`, the same ones the Rust client runs. Every file helper
-runs the byte-for-byte script of [FILES-OVER-EXEC.md](../../conformance/FILES-OVER-EXEC.md), so it works on busybox as on Debian.
+[`sdk/conformance`](../../conformance/README.md) against a real `execd`, the same ones the Rust client runs. Reading and deleting
+use execd's `/v1/files`; every other file helper runs the byte-for-byte script of
+[FILES-OVER-EXEC.md](../../conformance/FILES-OVER-EXEC.md), so it works on busybox as on Debian. The types of every `/v1`
+request and answer are generated from execd's OpenAPI document (`mise run generate:ts-types`).
 
 ## Three layers, each usable alone
 
 ```text
 Sandbox    exec, stream, files, jobs, transport        one object over any transport
-Files, Jobs                                            built on Transport.run and nothing else
-Transport  run, stream, jobs                           raw exec; replace it with ssh, docker exec, a vendor SDK, a test double
+Files, Jobs                                            built on the Transport and nothing else
+Transport  run, stream, jobs, files                    replace it with ssh, docker exec, a vendor SDK, a test double
 ```
 
 1. **Transport** is the whole interface a sandbox needs:
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
-   `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal). One protocol, no versions: every endpoint is `execd`.
+   `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal), and optionally
+   `files` (`read`, `delete`). Every endpoint is `execd`; reading and deleting files need one that serves `/v1/files`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
    a `401`, retrying that request once. That is the only retry the package makes. It never follows a
    redirect: that would replay the command, and your headers, at another address.
 2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything but the transport, so a helper
    you write has the same powers. `Files` looks at the sandbox once, in ONE `sh -c` round trip on the first operation that
-   needs it (`read`, `list`, `search` — a write needs nothing and never probes): `rg` or GNU `grep` or busybox `grep`;
-   `find -printf`; whether `dd`/`base64` can read windows. A listing without `-printf` takes two `find` passes. Writes
+   needs it (`list`, `search` — reads and writes never probe): `rg` or GNU `grep` or busybox `grep`;
+   `find -printf`. A listing without `-printf` takes two `find` passes. Writes
    always send their content on stdin. `Sandbox.connect` runs that probe up front so a bad URL or token fails there.
 3. **`Sandbox`** composes both and always exposes raw exec (`sb.exec`, `sb.stream`, `sb.transport`) and
    `sb.capabilities()` (the same probe). `new Sandbox(transport)` skips the probe for tests and BYO transports.
@@ -81,14 +84,15 @@ as text in one place (`text()` in `src/bytes.ts`).
 | call                                                        | notes                                                                                                                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `stat(path)`                                                | `null` if absent; follows symlinks; `mtime` in whole epoch seconds                                                                                         |
-| `read(path, { offset, max })`                               | windows of 96 KiB; a missing file is `not_found`, never an empty file                                                                                      |
+| `read(path, { offset, max })`                               | one `GET /v1/files`; a missing file is `not_found`, never an empty file; a FIFO or device is refused                                                       |
+| `readStream(path, { offset, max })`                         | the same, in chunks as they arrive; nothing holds the file                                                                                                 |
 | `write(path, bytes \| string)`                              | temp file beside the target, `mv -f`; keeps mode; writes through symlinks; refuses a directory                                                             |
 | `writeIfUnchanged(path, data, expectedMtime)`               | `null` means "must not exist"; `conflict` otherwise. Two round trips, not a lock                                                                           |
 | `delete(path, { recursive })`                               | a file, link or directory; a directory with entries needs `recursive`, else `conflict` (code `directory_not_empty`); a missing path is `not_found`         |
 | `mkdir(path)`, `list(path, { includeHidden, limit })`       | `mkdir -p`; entries `{ name, kind, size }`                                                                                                                 |
 | `search({ pattern, root, literal, ignoreCase, glob, ... })` | context, limits, long-line windows; `capabilities().searchEngine` says which engine ran, and the engines differ in regex dialect and `.gitignore` handling |
 
-Each command a file operation runs has a limit of its own, 120 s.
+Each command a file operation runs has a limit of its own, 120 s; a read or delete over `/v1` gives up after 120 s of silence.
 
 ### Time limits
 
@@ -351,11 +355,11 @@ const overSsh: Pick<Transport, "run"> = {
     return { exitCode: code, stdout: out, stderr: err };
   },
 };
-const files = new Files(overSsh); // `Files` needs only `run`; `Sandbox` and `Jobs` also need `stream` and `jobs`
+const files = new Files(overSsh); // every file helper but `read` and `delete`, which need `files`; `Jobs` needs `jobs`
 ```
 
 Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero is a result.
-`__tests__/local-transport.test.ts` runs the whole of `Files` over a transport that spawns processes on the local
+`__tests__/local-transport.test.ts` runs the command helpers of `Files` over a transport that spawns processes on the local
 machine, with no HTTP.
 
 ## Write your own helper

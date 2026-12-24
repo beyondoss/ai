@@ -1,4 +1,4 @@
-import { concat, fromBase64, text, utf8 } from "./bytes.js";
+import { concat, text, utf8 } from "./bytes.js";
 import {
   classifyFailure,
   ConflictError,
@@ -7,6 +7,7 @@ import {
   IoError,
   NotADirectoryError,
   NotFoundError,
+  NotOfferedError,
   SandboxError,
   TimeoutError,
   withAnswer,
@@ -16,7 +17,6 @@ import {
   DELETE_SCRIPT,
   DIRS_SCRIPT,
   GIT_SCRIPT,
-  READ_SCRIPT,
   REMOVE_TEMP_SCRIPT,
   STAT_SCRIPT,
   WRITE_STDIN_SCRIPT,
@@ -35,10 +35,8 @@ import {
   withDefaults,
 } from "./search.js";
 import type { SearchEngine, SearchQuery, SearchResult } from "./search.js";
-import type { RunResult, Transport } from "./transport.js";
+import type { FileRoutes, RunResult, Transport } from "./transport.js";
 
-/** Bytes per `read` command: 96 KiB, which is exactly 128 KiB of base64. */
-export const READ_CHUNK = 96 * 1024;
 /** Per-command timeout of helpers. */
 export const COMMAND_TIMEOUT_MS = 120_000;
 /** Timeout of the environment probe. */
@@ -130,16 +128,19 @@ async function randomHex64(): Promise<string> {
 }
 
 /**
- * Layer 2: files and search over ANY {@link Transport}. Built on `transport.run` and nothing else,
- * following FILES-OVER-EXEC.md. The sandbox is probed once (one round trip), on the first call.
+ * Layer 2: files and search over ANY {@link Transport}. Reading and deleting are `transport.files`; the rest is
+ * commands over `transport.run`, following FILES-OVER-EXEC.md, probing the sandbox once on the first that needs it.
  */
 export class Files {
-  readonly transport: Pick<Transport, "run">;
+  readonly transport: Pick<Transport, "run" | "files">;
   private readonly overrides: CapabilityOverrides;
   private caps: Promise<Capabilities> | undefined;
   private readonly gitRoots = new Map<string, boolean>();
 
-  constructor(transport: Pick<Transport, "run">, options: FilesOptions = {}) {
+  constructor(
+    transport: Pick<Transport, "run" | "files">,
+    options: FilesOptions = {},
+  ) {
     this.transport = transport;
     this.overrides = options.overrides ?? {};
   }
@@ -216,6 +217,13 @@ export class Files {
     });
   }
 
+  private routes(): FileRoutes {
+    if (!this.transport.files) {
+      throw new NotOfferedError("this transport has no file routes");
+    }
+    return this.transport.files;
+  }
+
   // ---- stat ----------------------------------------------------------------------------------
 
   /**
@@ -246,42 +254,26 @@ export class Files {
   // ---- read ----------------------------------------------------------------------------------
 
   /**
-   * Read `max` bytes (default: to the end) from `offset`, one command per 96 KiB window. A symlink
-   * is followed. Refuse `other` kinds yourself with {@link Files.stat}: `dd` on a FIFO with no
-   * writer blocks until the command's timeout.
+   * Read `max` bytes (default: to the end) from `offset`. A symlink is followed; a directory, FIFO or device is
+   * refused. Holds the whole answer: use {@link Files.readStream} for a large one.
    */
   async read(path: string, options: ReadOptions = {}): Promise<Uint8Array> {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of this.readStream(path, options)) {
+      chunks.push(chunk);
+    }
+    const [first] = chunks;
+    return chunks.length === 1 && first ? first : concat(chunks);
+  }
+
+  /** {@link Files.read} in chunks as they arrive, one request: nothing holds the file. */
+  async *readStream(
+    path: string,
+    options: ReadOptions = {},
+  ): AsyncGenerator<Uint8Array> {
     const offset = count("offset", options.offset, 0);
     const max = count("max", options.max, Infinity);
-    const caps = await this.capabilities();
-    if (!caps.readWindow) {
-      throw new IoError(
-        `read ${path}: this target's dd or base64 does not support iflag=skip_bytes,count_bytes / -w0, so files cannot be read`,
-      );
-    }
-    let out: Uint8Array[] = [];
-    let got = 0;
-    for (;;) {
-      const want = Math.min(max - got, READ_CHUNK);
-      const r = await this.exec(
-        "sh",
-        sh(READ_SCRIPT, [path, String(offset + got), String(want)]),
-      );
-      if (r.exitCode !== 0) {
-        throw classifyFailure(`read ${path}`, text(r.stderr));
-      }
-      const chunk = fromBase64(text(r.stdout).trim());
-      if (!chunk) {
-        throw new IoError(
-          `read ${path}: the command's output is not base64`,
-        );
-      }
-      const short = chunk.length < want;
-      if (out.length === 0 && (short || want === max)) return chunk;
-      out.push(chunk);
-      got += chunk.length;
-      if (short || got >= max) return concat(out);
-    }
+    yield* this.routes().read(path, { offset, max });
   }
 
   /** {@link Files.read} the whole file as UTF-8 text. */
@@ -365,9 +357,14 @@ export class Files {
     if (path === "") {
       throw new InvalidRequestError("`path` must not be empty");
     }
+    const recursive = options.recursive === true;
+    // `/v1` acts on `link/` and walks `dir/..`, both of which the script refuses (or `rm` does): keep it for those.
+    if (!/(\/|(^|\/)\.\.?)$/.test(path)) {
+      return this.routes().delete(path, recursive);
+    }
     const r = await this.transport.run(
       "sh",
-      sh(DELETE_SCRIPT, [path, options.recursive === true ? "r" : ""]),
+      sh(DELETE_SCRIPT, [path, recursive ? "r" : ""]),
       { timeoutMs: COMMAND_TIMEOUT_MS },
     );
     if (r.exitCode === 0) return;

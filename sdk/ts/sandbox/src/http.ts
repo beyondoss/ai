@@ -20,6 +20,7 @@ import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
 import {
+  type FileRoutes,
   type Frame,
   HEARTBEAT_MAX_S,
   HEARTBEAT_MIN_S,
@@ -46,6 +47,7 @@ import {
   type Survivor,
   type Transport,
 } from "./transport.js";
+import { fileError, type Operations, target } from "./v1.js";
 
 /** The response cap: a larger one-shot answer fails with `too_large` (the command ran). */
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -61,6 +63,8 @@ const MAX_LINE = 1024 * 1024;
 /** The most a timer can hold. */
 const MAX_TIMER_MS = 2_147_483_647;
 const JOB_OP_TIMEOUT_MS = 30_000;
+/** The most a file route may stay silent: before its answer, and between chunks of it. */
+const FILE_TIMEOUT_MS = 120_000;
 /** Room for the JSON around two base64 strings. */
 const ENVELOPE_SLACK = 4096;
 
@@ -88,6 +92,8 @@ export interface HttpTransportOptions {
 
 interface Exchange {
   res: Response;
+  /** The answer began: stop the deadline and leave the body to whoever reads it. */
+  answered(): void;
   /** Release the exchange: stop the deadline and, unless the body is done, abandon it. */
   close(): void;
   /** What this exchange's deadline was, for the error that reports it. */
@@ -113,10 +119,25 @@ interface Body {
   heartbeatSeconds?: number | undefined;
 }
 
+/** One HTTP request of this client. */
+export interface Request {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: string | undefined;
+  headers?: Record<string, string> | undefined;
+  /** The whole exchange's limit; absent: none. */
+  deadlineMs?: number | undefined;
+  /** What the deadline was, for the error that reports it. */
+  overdue?: string | undefined;
+  signal?: AbortSignal | undefined;
+  /** Sent as `Keepalive-Ping-Interval`. */
+  heartbeatSeconds?: number | undefined;
+}
+
 /** The default transport: the exec protocol over HTTP `POST`. */
 export class HttpTransport implements Transport {
   readonly url: string;
   readonly jobs: JobOps;
+  readonly files: FileRoutes;
   private readonly tokenSource: string | (() => Promise<string>) | undefined;
   private tokenValue: string | undefined;
   private readonly headers: Record<string, string>;
@@ -137,6 +158,7 @@ export class HttpTransport implements Transport {
     this.grace = options.deadlineGraceMs ?? DEADLINE_GRACE_MS;
     this.fetchFn = options.fetch ?? ((...a) => globalThis.fetch(...a));
     this.jobs = new HttpJobs(this);
+    this.files = new HttpFiles(this);
   }
 
   // ---- layer 1: one-shot ---------------------------------------------------------------------
@@ -299,27 +321,14 @@ export class HttpTransport implements Transport {
       ? undefined
       : `no answer within timeoutMs ${body.timeoutMs} ms plus ${this.grace} ms grace`;
 
-    let refreshed = false;
-    for (;;) {
-      const ex = await this.send(
-        this.url,
-        json,
-        deadline,
-        refreshed,
-        signal,
-        body.heartbeatSeconds,
-        overdue,
-      );
-      if (
-        ex.res.ok || ex.res.status !== 401
-        || typeof this.tokenSource !== "function"
-        || refreshed
-      ) {
-        return ex;
-      }
-      ex.close();
-      refreshed = true;
-    }
+    return this.request(this.url, {
+      method: "POST",
+      body: json,
+      deadlineMs: deadline,
+      signal,
+      heartbeatSeconds: body.heartbeatSeconds,
+      overdue,
+    });
   }
 
   /** POST one request. Resolves once the status is known to be a success. */
@@ -381,13 +390,12 @@ export class HttpTransport implements Transport {
     const url = new URL(path, this.url);
     const own = new URL(this.url).searchParams;
     for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
-    const deadline = options.follow ? undefined : LOGS_DEADLINE_MS;
-    const body = options.body ?? null;
-    let ex = await this.send(url.href, body, deadline, false, options.signal);
-    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
-      ex.close();
-      ex = await this.send(url.href, body, deadline, true, options.signal);
-    }
+    const ex = await this.request(url.href, {
+      method: options.body === undefined ? "GET" : "POST",
+      body: options.body,
+      deadlineMs: options.follow ? undefined : LOGS_DEADLINE_MS,
+      signal: options.signal,
+    });
     const { status, ok } = ex.res;
     const opened = { status, retryAfterS: retryAfterOf(ex.res), detail: "" };
     if (ok && options.follow) {
@@ -417,15 +425,36 @@ export class HttpTransport implements Transport {
     }
   }
 
+  /** One request, with the one `401` token refresh: the only retry this client makes. */
+  private async request(url: string, r: Request): Promise<Exchange> {
+    let ex = await this.send(url, r, false);
+    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
+      ex.close();
+      ex = await this.send(url, r, true);
+    }
+    return ex;
+  }
+
+  /** One request to a `/v1` route beside the exec URL, answered whatever its status. */
+  async call(path: string, r: Request): Promise<Exchange> {
+    const url = new URL(path, this.url);
+    for (const [k, v] of new URL(this.url).searchParams) {
+      url.searchParams.append(k, v);
+    }
+    return this.request(url.href, r);
+  }
+
   private async send(
     url: string,
-    json: string | null,
-    deadlineMs: number | undefined,
+    r: Request,
     refresh: boolean,
-    signal?: AbortSignal,
-    heartbeatSeconds?: number,
-    overdue: string = `no answer within ${deadlineMs} ms`,
   ): Promise<Exchange> {
+    const {
+      deadlineMs,
+      signal,
+      heartbeatSeconds,
+      overdue = `no answer within ${deadlineMs} ms`,
+    } = r;
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
     }
@@ -433,6 +462,7 @@ export class HttpTransport implements Transport {
     if (heartbeatSeconds !== undefined) {
       headers["keepalive-ping-interval"] = String(heartbeatSeconds);
     }
+    Object.assign(headers, r.headers);
     // Abort during token mint / header build never reaches the listener below: re-check.
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
@@ -459,9 +489,9 @@ export class HttpTransport implements Transport {
     };
     try {
       res = await this.fetchFn(url, {
-        method: json === null ? "GET" : "POST",
+        method: r.method,
         headers,
-        ...(json === null ? {} : { body: json }),
+        ...(r.body === undefined ? {} : { body: r.body }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
         redirect: "manual",
@@ -492,6 +522,7 @@ export class HttpTransport implements Transport {
       unbounded: deadlineMs === undefined,
       timedOut: () => timedOut,
       aborted: () => callerAborted,
+      answered: () => clearTimeout(timer),
       close: () => {
         detach();
         if (!ctl.signal.aborted) ctl.abort();
@@ -544,7 +575,7 @@ export class HttpTransport implements Transport {
   }
 
   /** One read, or {@link TransportError} after `silenceLimit` ms with nothing. */
-  private async readBeat(
+  async readBeat(
     reader: ReadableStreamDefaultReader<Uint8Array>,
     silenceLimit: number,
   ): Promise<ReadableStreamReadResult<Uint8Array>> {
@@ -572,7 +603,7 @@ export class HttpTransport implements Transport {
     }
   }
 
-  private bodyError(ex: Exchange, e: unknown): SandboxError {
+  bodyError(ex: Exchange, e: unknown): SandboxError {
     if (e instanceof SandboxError) return e;
     if (ex.timedOut()) {
       return new TimeoutError(
@@ -704,6 +735,93 @@ export class HttpTransport implements Transport {
       ex.close();
     }
   }
+}
+
+/** `GET` and `DELETE /v1/files`. */
+class HttpFiles implements FileRoutes {
+  private readonly t: HttpTransport;
+
+  constructor(t: HttpTransport) {
+    this.t = t;
+  }
+
+  async *read(
+    path: string,
+    { offset, max }: { offset: number; max: number },
+  ): AsyncGenerator<Uint8Array> {
+    const query: Operations["readFile"]["parameters"]["query"] = { path };
+    const headers: NonNullable<
+      Operations["readFile"]["parameters"]["header"]
+    > = {};
+    // Asking for no bytes still asks: a path that cannot be read says so.
+    const last = offset + Math.max(max, 1) - 1;
+    const ranged = offset > 0 || max !== Infinity;
+    if (ranged) {
+      headers.Range = `bytes=${offset}-${max === Infinity ? "" : last}`;
+    }
+    const ex = await this.t.call(target("/v1/files", query), {
+      method: "GET",
+      headers: asHeaders(headers),
+      deadlineMs: FILE_TIMEOUT_MS,
+    });
+    try {
+      const { status } = ex.res;
+      if (status === 416) return;
+      if (!ex.res.ok) throw await this.refusal(`read ${path}`, ex);
+      if (ranged && status !== 206) {
+        throw new ProtocolError(
+          `exec endpoint ${this.t.url} answered a range with ${status}`,
+        );
+      }
+      ex.answered();
+      const reader = ex.res.body?.getReader();
+      if (!reader || max === 0) return;
+      for (;;) {
+        // The limit runs only while a read is pending: a slow consumer is not a silent endpoint.
+        const next = await this.t.readBeat(reader, FILE_TIMEOUT_MS).catch(
+          (e: unknown) => {
+            throw this.t.bodyError(ex, e);
+          },
+        );
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      ex.close();
+    }
+  }
+
+  async delete(path: string, recursive: boolean): Promise<void> {
+    const query: Operations["deleteFile"]["parameters"]["query"] = { path };
+    if (recursive) query.recursive = true;
+    const ex = await this.t.call(target("/v1/files", query), {
+      method: "DELETE",
+      deadlineMs: FILE_TIMEOUT_MS,
+    });
+    try {
+      if (ex.res.status !== 204) {
+        throw await this.refusal(`delete ${path}`, ex);
+      }
+    } finally {
+      ex.close();
+    }
+  }
+
+  private async refusal(prefix: string, ex: Exchange): Promise<SandboxError> {
+    const { body } = await this.t.readCapped(ex);
+    return fileError(
+      prefix,
+      ex.res.status,
+      text(body),
+      retryAfterOf(ex.res),
+    );
+  }
+}
+
+/** A generated header object as `fetch` takes it. */
+function asHeaders(h: object): Record<string, string> {
+  const entries: [string, unknown][] = Object.entries(h);
+  return Object.fromEntries(entries.map(([k, v]) => [k, String(v)]));
 }
 
 /** Let the process exit while a deadline timer is pending (Node and Bun; a no-op elsewhere). */

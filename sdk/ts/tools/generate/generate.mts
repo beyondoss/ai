@@ -10,11 +10,16 @@ const out = join(root, "sdk/ts/sandbox/src/generated/execd.ts");
 
 // The parser takes a JSON string.
 const ast = await openapiTS(readFileSync(join(root, spec), "utf8"));
-const next = `// Generated from ${spec} by \`mise run generate:ts-types\`. Do not edit.\n\n${astToString(ast)}`;
+const next =
+  `// Generated from ${spec} by \`mise run generate:ts-types\`. Do not edit.\n\n${
+    astToString(ast)
+  }`;
 
 if (!process.argv.includes("--check")) {
   writeFileSync(out, next);
 } else if (readFileSync(out, "utf8") !== next) {
-  console.error(`sdk/ts/sandbox/src/generated/execd.ts is stale: run \`mise run generate:ts-types\``);
+  console.error(
+    `sdk/ts/sandbox/src/generated/execd.ts is stale: run \`mise run generate:ts-types\``,
+  );
   process.exit(1);
 }

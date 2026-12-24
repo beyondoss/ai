@@ -28,7 +28,6 @@ const out = {};
 for (
   const name of [
     "STAT_SCRIPT",
-    "READ_SCRIPT",
     "WRITE_STDIN_SCRIPT",
     "REMOVE_TEMP_SCRIPT",
     "GIT_SCRIPT",

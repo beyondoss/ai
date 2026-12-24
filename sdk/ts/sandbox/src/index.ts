@@ -5,6 +5,7 @@ export { DEFAULT_MAX_RESPONSE_BYTES, HttpTransport } from "./http.js";
 export type { HttpTransportOptions } from "./http.js";
 
 export type {
+  FileRoutes,
   Frame,
   JobChunk,
   JobFrame,

@@ -1,7 +1,8 @@
 /**
  * Layer 1: raw exec behind a small interface a user can replace (ssh, docker exec, a vendor SDK, a
  * test double). The HTTP implementation ({@link HttpTransport}) is the default, not the definition.
- * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else.
+ * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else: files are read
+ * and deleted through {@link Transport.files}, and written, listed and searched by commands.
  */
 
 /** Options of one exec call. */
@@ -438,8 +439,23 @@ export interface JobOps {
   ): Promise<string[]>;
 }
 
+/** The file routes (`/v1/files`). A refusal is the typed error of its code. */
+export interface FileRoutes {
+  /**
+   * The bytes of `path` from `offset`, at most `max` of them (`Infinity`: to the end), in chunks as they arrive;
+   * nothing for an offset at or past the end. A symlink is followed. Stopping the iteration drops the connection.
+   */
+  read(
+    path: string,
+    options: { offset: number; max: number },
+  ): AsyncIterable<Uint8Array>;
+
+  /** `DELETE /v1/files`: the path itself; a directory that is not empty needs `recursive`. */
+  delete(path: string, recursive: boolean): Promise<void>;
+}
+
 /**
- * The layer-1 interface: one-shot exec, streaming exec and jobs. Everything in layer 2 works over
+ * The layer-1 interface: one-shot exec, streaming exec, jobs and files. Everything in layer 2 works over
  * it.
  *
  * A transport reports failures as {@link SandboxError}s with the kinds of FILES-OVER-EXEC.md
@@ -468,6 +484,9 @@ export interface Transport {
 
   /** The sandbox's jobs. */
   readonly jobs: JobOps;
+
+  /** The sandbox's files. A transport without it reads and deletes no file (`not_offered`). */
+  readonly files?: FileRoutes;
 
   /**
    * One `GET /v1/logs` with this query, answered with the status the endpoint gave and never retried. With `follow`,
