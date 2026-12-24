@@ -136,7 +136,7 @@ type BodyRead = Awaited<
 
 /** One HTTP request of this client. */
 export interface Request {
-  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "QUERY";
   /** A function makes a fresh stream each time the request is sent. */
   body?: string | Uint8Array | (() => ReadableStream<Uint8Array>) | undefined;
   /**
@@ -152,6 +152,30 @@ export interface Request {
   signal?: AbortSignal | undefined;
   /** Sent as `Keepalive-Ping-Interval`. */
   heartbeatSeconds?: number | undefined;
+}
+
+/**
+ * The log parameters as a `QUERY`'s body: numbers and booleans as such, `job` as a list. A value that is not one stays
+ * a string, for the endpoint to refuse.
+ */
+function queryBody(query: URLSearchParams): string {
+  const body: Record<string, unknown> = {};
+  const jobs: string[] = [];
+  for (const [name, value] of query) {
+    if (name === "job") {
+      jobs.push(value);
+      body[name] = jobs;
+    } else if (
+      ["run", "context", "limit", "tail", "follow_ms"].includes(name)
+      && /^[0-9]+$/.test(value)
+    ) body[name] = Number(value);
+    else if (
+      (name === "follow" || name === "all_scopes")
+      && (value === "true" || value === "false")
+    ) body[name] = value === "true";
+    else body[name] = value;
+  }
+  return JSON.stringify(body);
 }
 
 /** The default transport: execd's `/v1` routes over HTTP. `url` is the sandbox's exec URL; the routes are beside it. */
@@ -393,12 +417,16 @@ export class HttpTransport implements Transport {
     }
   }
 
-  /** `GET v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
+  /** `QUERY v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
   async openLogs(
     query: URLSearchParams,
     options: { follow: boolean; signal?: AbortSignal },
   ): Promise<JobOpened> {
-    return this.beside("v1/logs", query, options);
+    return this.beside("v1/logs", new URLSearchParams(), {
+      ...options,
+      method: "QUERY",
+      body: queryBody(query),
+    });
   }
 
   /** `v1/logs/fields` and `v1/logs/aggregations` (see {@link Transport.queryLogs}). */
@@ -407,23 +435,36 @@ export class HttpTransport implements Transport {
     query: URLSearchParams,
     options: { body?: string; signal?: AbortSignal },
   ): Promise<JobOpened> {
-    return this.beside(`v1/logs/${route}`, query, {
-      ...options,
-      follow: false,
-    });
+    // A read's parameters go in a QUERY's body; aggregations has its own body and keeps them in the URL.
+    const read = route === "fields";
+    return this.beside(
+      `v1/logs/${route}`,
+      read ? new URLSearchParams() : query,
+      {
+        ...options,
+        method: read ? "QUERY" : "POST",
+        body: read ? queryBody(query) : options.body,
+        follow: false,
+      },
+    );
   }
 
   /** One request to a path beside the exec URL, answered whatever its status and never retried but for a `401`. */
   private async beside(
     path: string,
     query: URLSearchParams,
-    options: { follow: boolean; body?: string; signal?: AbortSignal },
+    options: {
+      method: "QUERY" | "POST";
+      follow: boolean;
+      body: string | undefined;
+      signal?: AbortSignal;
+    },
   ): Promise<JobOpened> {
     const url = new URL(path, this.url);
     const own = new URL(this.url).searchParams;
     for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
     const ex = await this.request(url.href, {
-      method: options.body === undefined ? "GET" : "POST",
+      method: options.method,
       body: options.body,
       deadlineMs: options.follow ? undefined : LOGS_DEADLINE_MS,
       signal: options.signal,

@@ -881,10 +881,10 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     }
 }
 
-/// The one unauthenticated answer's paths, read with GET or HEAD: `/livez` and its common name.
+/// The one unauthenticated answer's paths, read with GET, HEAD or QUERY: `/livez` and its common name.
 fn is_health<B>(req: &HttpRequest<B>) -> bool {
     matches!(req.uri().path(), "/livez" | "/healthz")
-        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(*req.method(), Method::GET | Method::HEAD | Method::QUERY)
 }
 
 /// What a connection has in flight, and when it last was not idle: the idle timeout's whole state.
@@ -1078,7 +1078,7 @@ async fn routed(
     // The one unauthenticated answer, and only to a read: it says the process is up and nothing
     // else. `/healthz` is the same answer under the common name. A POST to either path is an exec request like any other, and is authenticated.
     if matches!(parts.uri.path(), "/livez" | "/healthz")
-        && matches!(parts.method, Method::GET | Method::HEAD)
+        && matches!(parts.method, Method::GET | Method::HEAD | Method::QUERY)
     {
         return json_response(200, &json!({ "ok": true }));
     }

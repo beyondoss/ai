@@ -1,4 +1,4 @@
-//! `GET /v1/logs/fields` and `POST /v1/logs/aggregations` (DESIGN.md "Logs"): which fields the lines have, and
+//! `GET`/`QUERY /v1/logs/fields` and `POST /v1/logs/aggregations` (DESIGN.md "Logs"): which fields the lines have, and
 //! counts of them over time. Both are [`logs_query`]'s [`FieldCatalog`] and [`Aggregator`] as a sink of the one
 //! reader ([`Answer`]): each line is counted as the reader gives it, borrowed, and no text of it is written.
 //!
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::logs::{Gathered, ended, form_query, gather, number, reader, scope_of};
+use super::logs::{Gathered, ended, gather, number, params, reader, scope_of};
 use super::{ApiError, Call, Op, Query, decode, held, read_body};
 use crate::LogsQuery;
 use crate::exec::Cut;
@@ -45,7 +45,7 @@ const FIELDS_MOST: usize =
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     let line = http::Line::new("job", "true");
     let out = match op {
-        Op::LogsFields => fields(&call).await,
+        Op::LogsFields => fields(call).await,
         _ => aggregations(call).await,
     };
     let resp = out.unwrap_or_else(ApiError::into_resp);
@@ -255,10 +255,9 @@ async fn take(room: &mut held::Room, most: usize) -> Result<(), ApiError> {
         .await
 }
 
-async fn fields(call: &Call) -> Result<Resp, ApiError> {
-    let raw = call.parts.uri.query().map(form_query);
-    let (q, names) = Query::parse_repeating(
-        raw.as_deref(),
+async fn fields(mut call: Call) -> Result<Resp, ApiError> {
+    let (q, names) = params(
+        &mut call,
         &[
             "scope",
             "all_scopes",
@@ -270,8 +269,9 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
             "query",
             "cursor",
         ],
-        "job",
-    )?;
+    )
+    .await?;
+    let call = &call;
     let text = |k: &str| q.get(k).filter(|v| !v.is_empty()).map(str::to_owned);
     let query = LogsQuery {
         scope: scope_of(call, &q)?,

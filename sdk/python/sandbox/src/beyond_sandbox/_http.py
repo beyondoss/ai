@@ -60,10 +60,15 @@ def parse_url(url: str) -> Target:
     )
 
 
-def build_request(target: Target, headers: list[tuple[str, str]], body: bytes | None) -> bytes:
-    """A ``POST`` of a JSON ``body``; with none, a ``GET``."""
+def build_request(
+    target: Target,
+    headers: list[tuple[str, str]],
+    body: bytes | None,
+    method: str | None = None,
+) -> bytes:
+    """A ``POST`` of a JSON ``body``; with none, a ``GET``. ``method`` says another."""
     lines = [
-        f"{'GET' if body is None else 'POST'} {target.path} HTTP/1.1",
+        f"{method or ('GET' if body is None else 'POST')} {target.path} HTTP/1.1",
         f"Host: {target.host_header}",
         "Connection: close",
         "Accept: */*",

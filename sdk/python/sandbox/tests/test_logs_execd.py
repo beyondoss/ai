@@ -81,7 +81,7 @@ class Relay:
     ) -> None:
         try:
             while chunk := src.recv(65536):
-                if asking and b"GET /v1/logs" in chunk and self.cut < self.cuts:
+                if asking and b"QUERY /v1/logs" in chunk and self.cut < self.cuts:
                     self.cut += 1
                     left[0] = self.size
                 if not asking and (room := left[0]) is not None:

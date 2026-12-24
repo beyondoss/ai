@@ -88,7 +88,7 @@ class Open:
 
 @dataclass(frozen=True, slots=True)
 class OpenLogs:
-    """One ``GET /v1/logs``, answered as an :class:`Open` is. It replaces the open connection likewise."""
+    """One ``QUERY /v1/logs``, answered as an :class:`Open` is. It replaces the open connection likewise."""
 
     params: list[tuple[str, str]]
     follow: bool

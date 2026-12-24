@@ -71,6 +71,8 @@ mod tests {
     }
 
     const METHODS: [&str; 5] = ["get", "put", "post", "delete", "patch"];
+    /// The paths whose `GET` is also `QUERY`.
+    const QUERY_TOO: [&str; 2] = ["/v1/logs", "/v1/logs/fields"];
 
     /// The document's `(METHOD, path)` pairs under `/v1/` and `/openapi.json`.
     fn documented(doc: &serde_json::Value) -> Vec<(String, String)> {
@@ -121,11 +123,17 @@ mod tests {
             if !path.starts_with("/v1/") {
                 continue;
             }
-            let have: BTreeSet<String> = METHODS
+            let mut have: BTreeSet<String> = METHODS
                 .iter()
                 .filter(|m| item.get(**m).is_some())
                 .map(|m| m.to_uppercase())
                 .collect();
+            // OpenAPI 3.0 has no `query` operation: these paths say it in their `get`'s text.
+            if QUERY_TOO.contains(&path.as_str()) {
+                let get = resolve("GET", &concrete(path)).expect("a GET").0;
+                assert_eq!(resolve("QUERY", &concrete(path)).expect("a QUERY").0, get);
+                have.insert("QUERY".to_owned());
+            }
             for m in ["GET", "PUT", "POST", "DELETE", "PATCH"] {
                 if have.contains(m) {
                     continue;

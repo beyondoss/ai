@@ -359,28 +359,43 @@ impl Wire {
                 // A place that was not given is asked for all the same, and refused: the call is then no read
                 // of another kind.
                 let kept = |kept: &BTreeMap<u32, String>, id: &u32| {
-                    encode(kept.get(id).map_or("none", String::as_str))
+                    kept.get(id).map_or("none", String::as_str).to_owned()
                 };
-                let mut on = from.map_or_else(String::new, |f| {
-                    format!("&cursor={}", kept(&lock(&self.book).cursors, &f))
-                });
-                if let Some(b) = before {
-                    on += &format!("&before={}", kept(&lock(&self.book).befores, b));
+                let cursor = from.map(|f| kept(&lock(&self.book).cursors, &f));
+                let before = before.as_ref().map(|b| kept(&lock(&self.book).befores, b));
+                // A read on from a place goes by QUERY, a first one by GET.
+                if cursor.is_some() || before.is_some() {
+                    let mut body = json!({ "scope": scope });
+                    let cut = tail.map_or(("limit", u64::from(limit)), |n| ("tail", u64::from(n)));
+                    body[cut.0] = json!(cut.1);
+                    for (name, value) in [
+                        ("cursor", cursor),
+                        ("before", before),
+                        ("query", query.clone()),
+                    ] {
+                        if let Some(value) = value {
+                            body[name] = json!(value);
+                        }
+                    }
+                    if let Some(ms) = follow_ms {
+                        body["follow_ms"] = json!(ms);
+                    }
+                    Request::json("QUERY", "/v1/logs", &body)
+                } else {
+                    let on = follow_ms.map_or_else(String::new, |ms| format!("&follow_ms={ms}"));
+                    let cut =
+                        tail.map_or_else(|| format!("limit={limit}"), |n| format!("tail={n}"));
+                    let query: String = query
+                        .iter()
+                        .flat_map(|q| {
+                            "&query="
+                                .chars()
+                                .map(String::from)
+                                .chain(q.bytes().map(|b| format!("%{b:02X}")))
+                        })
+                        .collect();
+                    Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}{on}"))
                 }
-                if let Some(ms) = follow_ms {
-                    on += &format!("&follow_ms={ms}");
-                }
-                let cut = tail.map_or_else(|| format!("limit={limit}"), |n| format!("tail={n}"));
-                let query: String = query
-                    .iter()
-                    .flat_map(|q| {
-                        "&query="
-                            .chars()
-                            .map(String::from)
-                            .chain(q.bytes().map(|b| format!("%{b:02X}")))
-                    })
-                    .collect();
-                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}{on}"))
             }
             Op::Write {
                 path: p,

@@ -102,6 +102,11 @@ const FILES: Table = &[
 ];
 const ARCHIVE: Table = &[("GET", Op::ArchiveRead), ("PUT", Op::ArchiveWrite)];
 
+/// The reads that also take `QUERY` (RFC 10008), with GET's parameters in a JSON body: those that name a cursor,
+/// which grows with the running programs and outgrows a request head (`logs.rs` `params`).
+const LOGS: Table = &[("GET", Op::Logs), ("QUERY", Op::Logs)];
+const LOGS_FIELDS: Table = &[("GET", Op::LogsFields), ("QUERY", Op::LogsFields)];
+
 /// The operation for a request, or `404 not_found` / `405 method_not_allowed` + `Allow`.
 fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), ApiError> {
     if path == "/openapi.json" {
@@ -126,8 +131,8 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
             };
             (t, Some(id))
         }
-        (Some("logs"), None, None, None) => (&[("GET", Op::Logs)], None),
-        (Some("logs"), Some("fields"), None, None) => (&[("GET", Op::LogsFields)], None),
+        (Some("logs"), None, None, None) => (LOGS, None),
+        (Some("logs"), Some("fields"), None, None) => (LOGS_FIELDS, None),
         (Some("logs"), Some("aggregations"), None, None) => {
             (&[("POST", Op::LogsAggregations)], None)
         }
@@ -225,6 +230,7 @@ pub(crate) struct ApiError {
     extra: Map<String, Value>,
     retry_after: Option<u32>,
     allow: Option<String>,
+    accept_query: bool,
 }
 
 impl ApiError {
@@ -236,6 +242,7 @@ impl ApiError {
             extra: Map::new(),
             retry_after: None,
             allow: None,
+            accept_query: false,
         }
     }
 
@@ -273,6 +280,17 @@ impl ApiError {
         Self::new(400, "invalid_request", message)
     }
 
+    /// A `QUERY` body that is not said to be JSON: `415` with `Accept-Query` (RFC 10008 section 2.1).
+    pub(crate) fn unsupported_media_type() -> Self {
+        let mut e = Self::new(
+            415,
+            "unsupported_media_type",
+            "a QUERY body is `application/json`",
+        );
+        e.accept_query = true;
+        e
+    }
+
     pub(crate) fn not_implemented() -> Self {
         Self::new(501, "not_implemented", "this route is not implemented yet")
     }
@@ -301,6 +319,9 @@ impl ApiError {
         {
             h.insert(ALLOW, v);
         }
+        if self.accept_query {
+            h.insert("accept-query", HeaderValue::from_static("application/json"));
+        }
         resp
     }
 }
@@ -309,6 +330,11 @@ impl ApiError {
 #[allow(dead_code, reason = "the lanes' body readers")]
 pub(crate) async fn read_body(call: &mut Call) -> Result<Vec<u8>, ApiError> {
     let max = call.ctx.opts.max_request_bytes;
+    read_body_of(call, max).await
+}
+
+/// [`read_body`] for a route whose own bound is smaller.
+pub(crate) async fn read_body_of(call: &mut Call, max: usize) -> Result<Vec<u8>, ApiError> {
     let declared = call
         .parts
         .headers
@@ -538,8 +564,10 @@ mod tests {
         }
         let e = resolve("GET", "/v1/exec").unwrap_err();
         assert_eq!((e.status, e.allow.as_deref()), (405, Some("POST")));
+        assert_eq!(ok("QUERY", "/v1/logs"), (Op::Logs, None));
         let e = resolve("POST", "/v1/logs").unwrap_err();
-        assert_eq!((e.status, e.allow.as_deref()), (405, Some("GET")));
+        assert_eq!((e.status, e.allow.as_deref()), (405, Some("GET, QUERY")));
+        assert_eq!(resolve("QUERY", "/v1/jobs").unwrap_err().status, 405);
         let e = resolve("POST", "/v1/files").unwrap_err();
         assert_eq!(e.allow.as_deref(), Some("GET, PUT, DELETE"));
     }

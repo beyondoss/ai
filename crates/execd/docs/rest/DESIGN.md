@@ -103,6 +103,13 @@ Cut:
 
 ## Files
 
+**`QUERY` (RFC 10008) beside `GET` on `/v1/logs` and `/v1/logs/fields`.** A cursor names every running program (under 64
+bytes each), so past a few hundred it outgrows the 16 KiB request head. `QUERY` carries `GET`'s parameters as the
+members of a JSON body: one decoder into the same `Query`, so limits, defaults and codes are `GET`'s; an unknown member is
+`unknown_field`, as in every body. Not a second `POST` route: it is a read, safe and idempotent, and says so. Its body is
+at most 1 MiB (eight of the largest stdin write) and `max_request_bytes`; with `max_in_flight` that bounds what bodies
+hold, and each is dropped once decoded. No `Content-Type` is `400`, another is `415` with `Accept-Query`.
+
 Rule for a file route: (a) the job has code evidence (a sandbox-mcp tool, a ShellFs op, a Beyond route, or the
 FILES-OVER-EXEC spec), **and** (b) exec is a bad tool for it: bytes would cross as base64 through a shell, or the write
 must be atomic/conditional, or the answer must be structured. Paths are absolute, or relative to execd's root, follow
@@ -273,7 +280,8 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
 
 - **Version 3.0.3.** Beyond's published guest document is 3.0.3, the widest code generator and client support is 3.0, and the one Rust
   validator that parses a whole document into the spec's types (`openapiv3`) is 3.0. 3.1 adds nothing this API needs (`nullable: true` covers
-  the few nullable members).
+  the few nullable members). `QUERY` is an operation only from 3.2, so the two reads that take it say so in their `get`'s text:
+  3.2 is not read by `openapiv3`, and a reader that lints it fails every `nullable` and drops the operation.
 - **Checked in, not generated.** `src/rest/openapi.json` is the contract, served as `include_bytes!` static bytes (no schema library in the
   default runtime graph, nothing built per request). A schema generator (utoipa) would link a second description of every type into the
   build to produce a document that still needs hand-written summaries, error codes and shapes the handlers do not type (NDJSON frames, raw bodies).

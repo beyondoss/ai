@@ -1,4 +1,4 @@
-"""``log_fields()`` and ``log_counts()``: what is in the logs, from ``GET /v1/logs/fields`` and
+"""``log_fields()`` and ``log_counts()``: what is in the logs, from ``QUERY /v1/logs/fields`` and
 ``POST /v1/logs/aggregations`` beside the exec URL, as sans-IO generators. Both answer about the lines ``logs()``
 gives for the same filters."""
 

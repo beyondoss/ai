@@ -53,7 +53,7 @@ async function cutting(cuts: number, bytes: number) {
     open.add(from).add(up);
     let left = Number.POSITIVE_INFINITY;
     from.on("data", (first) => {
-      if (first.includes("GET /v1/logs") && cut < cuts) {
+      if (first.includes("QUERY /v1/logs") && cut < cuts) {
         cut++;
         left = bytes;
       }

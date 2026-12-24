@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { text } from "node:stream/consumers";
 import { afterEach, describe, expect, inject, it } from "vitest";
 import {
   ConflictError,
@@ -14,7 +15,7 @@ import {
 } from "../src/index.js";
 import type { LogEntry, Logs, LogsOptions } from "../src/index.js";
 
-// ---- a server that speaks the wire of `GET /v1/logs` ------------------------------------------
+// ---- a server that speaks the wire of `QUERY /v1/logs` ------------------------------------------
 
 const T = "2026-12-22T17:00:00.000000000Z";
 const line = (n: number): LogEntry => ({
@@ -56,102 +57,109 @@ async function server(
 ) {
   const seen: URLSearchParams[] = [];
   let closed = 0;
-  const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? "/", "http://x");
-    const q = url.searchParams;
-    seen.push(q);
-    res.on("close", () => closed++);
-    const fail = (status: number, code: string, headers = {}) => {
-      res.writeHead(status, {
-        "content-type": "application/json",
-        ...headers,
-      });
-      res.end(JSON.stringify({ error: { code, message: `no: ${code}` } }));
-    };
-    if (req.method !== "GET" || url.pathname !== "/v1/logs") {
-      return fail(404, "not_found");
-    }
-    const conn: Conn = script.shift() ?? {};
-    if (conn.status !== undefined) {
-      return fail(
-        conn.status,
-        conn.code ?? (conn.status === 409 ? "conflict" : "busy"),
-        conn.retryAfter ? { "retry-after": String(conn.retryAfter) } : {},
-      );
-    }
-    const query = `${q.get("query") ?? ""}.${q.getAll("job").join("+")}`;
-    let at = 0;
-    const cursor = q.get("cursor");
-    if (cursor !== null) {
-      const [, n, ...rest] = cursor.split(".");
-      if (rest.join(".") !== query) return fail(400, "cursor_query_mismatch");
-      at = Number(n);
-    }
-    const tail = q.get("tail");
-    const before = q.get("before");
-    if (q.get("follow") === "true") {
-      if (tail !== null) at = Math.max(0, log.length - Number(tail));
-      let body = "{}\n";
-      const end = Math.min(
-        log.length,
-        at + Number(q.get("limit") ?? log.length),
-      );
-      while (at < end) {
-        const to = Math.min(at + batch, end);
-        for (const e of log.slice(at, to)) body += `${JSON.stringify(e)}\n`;
-        at = to;
-        body += `${
-          JSON.stringify({
-            cursor: cursorOf(at, query),
-            ...(at >= log.length && { skipped_long_lines: conn.skipped }),
-          })
-        }\n`;
+  const srv = createServer(
+    async (req: IncomingMessage, res: ServerResponse) => {
+      const url = new URL(req.url ?? "/", "http://x");
+      // The body's members, as a query string would hold them.
+      const q = new URLSearchParams();
+      const body = JSON.parse(await text(req) || "{}") as object;
+      for (const [k, v] of Object.entries(body)) {
+        for (const one of [v].flat()) q.append(k, String(one));
       }
-      if (conn.over) {
-        body += `${
-          JSON.stringify({ cursor: cursorOf(at, query), end: true })
-        }\n`;
+      seen.push(q);
+      res.on("close", () => closed++);
+      const fail = (status: number, code: string, headers = {}) => {
+        res.writeHead(status, {
+          "content-type": "application/json",
+          ...headers,
+        });
+        res.end(JSON.stringify({ error: { code, message: `no: ${code}` } }));
+      };
+      if (req.method !== "QUERY" || url.pathname !== "/v1/logs") {
+        return fail(404, "not_found");
       }
-      if (conn.error !== undefined) {
-        body += `${JSON.stringify({ error: conn.error, code: conn.code })}\n`;
+      const conn: Conn = script.shift() ?? {};
+      if (conn.status !== undefined) {
+        return fail(
+          conn.status,
+          conn.code ?? (conn.status === 409 ? "conflict" : "busy"),
+          conn.retryAfter ? { "retry-after": String(conn.retryAfter) } : {},
+        );
       }
-      res.writeHead(200, { "content-type": "application/x-ndjson" });
-      if (conn.cut !== undefined) {
-        res.write(body.slice(0, conn.cut), () => res.socket?.destroy());
-      } else if (conn.end || conn.over || conn.error !== undefined) {
-        res.end(body);
-      } else res.write(body);
-      return;
-    }
-    // One JSON answer. A page is at most `batch` entries, whatever `limit` allows.
-    let from: number;
-    let to: number;
-    let more: boolean;
-    // With none of these the server reads the newest 100.
-    const placed = ["cursor", "since", "limit"].some((k) => q.has(k));
-    if (tail !== null || before !== null || !placed) {
-      to = before === null ? log.length : Number(before);
-      const want = Number(tail ?? 100);
-      from = Math.max(0, to - Math.min(want, batch));
-      more = to - from < want && from > 0;
-    } else {
-      from = at;
-      to = Math.min(
-        log.length,
-        at + Math.min(batch, Number(q.get("limit") ?? batch)),
-      );
-      more = to < log.length;
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({
-      entries: log.slice(from, to),
-      // A page back has none: what comes next is the first answer's cursor.
-      cursor: before === null ? cursorOf(to, query) : null,
-      before: from > 0 ? String(from) : null,
-      more,
-      skipped_long_lines: conn.skipped,
-    }));
-  });
+      const query = `${q.get("query") ?? ""}.${q.getAll("job").join("+")}`;
+      let at = 0;
+      const cursor = q.get("cursor");
+      if (cursor !== null) {
+        const [, n, ...rest] = cursor.split(".");
+        if (rest.join(".") !== query) return fail(400, "cursor_query_mismatch");
+        at = Number(n);
+      }
+      const tail = q.get("tail");
+      const before = q.get("before");
+      if (q.get("follow") === "true") {
+        if (tail !== null) at = Math.max(0, log.length - Number(tail));
+        let body = "{}\n";
+        const end = Math.min(
+          log.length,
+          at + Number(q.get("limit") ?? log.length),
+        );
+        while (at < end) {
+          const to = Math.min(at + batch, end);
+          for (const e of log.slice(at, to)) body += `${JSON.stringify(e)}\n`;
+          at = to;
+          body += `${
+            JSON.stringify({
+              cursor: cursorOf(at, query),
+              ...(at >= log.length && { skipped_long_lines: conn.skipped }),
+            })
+          }\n`;
+        }
+        if (conn.over) {
+          body += `${
+            JSON.stringify({ cursor: cursorOf(at, query), end: true })
+          }\n`;
+        }
+        if (conn.error !== undefined) {
+          body += `${JSON.stringify({ error: conn.error, code: conn.code })}\n`;
+        }
+        res.writeHead(200, { "content-type": "application/x-ndjson" });
+        if (conn.cut !== undefined) {
+          res.write(body.slice(0, conn.cut), () => res.socket?.destroy());
+        } else if (conn.end || conn.over || conn.error !== undefined) {
+          res.end(body);
+        } else res.write(body);
+        return;
+      }
+      // One JSON answer. A page is at most `batch` entries, whatever `limit` allows.
+      let from: number;
+      let to: number;
+      let more: boolean;
+      // With none of these the server reads the newest 100.
+      const placed = ["cursor", "since", "limit"].some((k) => q.has(k));
+      if (tail !== null || before !== null || !placed) {
+        to = before === null ? log.length : Number(before);
+        const want = Number(tail ?? 100);
+        from = Math.max(0, to - Math.min(want, batch));
+        more = to - from < want && from > 0;
+      } else {
+        from = at;
+        to = Math.min(
+          log.length,
+          at + Math.min(batch, Number(q.get("limit") ?? batch)),
+        );
+        more = to < log.length;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        entries: log.slice(from, to),
+        // A page back has none: what comes next is the first answer's cursor.
+        cursor: before === null ? cursorOf(to, query) : null,
+        before: from > 0 ? String(from) : null,
+        more,
+        skipped_long_lines: conn.skipped,
+      }));
+    },
+  );
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
   const { port } = srv.address() as AddressInfo;
   const stop = () =>

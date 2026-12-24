@@ -1,4 +1,4 @@
-//! `GET /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
+//! `GET` and `QUERY /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
 //! as the op's own NDJSON stream.
 //!
 //! There is one reader: the `logs` op's (`jobs/logs.rs`). This handler turns the query into its
@@ -24,15 +24,20 @@
 //! entry carrying its `scope`: the one read of another scope there is, allowed only by the embedder's
 //! [`crate::Options::log_grant`] for this request's headers (else `403`), and not with `scope`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
+use hyper::Method;
+use hyper::header::CONTENT_TYPE;
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::insight::Tally;
-use super::{ApiError, Call, Op, Query, held};
+use super::{ApiError, Call, Op, Query, decode, held, read_body_of};
 use crate::LogsQuery;
 use crate::http::{self, Resp};
+use crate::jobs::WRITE_MAX;
 use crate::jobs::logs::{
     Answer, BUSY_WHY, Commit, Entry, Failure, NOT_GRANTED, Order, Reader, drive, open, refused,
     stream, turn,
@@ -47,16 +52,19 @@ const MAX_LIMIT: u64 = 10_000;
 const MAX_FOLLOW_MS: u64 = 60_000;
 /// A document stops at the first cursor frame past this many bytes of entries.
 const MAX_BYTES: usize = 1 << 20;
+/// The most a `QUERY` body may be: eight of the largest stdin write, 1 MiB. A cursor takes under 64 bytes for each
+/// running program, so it holds the cursor of 16,000 of them.
+const QUERY_MAX_BYTES: usize = 8 * WRITE_MAX;
 
-pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
+pub(crate) async fn serve(mut call: Call, _op: Op) -> Resp {
     let line = http::Line::new("job", "true");
-    let resp = run(&call).await.unwrap_or_else(ApiError::into_resp);
+    let resp = run(&mut call).await.unwrap_or_else(ApiError::into_resp);
     line.done(resp.status().as_u16(), "answered");
     resp
 }
 
 /// The query string with a `+` in `query` read as the space a form sends it for (`curl --data-urlencode`).
-pub(super) fn form_query(raw: &str) -> String {
+fn form_query(raw: &str) -> String {
     let pairs: Vec<String> = raw
         .split('&')
         .map(|p| match p.strip_prefix("query=") {
@@ -65,6 +73,89 @@ pub(super) fn form_query(raw: &str) -> String {
         })
         .collect();
     pairs.join("&")
+}
+
+/// A `QUERY` body: GET's parameters, a number as a number, `job` as a list. `null` is absent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    scope: Option<String>,
+    all_scopes: Option<bool>,
+    job: Option<Vec<String>>,
+    run: Option<u64>,
+    stream: Option<String>,
+    query: Option<String>,
+    context: Option<u64>,
+    cursor: Option<String>,
+    limit: Option<u64>,
+    tail: Option<u64>,
+    since: Option<String>,
+    until: Option<String>,
+    before: Option<String>,
+    follow: Option<bool>,
+    follow_ms: Option<u64>,
+}
+
+/// A read's parameters and its `job`s, from where the method carries them: GET's query string, or `QUERY`'s body.
+/// `allowed` is the route's parameters. Everything after this is the same for both.
+pub(super) async fn params(
+    call: &mut Call,
+    allowed: &[&str],
+) -> Result<(Query, Vec<String>), ApiError> {
+    if call.parts.method == Method::QUERY {
+        // Boxed: a GET's future does not carry the body's read.
+        return Box::pin(body_params(call, allowed)).await;
+    }
+    let raw = call.parts.uri.query().map(form_query);
+    Query::parse_repeating(raw.as_deref(), allowed, "job")
+}
+
+async fn body_params(call: &mut Call, allowed: &[&str]) -> Result<(Query, Vec<String>), ApiError> {
+    // The body is the whole request: nothing is taken from the URI.
+    Query::parse(call.parts.uri.query(), &[])?;
+    let Some(kind) = call.parts.headers.get(CONTENT_TYPE) else {
+        return Err(ApiError::invalid_request(
+            "a QUERY needs `Content-Type: application/json`",
+        ));
+    };
+    let kind = kind.to_str().unwrap_or("").split(';').next().unwrap_or("");
+    if !kind.trim().eq_ignore_ascii_case("application/json") {
+        return Err(ApiError::unsupported_media_type());
+    }
+    let max = QUERY_MAX_BYTES.min(call.ctx.opts.max_request_bytes);
+    let b: Body = decode(&read_body_of(call, max).await?)?;
+    let number = |n: Option<u64>| n.map(|n| n.to_string());
+    let flag = |f: Option<bool>| f.map(|f| f.to_string());
+    let given = [
+        ("scope", b.scope),
+        ("all_scopes", flag(b.all_scopes)),
+        ("run", number(b.run)),
+        ("stream", b.stream),
+        ("query", b.query),
+        ("context", number(b.context)),
+        ("cursor", b.cursor),
+        ("limit", number(b.limit)),
+        ("tail", number(b.tail)),
+        ("since", b.since),
+        ("until", b.until),
+        ("before", b.before),
+        ("follow", flag(b.follow)),
+        ("follow_ms", number(b.follow_ms)),
+    ];
+    let mut map = BTreeMap::new();
+    for (name, value) in given {
+        let Some(value) = value else { continue };
+        // A route that has no such parameter does not know the member.
+        if !allowed.contains(&name) {
+            return Err(ApiError::new(
+                400,
+                "unknown_field",
+                format!("unknown field `{name}`"),
+            ));
+        }
+        map.insert(name.to_owned(), value);
+    }
+    Ok((Query(map), b.job.unwrap_or_default()))
 }
 
 /// The scope a request reads: its own (`scope`, default `""`), or `None` for every scope, which only the
@@ -150,10 +241,9 @@ pub(super) async fn gather<A: Answer>(
         .map_err(|_| ApiError::new(500, "internal_error", "the logs read failed"))
 }
 
-async fn run(call: &Call) -> Result<Resp, ApiError> {
-    let raw = call.parts.uri.query().map(form_query);
-    let (q, jobs) = Query::parse_repeating(
-        raw.as_deref(),
+async fn run(call: &mut Call) -> Result<Resp, ApiError> {
+    let (q, jobs) = params(
+        call,
         &[
             "scope",
             "all_scopes",
@@ -171,8 +261,9 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "follow",
             "follow_ms",
         ],
-        "job",
-    )?;
+    )
+    .await?;
+    let call = &*call;
     let limit = number(&q, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT {
         return Err(ApiError::invalid_request(format!(

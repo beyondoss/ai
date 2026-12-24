@@ -150,6 +150,24 @@ def logs_url(url: str, params: Sequence[tuple[str, str]], route: str = "v1/logs"
     return urlunsplit(at._replace(query=urlencode([*own, *params])))
 
 
+def logs_body(params: Sequence[tuple[str, str]]) -> bytes:
+    """The log parameters as a ``QUERY``'s body: numbers and booleans as such, ``job`` as a list. A value that is
+    not one stays a string, for the endpoint to refuse."""
+    body: dict[str, object] = {}
+    jobs: list[str] = []
+    for name, value in params:
+        if name == "job":
+            jobs.append(value)
+            body[name] = jobs
+        elif name in ("run", "context", "limit", "tail", "follow_ms") and value.isdecimal():
+            body[name] = int(value)
+        elif name in ("follow", "all_scopes") and value in ("true", "false"):
+            body[name] = value == "true"
+        else:
+            body[name] = value
+    return json.dumps(body).encode()
+
+
 def e2b_sandbox_id(url: str) -> str:
     """The sandbox id an E2B endpoint URL names: its host is exactly ``<port>-<id>.e2b.app``, the port digits and
     the id lowercase letters and digits. Any other host names none (``""``)."""
