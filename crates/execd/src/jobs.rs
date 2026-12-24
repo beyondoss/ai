@@ -502,7 +502,8 @@ impl Jobs {
                 pts_rdev: rdev,
                 pts_fs: fs,
                 attached,
-                members: proc::job_members(pgid, &mark),
+                // None where they cannot be seen: a terminal with no member is never one that waits.
+                members: proc::job_members(pgid, &mark).unwrap_or_default(),
             });
         }
         out
@@ -1387,7 +1388,7 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
             fault::point(At::StopAccepted, Who::Mark(mark)).await;
         }
     }
-    proc::signal_jobs(jobs.clone(), Signal::SIGTERM).await;
+    let mut missed = proc::signal_jobs(jobs.clone(), Signal::SIGTERM).await;
     if cfg!(debug_assertions) {
         for (_, mark) in &jobs {
             fault::point(At::StopSignalled, Who::Mark(mark)).await;
@@ -1397,28 +1398,31 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
         let jobs = jobs.to_vec();
         async move {
             proc::off_runtime(proc::Spare::Kernel, move || {
-                jobs.iter().any(|(g, m)| !proc::job_empty(g.id, m))
+                Some(jobs.iter().any(|(g, m)| !proc::job_empty(g.id, m)))
             })
             .await
+            .unwrap_or(true)
         }
     };
     let deadline = tokio::time::Instant::now() + grace;
     while any_live(&jobs).await && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
+        missed = proc::signal_strays(missed, Signal::SIGTERM).await;
     }
     let live = {
-        let jobs = jobs.clone();
+        let theirs = jobs.clone();
         proc::off_runtime(proc::Spare::Kernel, move || {
-            jobs.into_iter()
-                .filter(|(g, m)| !proc::job_empty(g.id, m))
-                .collect::<Vec<_>>()
+            let live = theirs.into_iter();
+            Some(live.filter(|(g, m)| !proc::job_empty(g.id, m)).collect())
         })
         .await
+        .unwrap_or_else(|| jobs.clone())
     };
-    proc::signal_jobs(live, Signal::SIGKILL).await;
+    let mut missed = proc::signal_jobs(live, Signal::SIGKILL).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while any_live(&jobs).await && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
+        missed = proc::signal_strays(missed, Signal::SIGKILL).await;
     }
 }
 
@@ -2301,11 +2305,17 @@ async fn serve_op(
                     continue;
                 };
                 if let Ok(target) = signal_target(&cell) {
-                    sent.push(id.clone());
+                    sent.push((id.clone(), target.0));
                     targets.push(target);
                 }
             }
-            proc::signal_jobs(targets, sig).await;
+            let missed = proc::signal_jobs_through(targets, sig).await;
+            // A job not all of which could be reached is not said to be sent to.
+            let sent: Vec<String> = sent
+                .into_iter()
+                .filter(|(_, pg)| !missed.iter().any(|(g, _)| g == pg))
+                .map(|(id, _)| id)
+                .collect();
             http::json_response(200, &json!({ "sent": sent }))
         }
         "resize" => resize_job(ctx, &job).await,
@@ -2373,8 +2383,8 @@ async fn serve_op(
                 }
             }
             for ((_, id), _, g, m) in &targets {
-                let left = proc::job_members_async(g.id, m).await;
-                if !left.is_empty() {
+                // With no pids where they could not be seen: never "all gone" without having looked.
+                if let Some(left) = proc::left_of(proc::job_members_async(g.id, m).await) {
                     survivors.push(json!({ "id": id, "pids": left }));
                 }
             }
@@ -2571,7 +2581,7 @@ async fn removable(cell: &JobCell, ended_counts: bool) -> bool {
         return true;
     }
     // A group exists from the spawn: before it there is nothing to observe.
-    let empty = pgid != 0 && proc::job_members_async(pgid, &mark).await.is_empty();
+    let empty = pgid != 0 && proc::left_of(proc::job_members_async(pgid, &mark).await).is_none();
     let mut j = locked(cell);
     kernel::step(
         &mut j.k,
@@ -2798,6 +2808,8 @@ pub(crate) enum Signalled {
     Absent,
     /// The table has no such job.
     NoJob,
+    /// The job's group was signalled; what left it could not be looked for.
+    Unseen,
 }
 
 /// The group to signal for `cell`'s job, or why there is none: the kernel decides under the job's lock.
@@ -2817,8 +2829,14 @@ pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signal
     };
     match signal_target(&cell) {
         Ok((g, m)) => {
-            proc::signal_jobs(vec![(g, m)], sig).await;
-            Signalled::Sent
+            if proc::signal_jobs_through(vec![(g, m)], sig)
+                .await
+                .is_empty()
+            {
+                Signalled::Sent
+            } else {
+                Signalled::Unseen
+            }
         }
         Err(Unsent::Ended) => Signalled::Ended,
         Err(Unsent::Absent) => Signalled::Absent,
@@ -2878,8 +2896,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
             save_stop(ctx).await;
             let one = [(pg, jmark.clone())];
             stop_jobs(&one, grace).await;
-            let left = proc::job_members_async(pg.id, &jmark).await;
-            if !left.is_empty() {
+            if let Some(left) = proc::left_of(proc::job_members_async(pg.id, &jmark).await) {
                 ctx.jobs.bump();
                 return Deleted::Survivors(left);
             }
@@ -2894,7 +2911,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
     if !removable(&cell, false).await {
         // Something entered the group after the check: the job stays, and it says so.
         let now = locked(&cell).k.pgid();
-        let left = proc::job_members_async(now, &jmark).await;
+        let left = proc::left_of(proc::job_members_async(now, &jmark).await).unwrap_or_default();
         ctx.jobs.bump();
         return Deleted::Survivors(left);
     }
@@ -3426,7 +3443,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         // A stop asked while the job was spawning is answered now (S1): the group and every process that
         // carries its mark die before the job runs on.
         let mark = mark.clone();
-        proc::signal_jobs(vec![(pg, mark)], Signal::SIGKILL).await;
+        // What is missed is logged; the stop that asked waits for the job's end and names it if it does not.
+        let _ = proc::signal_jobs_through(vec![(pg, mark)], Signal::SIGKILL).await;
     }
     if let (Act::Resize { size }, Some(link)) = (&act, stdin.as_ref().and_then(|s| s.term.as_ref()))
     {
@@ -4348,6 +4366,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     let saved = ctx.jobs.ledger.load()?;
     // Stops a previous execd accepted and did not finish.
     let mut resumed: Vec<(proc::Pg, String)> = Vec::new();
+    // Held starts whose kill could not look beyond the group.
+    let mut missed = proc::Missed::new();
     fault::point_blocking(At::RecoverLoaded, Who::Execd);
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
@@ -4391,7 +4411,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             same_boot,
             e.halted,
             may_be_alive(e.phase)
-                && (owed || !proc::job_members(saved_pgid(&e), &e.mark).is_empty()),
+                // A job whose processes cannot be seen is adopted: its supervisor looks again.
+                && (owed || proc::left_of(proc::job_members(saved_pgid(&e), &e.mark)).is_some()),
         );
         // A terminal's keeper, asked while its group lives: it answers (and is the keeper this
         // execd must trust: its pid and uid are checked) or it is gone, and it may have left the
@@ -4453,9 +4474,13 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             // finds none.
             // Its cgroup, whole, if it made one; then whatever carries the mark.
             fence::release_now(&e.mark);
-            for _ in 0..SWEEP_PASSES {
-                let marked = proc::job_members(0, &e.mark);
-                if marked.is_empty() {
+            let mut passes = 0;
+            while passes < SWEEP_PASSES {
+                let (marked, seen) = match proc::job_members(0, &e.mark) {
+                    Ok(pids) => (pids, true),
+                    Err(unseen) => (unseen.found, false),
+                };
+                if seen && marked.is_empty() {
                     break;
                 }
                 for pid in marked {
@@ -4466,6 +4491,18 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                             Signal::SIGKILL,
                         );
                     }
+                }
+                // A look that failed is no pass: it is made again, within the start's one bound.
+                if seen {
+                    passes += 1;
+                } else if std::time::Instant::now() < asked_by {
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    crate::log_error!(
+                        "a start cut off before its save may still run: its processes could not be looked for mark={}",
+                        e.mark
+                    );
+                    break;
                 }
             }
         }
@@ -4484,7 +4521,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             {
                 // A terminal's whole session dies with its client (T9), not only its first group.
                 if marked {
-                    proc::signal_job(pg, &e.mark, Signal::SIGKILL);
+                    if !proc::signal_job(pg, &e.mark, Signal::SIGKILL) {
+                        missed.push((pg, e.mark.clone()));
+                    }
                 } else {
                     proc::kill_group(pg);
                 }
@@ -4765,6 +4804,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             });
         }
     }
+    if !missed.is_empty() {
+        tokio::spawn(async move {
+            // What is still missed is logged.
+            let _ = proc::signal_jobs_through(missed, Signal::SIGKILL).await;
+        });
+    }
     if !resumed.is_empty() {
         tokio::spawn(async move { stop_jobs(&resumed, RESUMED_GRACE).await });
     }
@@ -4986,7 +5031,8 @@ async fn stream_job(
             // The group, and with `marked` every process that carries the mark: a terminal's session
             // (T9). Without it the group alone.
             if marked {
-                proc::signal_jobs(vec![(g, m)], Signal::SIGKILL).await;
+                // What is missed is logged, and keeps the job running in the table.
+                let _ = proc::signal_jobs_through(vec![(g, m)], Signal::SIGKILL).await;
             } else {
                 proc::kill_group(g);
             }

@@ -138,8 +138,10 @@ points! {
     CgroupRmdir "cgroup.rmdir" EFFECT Blocking "fence.rs: a cgroup removed";
     CgroupKill "cgroup.kill" EFFECT Blocking "fence.rs: everything in one killed";
     CgroupThread "cgroup.thread" EFFECT Blocking "fence.rs: the thread that waits to remove one";
+    CgroupProcs "cgroup.procs" EFFECT Blocking "fence.rs: a cgroup's members read";
     ProcSpawn "proc.spawn" EFFECT Async "proc.rs: a command or job; jobs.rs: a kept one";
     ProcSpawnOneshot "proc.spawn_oneshot" EFFECT Blocking "proc.rs: a one-shot into its cgroup";
+    ProcList "proc.list" EFFECT Blocking "proc.rs: /proc is listed to look for processes";
     ProcThread "proc.thread" EFFECT Blocking "proc.rs: a blocking scan's thread";
     SpareThread "spare.thread" EFFECT Blocking "proc.rs: a thread kept for when none can be made";
     ProcSignal "proc.signal" STEP Blocking "proc.rs: a signal is about to find what has left the group";

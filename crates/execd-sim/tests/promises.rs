@@ -1023,6 +1023,20 @@ fn p7_and_p11_a_retired_server_is_shut_until_it_is_reopened() {
     h.settle(&[], &[]);
     h.breaks(P11);
 
+    // An execd started again after the retire holds none, whatever failed before it; a fault before the retire
+    // opens nothing.
+    for restart in [true, false] {
+        let mut h = H::default();
+        h.events.push(Event::Fault(Fault::RestartExecd));
+        h.call(Op::Retire, idle.clone());
+        if restart {
+            h.events.push(Event::Fault(Fault::RestartExecd));
+        }
+        h.call(Op::List, Answer::Rows(Vec::new()));
+        h.settle(&[], &[]);
+        if restart { h.holds() } else { h.breaks(P11) }
+    }
+
     // Still shut after a reopen, and after calm with no commit.
     let mut h = H::default();
     h.call(Op::Retire, idle.clone());

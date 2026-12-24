@@ -401,7 +401,7 @@ c $H/v1/jobs/srv/output
 {"code":143,"data":"","end":0,"offset":0,"signal":15,"state":"ended"}
 ```
 
-`survivors` lists process ids that outlived the kill. A `stop` or `PATCH` body may carry `"mark"`: another run's mark is `409 mark_mismatch`, checked against the job itself under its lock, so a reused id is never stopped or changed by a stale caller. Remove the job (stops it first if it runs):
+`survivors` lists process ids that outlived the kill; a job is listed with no `pids` when execd could not look for them. A `stop` or `PATCH` body may carry `"mark"`: another run's mark is `409 mark_mismatch`, checked against the job itself under its lock, so a reused id is never stopped or changed by a stale caller. Remove the job (stops it first if it runs):
 
 ```sh
 c -X DELETE $H/v1/jobs/srv            # 204

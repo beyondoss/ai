@@ -574,19 +574,29 @@ const STOP_WAIT: Duration = Duration::from_millis(500);
 async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
     // A fenced command's are one read of its cgroup's `cgroup.procs`; an unfenced one's, only when its
     // group still exists, a scan of `/proc` off the runtime.
-    let alive = if fence::of(mark).is_some() {
-        proc::job_members(pg.id, mark)
-    } else if proc::group_exists(pg.id) {
-        proc::job_members_async(pg.id, mark).await
-    } else {
-        Vec::new()
-    };
-    if alive.is_empty() {
+    let fenced = fence::of(mark).is_some();
+    if !fenced && !proc::group_exists(pg.id) {
         return Vec::new();
     }
+    let t0 = Instant::now();
+    let look = loop {
+        let look = if fenced {
+            proc::job_members(pg.id, mark)
+        } else {
+            proc::job_members_async(pg.id, mark).await
+        };
+        if look.is_ok() || t0.elapsed() >= STOP_WAIT {
+            break look;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // Never seen: killed all the same, its group and its cgroup, and named only as far as seen.
+    let Some(alive) = proc::left_of(look) else {
+        return Vec::new();
+    };
     // Named before they are killed, in the one hop.
     let theirs = mark.to_string();
-    let stopped = proc::off_runtime(proc::Spare::Kernel, move || {
+    let (stopped, mut reached) = proc::off_runtime(proc::Spare::Kernel, move || {
         let stopped = alive
             .into_iter()
             .map(|pid| Stopped {
@@ -594,19 +604,25 @@ async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
                 argv0: argv0(pid),
             })
             .collect::<Vec<_>>();
-        proc::signal_job(pg, &theirs, nix::sys::signal::Signal::SIGKILL);
-        stopped
+        let reached = proc::signal_job(pg, &theirs, nix::sys::signal::Signal::SIGKILL);
+        (stopped, reached)
     })
     .await;
     let t0 = Instant::now();
     while t0.elapsed() < STOP_WAIT {
-        if proc::job_members_async(pg.id, mark).await.is_empty() {
+        if proc::left_of(proc::job_members_async(pg.id, mark).await).is_none() {
             return stopped;
+        }
+        if !reached {
+            let again = vec![(pg, mark.to_string())];
+            reached = proc::signal_strays(again, nix::sys::signal::Signal::SIGKILL)
+                .await
+                .is_empty();
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     crate::log_warn!(
-        "{} process(es) of an ended command did not leave {} ms after SIGKILL",
+        "{} process(es) of an ended command did not leave, or could not be looked for, {} ms after SIGKILL",
         stopped.len(),
         STOP_WAIT.as_millis()
     );

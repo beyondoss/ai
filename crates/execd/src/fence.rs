@@ -403,12 +403,17 @@ impl Fence {
         self.dir.to_string_lossy().into_owned()
     }
 
-    /// The pids in the cgroup now: zombies are not (a process leaves at its exit).
-    pub fn members(&self) -> Vec<u32> {
-        fs::read_to_string(self.dir.join("cgroup.procs")).map_or_else(
-            |_| Vec::new(),
-            |t| t.lines().filter_map(|l| l.trim().parse().ok()).collect(),
-        )
+    /// The pids in the cgroup now: zombies are not (a process leaves at its exit). `Err`: the list cannot be
+    /// read, which says nothing of what is in it.
+    pub fn members(&self) -> io::Result<Vec<u32>> {
+        match fault::io(At::CgroupProcs, Who::Path(&self.dir), || {
+            fs::read_to_string(self.dir.join("cgroup.procs"))
+        }) {
+            Ok(t) => Ok(t.lines().filter_map(|l| l.trim().parse().ok()).collect()),
+            // A directory that is gone holds nothing.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the kernel says nothing lives in the cgroup (`populated 0`).
@@ -442,7 +447,10 @@ impl Fence {
     /// meanwhile. An orphaned cgroup is nobody's to kill by any other road.
     fn kill_each(&self) {
         for _ in 0..KILL_PASSES {
-            let members = self.members();
+            // A list that cannot be read is read again on the next pass.
+            let Ok(members) = self.members() else {
+                continue;
+            };
             if members.is_empty() {
                 return;
             }

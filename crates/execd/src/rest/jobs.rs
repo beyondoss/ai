@@ -530,6 +530,9 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
         // The row exists, the process is not spawned yet: try again, it is not a missing job.
         Signalled::Absent => Err(api(Refused::Starting)),
         Signalled::NoJob => Err(not_found()),
+        Signalled::Unseen => Err(ApiError::overloaded(
+            "the job's process group was signalled; what left it could not be looked for",
+        )),
     }
 }
 
