@@ -48,7 +48,7 @@ Transport  run, stream, jobs, files                    replace it with ssh, dock
    `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal), and optionally
    `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` is `not_offered`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
-   a `401`, retrying that request once. That is the only retry the package makes. It never follows a
+   a `401`, retrying that request once (never a streamed write). That is the only retry the package makes. It never follows a
    redirect: that would replay the command, and your headers, at another address.
 2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything
    but the transport, so a helper you write has the same powers.
@@ -88,6 +88,16 @@ execd's `code`.
 | `search({ pattern, path, literal, ignoreCase, glob, ... })` | execd's one engine; skips ignored files unless `ignore: false`; `{ matches, truncated, truncatedBy, skippedUnreadable }`                                    |
 
 A read or list gives up after 120 s of silence; a write or upload after 600 s.
+
+`write` takes a string, bytes or a `ReadableStream<Uint8Array>`. A stream is sent as it is read, never held whole, and
+no length is needed. It can be sent once: the call takes it (it stays locked), closes it however the call ends and never
+retries, not even on a `401`; a token function is asked before each such write. If the stream fails, its own error is
+thrown and nothing is written. Any other error has `nothingWritten: true` when the body never left whole, so the file
+cannot have changed; `false` says nothing either way, and `code` does.
+
+```ts
+await sb.files.write("/work/model.bin", (await fetch(url)).body!);
+```
 
 ### Time limits
 

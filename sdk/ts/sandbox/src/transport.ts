@@ -480,10 +480,13 @@ export interface FileRoutes {
   stat(path: string, etag: true): Promise<EtagStat>;
   stat(path: string, etag: boolean): Promise<Stat>;
 
-  /** `PUT /v1/files`. */
+  /**
+   * `PUT /v1/files`. A stream is sent as it is read and only once: the request is never retried. It is closed
+   * however the call ends. What it throws is thrown, and nothing is written.
+   */
   write(
     path: string,
-    data: Uint8Array,
+    data: Uint8Array | ReadableStream<Uint8Array>,
     condition: WriteCondition,
   ): Promise<EtagStat>;
 

@@ -220,6 +220,29 @@ d("files over /v1", () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
+  it("writes a stream whole, and nothing of one that fails part-way", async () => {
+    const sb = await connect();
+    const f = `${scratch()}/f`;
+    const data = randomBytes(3_000_000);
+    const stream = (fail?: Error) => {
+      let at = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (at < data.length) {
+            c.enqueue(data.subarray(at, at += 100_000));
+          } else if (fail) c.error(fail);
+          else c.close();
+        },
+      });
+    };
+    await sb.files.write(f, stream(), { createOnly: true });
+    expect(readFileSync(f).equals(data)).toBe(true);
+    const broke = new Error("source broke");
+    writeFileSync(f, "old");
+    expect(await failed(sb.files.write(f, stream(broke)))).toBe(broke);
+    expect(readFileSync(f, "utf8")).toBe("old");
+  });
+
   it("uploads a tree over what is there, all of it or none", async () => {
     const sb = await connect();
     const dir = scratch();
