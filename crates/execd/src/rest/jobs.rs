@@ -540,6 +540,9 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
         Signalled::Absent => Err(api(Refused::Starting)),
         Signalled::NoJob => Err(not_found()),
         Signalled::Mismatch => Err(mark_mismatch()),
+        Signalled::Unseen => Err(ApiError::overloaded(
+            "the job's process group was signalled; what left it could not be looked for",
+        )),
     }
 }
 
