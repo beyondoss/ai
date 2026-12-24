@@ -1,5 +1,5 @@
 /**
- * `sandbox.logs()`: the output of the sandbox's jobs as one list of typed entries, read from `GET /v1/logs`.
+ * `sandbox.logs()`: the output of the sandbox's jobs as one list of typed entries, read from `POST /v1/logs`.
  *
  * The one promise is that no entry is lost or repeated while the loop runs. A `follow` stream is a list of entries
  * with `{"cursor": ".."}` frames between them, each covering everything before it: entries are handed over only
@@ -27,7 +27,7 @@ import {
 import { Kernel } from "./kernel/kernel.js";
 import { duration, pause } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
-import { isObject, type Operations, type Schemas } from "./v1.js";
+import { isObject, type Schemas } from "./v1.js";
 import type { Unchecked } from "./v1.js";
 
 /** A line of output. */
@@ -51,8 +51,8 @@ export type LogUnknown = {
 
 export type LogEntry = Schemas["LogEntry"] | LogUnknown;
 
-/** The query of `GET /v1/logs`: a parameter renamed or removed in the document fails the typecheck where it is set. */
-type Query = NonNullable<Operations["readLogs"]["parameters"]["query"]>;
+/** The body of `POST /v1/logs`: a parameter renamed or removed in the document fails the typecheck where it is set. */
+type Query = Schemas["LogsRequest"];
 
 export interface LogsOptions {
   /** What to match, such as `level:>=warn -path:/health`. */

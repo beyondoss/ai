@@ -592,6 +592,21 @@ when distinct counts passed 100,000 values or percentiles their memory (a percen
 widely its values are spread, in each bucket and group): the numbers are then of what was counted. A group's value is
 cut at 256 bytes (`capped.values`). `capped` is there only when a cap was reached.
 
+### A long cursor: `POST`
+
+A `cursor` (and a `before`) names every running program, so with more than a couple of hundred it no longer fits a
+request head, and `GET` answers `431`. `POST /v1/logs` is the same read with the parameters in a JSON body: the same
+names, numbers and booleans as such, `job` as a list, no query string. A cursor from either is read by the other.
+`/v1/logs/fields` takes `POST` too.
+
+```sh
+c "$H/v1/logs" -H 'Content-Type: application/json' -d '{"scope":"s","job":["web"],"limit":100,"cursor":"eyJ2IjozLCJrIjpb..."}'
+```
+
+A body may be 1 MiB, the cursor of over 16,000 running programs; more is `413 too_large`. This `POST` changes nothing, so
+it is safe to send again: a gateway in front of execd may answer `503` with `Retry-After` to a large one for a sleeping
+sandbox.
+
 ## Discover fields
 
 `GET /v1/logs/fields` lists the fields of the lines that are JSON objects. It takes `job`, `run`, `stream`, `scope`,

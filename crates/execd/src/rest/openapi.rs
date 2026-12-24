@@ -101,18 +101,18 @@ mod tests {
     fn the_document_lists_exactly_the_routes_the_router_resolves() {
         let doc = doc();
         let ops = documented(&doc);
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeMap::new();
         for (m, p) in &ops {
             let (op, _) = resolve(m, &concrete(p))
                 .unwrap_or_else(|e| panic!("{m} {p} is documented but the router says {e:?}"));
-            assert!(
-                seen.insert(format!("{op:?}")),
-                "{op:?} is documented twice ({m} {p})"
-            );
+            // One path may take an operation by two methods (the logs reads); two paths never.
+            let at = seen.entry(format!("{op:?}")).or_insert(p);
+            assert_eq!(*at, p, "{op:?} is documented on two paths ({m} {p})");
         }
         let want: BTreeSet<String> = all_ops().into_iter().map(|o| format!("{o:?}")).collect();
         assert_eq!(
-            seen, want,
+            seen.into_keys().collect::<BTreeSet<_>>(),
+            want,
             "an operation the router has and the document lacks"
         );
         // Every other method on a documented path is `405` and its `Allow` is the documented methods.

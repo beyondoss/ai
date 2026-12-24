@@ -1,4 +1,4 @@
-"""``sandbox.logs()``: against a server that speaks the wire of ``GET /v1/logs`` (pages, ``follow`` frames, cuts),
+"""``sandbox.logs()``: against a server that speaks the wire of ``POST /v1/logs`` (pages, ``follow`` frames, cuts),
 and, without ``follow``, against a real loopback execd."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -86,7 +86,7 @@ class Server:
         server = self
 
         class H(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
+            def do_POST(self) -> None:
                 server.get(self)
 
             def log_message(self, *args: object) -> None:
@@ -109,7 +109,12 @@ class Server:
 
     def get(self, h: BaseHTTPRequestHandler) -> None:
         url = urlsplit(h.path)
-        q = parse_qs(url.query)
+        body = json.loads(h.rfile.read(int(h.headers["content-length"])))
+        # The body's members, as a query string would hold them.
+        q = {
+            k: v if isinstance(v, list) else [json.dumps(v) if isinstance(v, (bool, int)) else v]
+            for k, v in body.items()
+        }
         self.seen.append(q)
         conn = self.script.pop(0) if self.script else Conn()
 

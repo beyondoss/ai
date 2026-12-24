@@ -101,6 +101,14 @@ Cut:
 | `GET /v1/logs/fields`        | field names, types and commonest values   | `logs`       | `rest/insight.rs`: `logs_query::FieldCatalog` as a sink of the one reader. Query `scope`, `all_scopes`, `job`, `run`, `stream`, `since`, `until`, `query`, `cursor`.                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `POST /v1/logs/aggregations` | counts over time, the history API's shape | `logs`       | `rest/insight.rs`: `logs_query::Aggregator` as a sink of the one reader. Query `scope`, `all_scopes`; `503 search_busy` with nothing counted.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
+**`POST` beside `GET` on `/v1/logs` and `/v1/logs/fields`.** A cursor names every running program (under 64 bytes each),
+so past a few hundred it outgrows the 16 KiB request head. `POST` carries `GET`'s parameters as the members of a JSON
+body: one decoder into the same `Query`, so limits, defaults and codes are `GET`'s; an unknown member is `unknown_field`,
+as in every body. It is still a read: it changes nothing and is safe to send again. Its body is at most 1 MiB (eight of
+the largest stdin write) and `max_request_bytes`; with `max_in_flight` that bounds what bodies hold, and each is dropped
+once decoded. `QUERY` (RFC 10008) says this better, but proxies on the way refuse the method (E2B's answers `400`), and
+OpenAPI 3.0 has no such operation.
+
 ## Files
 
 Rule for a file route: (a) the job has code evidence (a sandbox-mcp tool, a ShellFs op, a Beyond route, or the
