@@ -1,5 +1,5 @@
 name: Release TypeScript SDK
-# Publishes @beyond.dev/execd to npm when a tag `sdk/ts/vX.Y.Z` is pushed. The tag drives the version.
+# Stages @beyond.dev/execd on npm when a tag `sdk/ts/vX.Y.Z` is pushed. The tag drives the version.
 # Dependencies run only in `build`, which cannot publish. `publish` runs no dependency: it uploads the
 # tarball `build` made, by trusted publishing (OIDC), so no npm token is stored.
 permissions: {}
@@ -52,4 +52,5 @@ jobs:
           node-version: 26.15.0
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - run: npm publish ./*.tgz --access public --ignore-scripts
+      # Staged, not live: a maintainer approves each version on npm with two-factor.
+      - run: npm stage publish ./*.tgz --access public --ignore-scripts
