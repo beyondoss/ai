@@ -3242,7 +3242,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     let mut fenced = None;
     let mut fence_path = None;
     let owner = fence::owner(ctx.opts.state_dir.as_deref());
-    if let Some((_, Ok(f))) = ctx.cgroups.create_aside(owner, mark.clone(), ()).await {
+    if let Some(f) = ctx.cgroups.create_aside(owner, mark.clone()).await {
         match ctx.cgroups.join(Some(&f)) {
             Ok(j) => {
                 fenced = Some(j);

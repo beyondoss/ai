@@ -517,12 +517,75 @@ async fn a_held_cgroup_call_holds_no_request() {
             )
             .await
         });
-        points.reached(point, 1).await;
+        // Held: execd's own start makes and removes a probe.
+        points
+            .until("a call of the job's to be held", |p| p.held(point) > 0)
+            .await;
         answers(&e).await;
         points.release(point);
         assert_eq!(started.await.unwrap()["fenced"], json!(true), "{point}");
         until_ended(&e, "j", Duration::from_secs(30)).await;
     }
+}
+
+/// A start's client leaves while its cgroup is being made: nothing is left of it once it is made. Red where the thread
+/// that made it does not look whether anybody still waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cgroup_made_for_a_client_that_left_is_removed() {
+    let parent = PathBuf::from(format!(
+        "/sys/fs/cgroup/execd-left-test-{}",
+        std::process::id()
+    ));
+    sudo(&["mkdir", parent.to_str().unwrap()]);
+    let points = Points::new();
+    let e = Execd::start_as_root(
+        &[("EXECD_CGROUP_PARENT", parent.to_str().unwrap())],
+        &[points.env()],
+    );
+    let jobs = || {
+        let all = std::fs::read_dir(&parent).unwrap().flatten();
+        all.filter(|d| d.file_name().to_string_lossy().starts_with("job-"))
+            .count()
+    };
+    points.hold("cgroup.mkdir");
+    let addr = SocketAddr::V4(e.addr);
+    let started = tokio::spawn(async move {
+        job_at(addr, json!({ "op": "start", "id": "j" }), Some("true")).await
+    });
+    // Held: execd's own start makes a probe.
+    points
+        .until("the job's cgroup to be held", |p| {
+            p.held("cgroup.mkdir") > 0
+        })
+        .await;
+    started.abort();
+    // Seen by execd: it closed its end of the one connection there was.
+    let local = format!(":{:04X}", e.addr.port());
+    until("execd to see its client go", || {
+        let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        !tcp.lines().skip(1).any(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            let (at, _, state) = (f.next().unwrap(), f.next(), f.next().unwrap());
+            // ESTABLISHED or CLOSE_WAIT.
+            at.ends_with(&local) && matches!(state, "01" | "08")
+        })
+    })
+    .await;
+    points.release("cgroup.mkdir");
+    // The cgroup thread is done with it once it has done what was asked later.
+    start(&e, "next", "true").await;
+    until_ended(&e, "next", Duration::from_secs(10)).await;
+    let gone = Instant::now() + Duration::from_secs(5);
+    while jobs() > 0 && Instant::now() < gone {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = jobs();
+    drop(e);
+    let _ = std::process::Command::new("sudo")
+        .args(["-n", "find", parent.to_str().unwrap()])
+        .args(["-depth", "-type", "d", "-delete"])
+        .status();
+    assert_eq!(left, 0, "cgroups left behind");
 }
 
 /// No thread can be made and the cgroup thread is held in a removal: a stop's signal reaches its job's group all the
@@ -536,7 +599,9 @@ async fn a_stop_reaches_its_group_while_a_removal_hangs_and_no_thread_can_be_mad
         nix::unistd::Pid::from_raw(i32::try_from(victim["started"].as_i64().unwrap()).unwrap());
     points.hold("cgroup.rmdir");
     start(&e, "done", "true").await;
-    points.reached("cgroup.rmdir", 1).await;
+    points
+        .until("a removal to be held", |p| p.held("cgroup.rmdir") > 0)
+        .await;
     points.fail("proc.thread", nix::libc::EAGAIN);
     let addr = SocketAddr::V4(e.addr);
     let kill = tokio::spawn(async move {

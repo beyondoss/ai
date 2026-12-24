@@ -1837,7 +1837,8 @@ each and a job's `trap` running on each.
   **No cgroup call that takes the kernel's lock is made on a thread that serves.** A cgroup is made, killed and removed
   on one thread kept for it from the server's start (`execd-cgroup`, `proc::Spare::Cgroup`), in the order asked
   (`Base::create_aside`, `fence::release`): a start waits for its `mkdir` there, a job's end for its removal, and a
-  one-shot's lease, dropped on a serving thread, only queues one. A removal tries one `rmdir` at once, and a cgroup that
+  one-shot's lease, dropped on a serving thread, only queues one. One made for a caller that has left is removed
+  by the thread that made it. A removal tries one `rmdir` at once, and a cgroup that
   is still busy (a dying member) is retried for about a second on a thread of its own, so the cgroup thread is not held
   by it. A give-up is logged with the job's mark, and the next start's orphan sweep finds the cgroup (with a ledger). A
   stop of execd waits, up to its deadline, for the removals queued or in flight. A kill that stops a command (a signal, a

@@ -295,23 +295,19 @@ impl Base {
         Some(f)
     }
 
-    /// [`Base::create`] on the cgroup thread ([`Spare::Cgroup`]): `mkdir` waits on the kernel's cgroup lock. `hold`
-    /// comes back with the answer. A caller that has left by then drops it there, after the cgroup is registered, so
-    /// what its drop releases is found. `None`: the thread is gone.
-    pub async fn create_aside<K: Send + 'static>(
-        self: &Arc<Self>,
-        owner: String,
-        mark: String,
-        hold: K,
-    ) -> Option<(K, Result<Arc<Fence>, String>)> {
+    /// [`Base::create`] on the cgroup thread ([`Spare::Cgroup`]): `mkdir` waits on the kernel's cgroup lock. A
+    /// caller that has left by the time it is made looked for it to release and found none: it is removed here.
+    /// `None`: none was made.
+    pub async fn create_aside(self: &Arc<Self>, owner: String, mark: String) -> Option<Arc<Fence>> {
         let (tx, rx) = oneshot::channel();
         let base = self.clone();
         let work = fault::context::carried_fn(move || {
-            let made = base.create(&owner, &mark);
-            let _ = tx.send((hold, made));
+            if tx.send(base.create(&owner, &mark).ok()).is_err() {
+                release_now(&mark);
+            }
         });
         proc::on_spare(Spare::Cgroup, Box::new(work));
-        rx.await.ok()
+        rx.await.ok().flatten()
     }
 
     /// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
@@ -692,7 +688,7 @@ pub(crate) fn release(mark: &str) -> impl Future<Output = ()> + use<> {
     }
 }
 
-/// [`release`] on this thread: recovery, which runs before anything is served, and sweeps what it did not release.
+/// [`release`] on this thread, which is the cgroup thread's own or recovery's, before anything is served.
 pub(crate) fn release_now(mark: &str) {
     let f = locked(registry()).remove(mark);
     if let Some(f) = f {

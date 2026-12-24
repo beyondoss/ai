@@ -370,22 +370,15 @@ async fn spawn_oneshot(
     proc::spawn_oneshot(cmd, ctx.cgroups.join(None)?, stdin_piped, lease).await
 }
 
-/// The one-shot `mark`'s lease, and the cgroup it is born in, if one can be had. The lease goes to the cgroup thread
-/// and back: a caller that leaves meanwhile still gives it back.
+/// The one-shot `mark`'s lease, and the cgroup it is born in, if one can be had.
 async fn lease_fence(ctx: &Arc<Ctx>, mark: &str) -> (Leased, Option<Arc<fence::Fence>>) {
-    let lease = || Leased(ctx.clone(), mark.to_string());
+    let lease = Leased(ctx.clone(), mark.to_string());
     if let Some(f) = ctx.cgroups.kept(mark) {
-        return (lease(), Some(f));
+        return (lease, Some(f));
     }
     let owner = fence::owner(ctx.opts.state_dir.as_deref());
-    match ctx
-        .cgroups
-        .create_aside(owner, mark.to_string(), lease())
-        .await
-    {
-        Some((lease, made)) => (lease, made.ok()),
-        None => (lease(), None),
-    }
+    let made = ctx.cgroups.create_aside(owner, mark.to_string()).await;
+    (lease, made)
 }
 
 /// A one-shot's cgroup lease, which goes with its spawn and comes back with the child: given back on
