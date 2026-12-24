@@ -782,9 +782,8 @@ fn candidate(j: &Job) -> Result<u64, Why> {
     if j.streams > 0 && !cfg!(feature = "mut_retention_ignores_streams") {
         return Err(Why::Attached);
     }
-    // A take deletes the files, which waits for the sync: a disk that hangs one would stall the sweep. An output
-    // whose end is not known yet is not dropped for it.
-    if j.unsynced || j.unseen {
+    // A take deletes the files, which waits for the sync: a disk that hangs one would stall the sweep.
+    if j.unsynced {
         return Err(Why::Syncing);
     }
     if j.notifier.owes() && !cfg!(feature = "mut_retention_ignores_owed") {
@@ -804,9 +803,12 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
     // The last run of a name is kept until the next run of it (ADR 0005, L10): no deadline and no count takes
     // it, only the byte budget, so a restarted server's last logs are there to read.
     let kept_last = j.last && j.name.is_some() && !cfg!(feature = "mut_retention_drops_last_run");
-    let entry_due = !kept_last && ret.entry_ms > 0 && age_ms >= ret.entry_ms;
+    // A job whose log cannot be looked at ([`Job::unseen`]) is taken by no deadline, only by a ceiling, after
+    // every job that can be read ([`sweep`]'s order): what its output holds is not known, and it may yet be.
+    let entry_due = !j.unseen && !kept_last && ret.entry_ms > 0 && age_ms >= ret.entry_ms;
     // Output first, whatever the numbers say: an entry deadline never lets output outlive it.
-    let output_due = entry_due || (!kept_last && ret.output_ms > 0 && age_ms >= ret.output_ms);
+    let output_due =
+        entry_due || (!j.unseen && !kept_last && ret.output_ms > 0 && age_ms >= ret.output_ms);
     let holds = j.out_base < j.out_end || j.spool_dir.is_some();
     let keyed = j.idem.is_some() && !cfg!(feature = "mut_retention_reaps_keyed");
     let reap = if entry_due {
@@ -834,6 +836,7 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
     match reap {
         // Everything a keyed job may lose is lost, and it keeps its entry.
         Some(_) => Step::Keep(Why::Keyed),
+        None if j.unseen => Step::Keep(Why::Syncing),
         None => Step::Keep(Why::WithinDeadline),
     }
 }
@@ -887,6 +890,18 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
     let jobs = &ctx.jobs;
     let ret = &ctx.opts.retention;
     let now = epoch();
+    // An ended job whose log could not be looked at is looked at again here, with no table lock held, so that
+    // one a disk failed for a moment does not wait for a reader. Nothing wakes the sweeper for it.
+    let unread: Vec<JobCell> = locked(&jobs.map)
+        .all()
+        .into_iter()
+        .map(|(_, cell)| cell)
+        .filter(|cell| {
+            let j = locked(cell);
+            j.k.ended() && j.unseen && !j.tombstoned
+        })
+        .collect();
+    output::fresh(ctx, unread).await;
     // The ended jobs, oldest first: the order both ceilings act in. A snapshot, with the map guard
     // held while each cell is read (the order `entries` takes them: map, then cell).
     // Every job is looked at (the phase is [`candidate`]'s to judge, and only there); the ceilings
@@ -902,7 +917,8 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
             })
             .collect()
     };
-    ended.sort_by_key(|&(_, _, at)| at);
+    // Those whose logs still cannot be looked at go last.
+    ended.sort_by_cached_key(|(_, cell, at)| (locked(cell).unseen, *at));
     let (mut count, mut bytes, mut last_bytes) = (0usize, 0u64, 0u64);
     for (_, cell, _) in &ended {
         let j = locked(cell);
@@ -959,6 +975,8 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     j.out_base = j.out_end;
                     j.spool_dir = None;
                     j.tombstoned = true;
+                    // All of it is a gap now: there is nothing left to look for.
+                    j.unseen = false;
                     outputs.push(j.output.clone());
                     drop(j);
                     bytes = bytes.saturating_sub(freed);
@@ -1101,6 +1119,10 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now_ms: u64) -> Option<u64> {
         let Ok(at) = candidate(&j) else {
             continue;
         };
+        // No deadline takes it, so none is waited for.
+        if j.unseen {
+            continue;
+        }
         if j.last && j.name.is_some() {
             // Kept until the next run of its name: no deadline of its own (`decide`).
             continue;

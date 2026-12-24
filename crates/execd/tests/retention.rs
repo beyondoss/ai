@@ -1227,3 +1227,66 @@ async fn a_restart_reaps_past_one_sweeps_action_cap() {
     assert_eq!(left[0]["id"], row_id(OLD));
     assert_eq!(read(a, &row_id(0)).await["state"], "gone");
 }
+
+// ---------------------------------------------------------------------------------------------
+// A log that cannot be looked at
+// ---------------------------------------------------------------------------------------------
+
+/// A job whose log could not be looked at when it ended, under `ceilings`, the disk still refusing: execd, and
+/// the points that refuse it.
+async fn ended_unread(ceilings: &[(&str, &str)], dir: &Path) -> (Execd, Points) {
+    let points = Points::new();
+    let e = Execd::start(&debug_settings(ceilings), &[points.env()]);
+    let a = addr(&e);
+    let go = dir.join("go");
+    let script = format!(
+        "echo old; while [ ! -e {} ]; do sleep 0.02; done; echo late",
+        go.display()
+    );
+    start(a, "a", &script).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while b64(&read(a, "a").await["data"]).is_empty() {
+        assert!(Instant::now() < deadline, "a printed nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for point in ["log.open", "log.nowait"] {
+        points.fail(point, nix::libc::EIO);
+    }
+    std::fs::write(&go, "").unwrap();
+    (e, points)
+}
+
+/// The sweep looks again: a job nobody reads, whose disk has healed, goes by its deadline at the next sweep.
+#[tokio::test]
+async fn a_job_nobody_reads_is_taken_once_its_log_can_be_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = [
+        ("EXECD_JOB_OUTPUT_MS", "1"),
+        ("EXECD_JOB_ENTRY_MS", "0"),
+        ("EXECD_JOBS_ENDED_BYTES", "0"),
+        ("EXECD_JOBS_ENDED_MAX", "0"),
+    ];
+    let (e, points) = ended_unread(&knobs, dir.path()).await;
+    // Kept while it cannot be read, past its deadline though it is.
+    wait_acted_or_kept(&e, 0, "a", "syncing").await;
+    assert!(!e.log().contains("job output dropped"), "{}", e.log());
+    points.clear();
+    let from = e.log().len();
+    // Another job's end is what sweeps: nothing reads `a`.
+    start(addr(&e), "b", "true").await;
+    until_log(&e, from, &[&["job output dropped", &id_is("a")]]).await;
+}
+
+/// A ceiling takes a job whose log never can be looked at: it does not stay for good.
+#[tokio::test]
+async fn a_ceiling_takes_a_job_whose_log_cannot_be_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = [
+        ("EXECD_JOB_OUTPUT_MS", "0"),
+        ("EXECD_JOB_ENTRY_MS", "0"),
+        ("EXECD_JOBS_ENDED_BYTES", "1"),
+        ("EXECD_JOBS_ENDED_MAX", "0"),
+    ];
+    let (e, _points) = ended_unread(&knobs, dir.path()).await;
+    until_log(&e, 0, &[&["job output dropped", &id_is("a")]]).await;
+}

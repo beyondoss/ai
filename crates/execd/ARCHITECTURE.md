@@ -776,6 +776,11 @@ that is red when it is deleted (`tests/retention.rs`, the `mut_retention_*` / `m
 | an owed callback (`Notifier::owes`) | a take abandons the count; the fleet never learns the end                                              | no                                                          | `an_owed_callback_holds_its_job` (a silent receiver and a 503); `mut_retention_ignores_owed`                        |
 | a keyed job (never reaped)          | its key's record leaves with it (K8): a retry would run the command twice                              | no, the opposite                                            | `a_keyed_job_replays_after_every_deadline`; `mut_retention_reaps_keyed`                                             |
 
+**A log that cannot be looked at** (`Job::unseen`) holds no veto, so that a disk that failed for good keeps nothing for
+good. No deadline takes such a job: only a ceiling, after every job that can be read. Each sweep first looks again at the
+ended ones (`output::fresh`, no lock held), so one a disk failed for a moment is read without anybody asking; the sweeper
+is not woken for it (`tests/retention.rs`).
+
 **The attach window.** `attach` used to decide (`attach_plan`, under the job's lock) and register its stream later
 (`Watching::new` in the spawned stream task), so a sweep could see `streams == 0` between the two. The stream is now registered in
 the critical section that computes `from` (`Watching::open`, handed to `stream_job`), and an attach that finds its cell already
