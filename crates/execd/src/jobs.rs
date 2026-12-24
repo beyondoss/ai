@@ -3760,7 +3760,7 @@ async fn start_kept(
         .open_dir(mark)
         .map_err(|e| Output(e.into()))?;
     let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
-    let spec = Spec::of(cmd, join.reset_oom, run_as).map_err(Spawn)?;
+    let mut spec = Spec::of(cmd, join.reset_oom, run_as).map_err(Spawn)?;
     let (input, stdin) = (|| -> std::io::Result<_> {
         if !stdin_open {
             return Ok((OwnedFd::from(std::fs::File::open("/dev/null")?), None));
@@ -3776,7 +3776,7 @@ async fn start_kept(
     let kept = keeper
         .start(
             mark,
-            &spec,
+            &mut spec,
             limit,
             [dir.as_fd(), input.as_fd()],
             join.procs.as_ref().map(AsFd::as_fd),
