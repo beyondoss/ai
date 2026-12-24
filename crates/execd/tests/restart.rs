@@ -661,9 +661,15 @@ async fn a_stop_on_a_slow_disk_ends_in_time_and_loses_no_job() {
     let a2 = SocketAddr::V4(second.addr);
     let rows = all_ended(a2).await;
     assert_eq!(rows.len(), N, "{rows:?}");
-    let entries = logs(a2).await;
+    // Job by job: a tail is capped at 1 MiB, and 64 jobs print more than that where they are slow to start.
     for i in 0..N {
-        let got = lines(&entries, &format!("n{i}"));
+        let path = format!("/v1/logs?scope=s&job=n{i}&tail=10000");
+        let one = Rest::new(a2, None)
+            .call("GET", &path, &[], b"")
+            .await
+            .json();
+        assert!(one["before"].is_null(), "n{i}: not all of it in one answer");
+        let got = lines(one["entries"].as_array().unwrap(), &format!("n{i}"));
         let want: Vec<String> = (1..=got.len()).map(|n| n.to_string()).collect();
         assert!(!got.is_empty() && got == want, "n{i}: {got:?}");
     }
