@@ -416,7 +416,7 @@ pub(super) async fn run_cmd(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?)?;
+    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?).await?;
     let _kill = Kill(p.pg());
     let err = p.stderr.take();
     let text = async {
