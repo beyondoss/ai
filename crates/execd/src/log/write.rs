@@ -24,7 +24,8 @@ const DELTA_END: u64 = 1 << 40;
 pub struct Appended {
     /// The disk took not all of it: the rest is held. Read neither pipe of this job, and [`Writer::retry`].
     pub blocked: Option<io::Error>,
-    /// A segment could not be deleted. It is tried again before any newer one is.
+    /// A segment could not be deleted, said once until one goes. It is tried again before any newer one is,
+    /// and the writer is [`Writer::owes`] a delete until then.
     pub unlink: Option<io::Error>,
 }
 
@@ -58,6 +59,8 @@ pub struct Writer {
     pending: Option<Pending>,
     /// The unwritten rest of the pending record; empty, and unallocated, unless the disk refused it.
     held: Vec<u8>,
+    /// The last [`Writer::retire`] was refused: what is kept is over the limit, job writing or not.
+    owes: bool,
 }
 
 impl Writer {
@@ -98,6 +101,7 @@ impl Writer {
             head: None,
             pending: None,
             held: Vec::new(),
+            owes: false,
         })
     }
 
@@ -188,6 +192,18 @@ impl Writer {
 
     /// Delete the oldest segments the limit does not need, oldest first, stopping at one that will not go.
     pub fn retire(&mut self) -> io::Result<()> {
+        let done = self.delete();
+        self.owes = done.is_err();
+        done
+    }
+
+    /// Whether a delete was refused and none has gone since: the keeper asks [`Self::retire`] again on its
+    /// clock, for a job that writes nothing would otherwise stay over its limit for as long as it is quiet.
+    pub fn owes(&self) -> bool {
+        self.owes
+    }
+
+    fn delete(&mut self) -> io::Result<()> {
         if self.starts.is_empty() {
             return Ok(());
         }
@@ -222,9 +238,10 @@ impl Writer {
             self.mid[p.stream as usize] = p.ends_mid;
         }
         self.held = Vec::new();
+        let owed = self.owes;
         Appended {
             blocked: None,
-            unlink: self.retire().err(),
+            unlink: self.retire().err().filter(|_| !owed),
         }
     }
 

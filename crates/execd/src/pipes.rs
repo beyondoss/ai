@@ -92,7 +92,7 @@ const FDS: usize = 4;
 /// Descriptors of an `A` message.
 const HELD: usize = 3;
 /// How often a write a full disk refused is tried again.
-const RETRY: Duration = Duration::from_millis(50);
+pub(crate) const RETRY: Duration = Duration::from_millis(50);
 /// How long a job that is over waits for the disk before what is held is given up, and said so.
 const GIVE_UP: Duration = Duration::from_secs(5);
 /// How long execd waits for a keeper's first message.
@@ -223,6 +223,11 @@ struct Job {
 impl Job {
     fn blocked(&self) -> bool {
         self.log.as_ref().is_some_and(Writer::blocked)
+    }
+
+    /// A delete of its old output was refused: it is asked again on the clock.
+    fn owes(&self) -> bool {
+        self.log.as_ref().is_some_and(Writer::owes)
     }
 
     fn verdict(&mut self, lost: bool) {
@@ -775,8 +780,14 @@ impl Server {
         }
     }
 
-    /// The writes a full disk refused, again.
+    /// The writes and the deletes a disk refused, again.
     fn retry(&mut self, buf: &mut [u8]) {
+        for log in self.jobs.values_mut().filter_map(|j| j.log.as_mut()) {
+            if log.owes() {
+                // Said when it was first refused.
+                let _ = log.retire();
+            }
+        }
         let ids: Vec<u64> = self
             .jobs
             .iter()
@@ -953,7 +964,7 @@ fn serve(
     let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
     while !s.over() {
-        let held = s.jobs.values().any(Job::blocked);
+        let held = s.jobs.values().any(|j| j.blocked() || j.owes());
         let due = s.due();
         if due != set_for {
             set_timer(&timer, due)?;
