@@ -1,10 +1,10 @@
 # @beyond.dev/execd
 
 **Connect to any sandbox that runs `execd`.** This package does **not** create, pause, or
-destroy VMs — lifecycle stays with the platform that gave you the URL (Beyond, E2B with
-[`execd`](../../../crates/execd/README.md) installed, Docker, …). Here you run commands, stream them,
+destroy VMs: that stays with the platform that gave you the URL (Beyond, or any machine with
+[`execd`](../../../crates/execd/README.md) installed). Here you run commands, stream them,
 read and write files atomically, search, and keep background jobs. No runtime dependencies: `fetch`
-and web streams, on Node 18+ and Bun.
+and web streams, on Node 22+ and Bun.
 
 ```ts
 import { Sandbox } from "@beyond.dev/execd";
@@ -57,9 +57,8 @@ Transport  run, stream, jobs, files                    replace it with ssh, dock
 ### Why argv, not a shell string
 
 `exec("ls", ["-l", path])` takes the program and each argument separately. A path like `` `; rm -rf /` `` is then one
-inert argument, never parsed by a shell. That matches the FILES-OVER-EXEC rule every helper follows. Other sandbox SDKs
-often take `commands.run("ls -l …")` as one string — convenient until a model-supplied path is interpolated. When you need
-a pipeline, run a **fixed** script and pass variables as `$1`, `$2`:
+inert argument, never parsed by a shell. One string for a whole command is convenient until a
+model-supplied path is interpolated. When you need a pipeline, run a **fixed** script and pass variables as `$1`, `$2`:
 
 ```ts
 await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
