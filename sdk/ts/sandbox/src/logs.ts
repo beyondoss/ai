@@ -27,7 +27,7 @@ import {
 import { Kernel } from "./kernel/kernel.js";
 import { duration, pause } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
-import { isObject, type Operations, type Schemas } from "./v1.js";
+import { isObject, type Schemas } from "./v1.js";
 import type { Unchecked } from "./v1.js";
 
 /** A line of output. */
