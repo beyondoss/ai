@@ -1855,8 +1855,13 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let Some(cell) = ctx.jobs.get(&(job.scope.clone(), job.id.clone())) else {
         return Refused::NoJob.resp();
     };
+    // The mark is checked under the lock that hands out this incarnation's stdin: every byte after it
+    // goes to that pipe, never to whichever job holds the id by then (M1).
     let (term_state, stdin) = {
         let j = locked(&cell);
+        if !guard_ok(&job.mark, &j.mark) {
+            return Refused::MarkMismatch.resp();
+        }
         (j.k.term, j.stdin.clone())
     };
     // A terminal has no end of input, and nothing goes to one that hung up (T10 to T12).
@@ -2608,6 +2613,10 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     };
     let (answer, act, link) = {
         let mut j = locked(&cell);
+        // Checked and applied in one step: another incarnation's mark changes no size (M1).
+        if !guard_ok(&job.mark, &j.mark) {
+            return Refused::MarkMismatch.resp();
+        }
         let answer = kernel::resizable(&j.k);
         let act = kernel::step(&mut j.k, Ev::Resize { size });
         (answer, act, j.stdin.as_ref().and_then(|s| s.term.clone()))
@@ -2804,13 +2813,18 @@ pub(crate) enum Signalled {
     Absent,
     /// The table has no such job.
     NoJob,
+    /// The mark named another incarnation: nothing was signalled.
+    Mismatch,
     /// The job's group was signalled; what left it could not be looked for.
     Unseen,
 }
 
 /// The group to signal for `cell`'s job, or why there is none: the kernel decides under the job's lock.
 fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
-    let mut j = locked(cell);
+    signal_locked(&mut locked(cell))
+}
+
+fn signal_locked(j: &mut Job) -> Result<(proc::Pg, String), Unsent> {
     match kernel::step(&mut j.k, Ev::Signal) {
         Act::Signal => Ok((j.pg(), j.mark.clone())),
         Act::Refused { why } => Err(why),
@@ -2818,12 +2832,25 @@ fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
     }
 }
 
-/// `signal` one job (K3).
-pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signalled {
+/// `signal` one job (K3): the incarnation `mark` names (any, with none), checked under the lock that
+/// decides the signal.
+pub(crate) async fn signal_job(
+    ctx: &Arc<Ctx>,
+    key: &Key,
+    mark: Option<String>,
+    sig: Signal,
+) -> Signalled {
     let Some(cell) = ctx.jobs.get(key) else {
         return Signalled::NoJob;
     };
-    match signal_target(&cell) {
+    let target = {
+        let mut j = locked(&cell);
+        if !guard_ok(&mark, &j.mark) {
+            return Signalled::Mismatch;
+        }
+        signal_locked(&mut j)
+    };
+    match target {
         Ok((g, m)) => {
             if proc::signal_jobs_through(vec![(g, m)], sig)
                 .await

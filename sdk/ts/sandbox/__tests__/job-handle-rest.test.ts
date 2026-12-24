@@ -6,11 +6,14 @@ import { HttpTransport, refusalOf } from "../src/http.js";
 import {
   InvalidRequestError,
   JobGoneError,
+  KeyConflictError,
+  OutputTooLargeError,
   Sandbox,
   SandboxGoneError,
   SessionEndedError,
   TimeoutError,
 } from "../src/index.js";
+import type { Job, PtyJob } from "../src/job.js";
 import { Jobs } from "../src/jobs.js";
 import { Kernel } from "../src/kernel/kernel.js";
 import { fakeEndpoint, json } from "./fake-endpoint.js";
@@ -202,10 +205,179 @@ d("hold, keep and notify, against a loopback execd", () => {
   });
 });
 
+/** `id` again, on a new job: the one a handle of the old job must never reach. */
+async function reused(
+  sb: Sandbox,
+  id: string,
+  options: { pty?: { cols: number; rows: number } } = {},
+) {
+  const old = await sb.jobs.start("sleep", ["60"], {
+    id,
+    stdin: true,
+    ...options,
+  });
+  await old.kill({ remove: true });
+  const fresh = await sb.jobs.start("cat", [], {
+    id,
+    stdin: true,
+    ...options,
+  });
+  return { old, fresh };
+}
+
+d(
+  "a handle acts on its own job and loses nothing, against a loopback execd",
+  () => {
+    it("writes and end of one handle go out in order, and a failed write fails the ones behind it", async () => {
+      const sb = await connect(scope());
+      const job = await sb.jobs.start("cat", [], { stdin: true });
+      await Promise.all([
+        job.stdin.write("first;"),
+        job.stdin.write("second-longer;"),
+        job.stdin.write("third;"),
+        job.stdin.end(),
+      ]);
+      expect(new TextDecoder().decode((await job.collect()).stdout)).toBe(
+        "first;second-longer;third;",
+      );
+
+      const cat = await sb.jobs.start("cat", [], { stdin: true });
+      const big = new Uint8Array(128 * 1024 + 1);
+      const [first, second, third] = await Promise.allSettled([
+        cat.stdin.write(big),
+        cat.stdin.write("after the hole"),
+        cat.stdin.end(),
+      ]);
+      expect(first).toMatchObject({ reason: { kind: "invalid_request" } });
+      for (const r of [second, third]) {
+        expect(r).toMatchObject({ reason: { kind: "conflict" } });
+        expect(String((r as PromiseRejectedResult).reason)).toContain(
+          "not sent",
+        );
+      }
+      // A write made after the failure was seen is the caller's own decision.
+      await cat.stdin.write("on");
+      await cat.stdin.end();
+      expect(new TextDecoder().decode((await cat.collect()).stdout)).toBe("on");
+    });
+
+    it("a replayed start that adds a name is KeyConflictError and leaves the job running", async () => {
+      const sb = await connect(scope());
+      const options = { id: "server", idempotencyKey: `k-${Date.now()}` };
+      const job = await sb.jobs.start("sleep", ["60"], options);
+      await expect(
+        sb.jobs.start("sleep", ["60"], { ...options, name: "web" }),
+      ).rejects.toBeInstanceOf(KeyConflictError);
+      expect((await job.info()).state).toBe("running");
+      await job.kill({ remove: true });
+    });
+
+    it("every call of an old handle is JobGoneError and leaves the job that has its id alone", async () => {
+      const sb = await connect(scope());
+      const { old, fresh } = await reused(sb, "again");
+      const calls: Array<[string, () => Promise<unknown>]> = [
+        ["signal", () => old.signal("SIGTERM")],
+        ["kill", () => old.kill()],
+        ["kill and remove", () => old.kill({ remove: true })],
+        ["remove", () => old.remove()],
+        ["keep", () => old.keep({ num: 7 })],
+        ["markSeen", () => old.markSeen(3)],
+        ["stdin.write", () => old.stdin.write("INJECTED")],
+        ["stdin.end", () => old.stdin.end()],
+      ];
+      for (const [name, call] of calls) {
+        await expect(call(), name).rejects.toBeInstanceOf(JobGoneError);
+      }
+      expect(await fresh.info()).toMatchObject({
+        state: "running",
+        num: null,
+        seen: 0,
+        outputEnd: 0,
+      });
+      await fresh.kill({ remove: true });
+    });
+
+    it("an old terminal handle's resize changes nothing", async () => {
+      const sb = await connect(scope());
+      const { old, fresh } = await reused(sb, "term", {
+        pty: { cols: 80, rows: 24 },
+      });
+      await expect((old as PtyJob).resize(11, 7)).rejects.toBeInstanceOf(
+        JobGoneError,
+      );
+      expect((await fresh.info()).pty).toEqual({ cols: 80, rows: 24 });
+      await fresh.kill({ remove: true });
+    });
+
+    it("a character split across a break is given whole by the next output, and by a resumed cursor", async () => {
+      const sb = await connect(scope());
+      // "a", the first byte of "é"; its second byte and "b" once stdin says so.
+      const split = () =>
+        sb.jobs.start(
+          "sh",
+          ["-c", "printf 'a\\303'; read l; printf '\\251b'"],
+          { stdin: true },
+        );
+      const first = async (job: Job) => {
+        for await (const c of job.output({ encoding: "utf8" })) return c.data;
+        throw new Error("no output");
+      };
+
+      const a = await split();
+      expect(await first(a)).toBe("a");
+      await a.stdin.write("go\n");
+      let rest = "";
+      for await (const c of a.output({ encoding: "utf8" })) rest += c.data;
+      expect(rest).toBe("éb");
+
+      const b = await split();
+      expect(await first(b)).toBe("a");
+      await b.stdin.write("go\n");
+      const resumed = await sb.jobs.resume(b.cursor);
+      let after = "";
+      for await (const c of resumed.output({ encoding: "utf8" })) {
+        after += c.data;
+      }
+      expect(after).toBe("éb");
+
+      const c = await split();
+      expect(await first(c)).toBe("a");
+      await c.stdin.write("go\n");
+      expect(new TextDecoder().decode((await c.collect()).stdout)).toBe("éb");
+    });
+
+    it("collect holds at most maxBytes, and its error carries what was read", async () => {
+      const sb = await connect(scope());
+      const job = await sb.jobs.start("sh", [
+        "-c",
+        "echo out; echo err >&2; sleep 0.3; head -c 100000 /dev/zero",
+      ]);
+      const e = await job.collect({ maxBytes: 1000, remove: true }).catch((
+        x: unknown,
+      ) => x);
+      expect(e).toBeInstanceOf(OutputTooLargeError);
+      const big = e as OutputTooLargeError;
+      expect(big.code).toBe("output_too_large");
+      expect(new TextDecoder().decode(big.stdout)).toContain("out\n");
+      expect(new TextDecoder().decode(big.stderr)).toBe("err\n");
+      expect(big.output.length).toBeLessThanOrEqual(1000);
+      // Not removed, and the handle reads on from where the error stopped.
+      let more = 0;
+      for await (const c of job.output()) more += c.data.length;
+      expect(big.output.length + more).toBe(8 + 100000);
+
+      const all = await job.collect({ from: 0, maxBytes: 100_008 });
+      expect(all.stdout.length).toBe(100_004);
+      expect(new TextDecoder().decode(all.stderr)).toBe("err\n");
+      await job.remove();
+    });
+  },
+);
+
 describe("the backend's own word that the sandbox is gone ends a handle", () => {
   const E2B = "https://8081-gonebox1.e2b.app/exec";
 
-  /** A job endpoint (list and attach) whose attach answers `answer`, reached under a URL named like an E2B sandbox's. */
+  /** A job endpoint (list and attach) whose attach answers `answer`, for a transport told which sandbox it serves. */
   async function endpoint(answer: [number, unknown]) {
     const fake = await fakeEndpoint((seen, res) => {
       const job = seen.body.job as Record<string, unknown>;
@@ -238,6 +410,7 @@ describe("the backend's own word that the sandbox is gone ends a handle", () => 
     closers.push(fake.close);
     const t = new HttpTransport({
       url: E2B,
+      sandboxId: "gonebox1",
       fetch: (url, init) => {
         const { pathname, search } = new URL(String(url));
         return globalThis.fetch(new URL(pathname + search, fake.url), init);
@@ -296,9 +469,8 @@ describe("the backend's own word that the sandbox is gone ends a handle", () => 
 
   it("the shell only parses: a body that is not JSON, or a field of another type, is a field that is not there", async () => {
     const k = await Kernel.load();
-    const url = "https://8081-abc.e2b.app/exec";
     const said = (status: number, body: string) =>
-      k.authority(refusalOf(status, new TextEncoder().encode(body), url));
+      k.authority(refusalOf(status, new TextEncoder().encode(body), "abc"));
     expect(
       said(
         502,
@@ -322,7 +494,7 @@ describe("the backend's own word that the sandbox is gone ends a handle", () => 
           new TextEncoder().encode(
             "{\"sandboxId\":\"abc\",\"message\":\"The sandbox was not found\",\"code\":502}",
           ),
-          "http://127.0.0.1:1/exec",
+          "",
         ),
       ),
     ).toBe("none");

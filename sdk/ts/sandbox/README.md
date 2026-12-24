@@ -119,7 +119,7 @@ Trees move as one `tar` stream over `/v1/files/archive`: modes, mtimes and symli
 
 An upload overwrites what has the same name, keeps the rest, and is all or nothing: nothing changes until the whole tar has arrived and been checked. A file where a directory is, or the reverse, is `ArchiveConflictError`. If applying it fails part-way, `PartialUploadError` says what is in place (`applied`) and what is not (`notApplied`).
 
-The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
+The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A name that is not UTF-8 is written by its bytes (a system that refuses such a name says which one). A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
 
 ### Jobs
 
@@ -139,13 +139,22 @@ mark, so each byte arrives once and a reopen can never read another job that reu
 detaches and never kills (a job belongs to the sandbox; `sb.stream` is the one that kills). A `Chunk` is
 `{ stream, data, offset, end, dropped }`: bytes (or text with `encoding: "utf8"`, one streaming decoder per stream; offsets
 stay byte offsets), `dropped` is how many bytes were lost just before it (`gaps: "error"` throws `OutputLostError`
-instead), and `stream` is `"pty"` for a terminal.
+instead), and `stream` is `"pty"` for a terminal. A character split by a `break` is not lost: the handle keeps its first
+bytes for the next `output()`, and `job.cursor` stays before them.
+
+Every call on a handle names its own job (the id and its `mark`). Once the id names another job, `kill`, `remove`,
+`signal`, `resize`, `keep`, `markSeen`, `stdin` and `info` are `JobGoneError` and do nothing to it. This needs an `execd`
+that takes a `mark` on `signal` and `stdin`; an older one refuses those calls.
+
+`stdin.write` and `stdin.end` of one handle go out in the order you call them, one at a time, so you need not await each.
+When one fails, the ones queued behind it fail with `ConflictError` and send nothing. Two handles of one job do not share
+that order, and `writeAt` is at your own position.
 
 | call                                                                                                                                   | what it does                                                                                                                                                                           |
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, name, retainBytes, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output({ from, encoding, gaps, signal })`                                                                                         | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
-| `job.collect({ from, remove })`                                                                                                        | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
+| `job.collect({ from, remove })`                                                                                                        | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`; at most `maxBytes` (16 MiB), else `OutputTooLargeError` with what was read                             |
 | `job.wait({ timeoutMs, remove, signal })`                                                                                              | the end, a `JobEnd`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                                                           |
 | `job.waitForOutput(text \| RegExp, { timeoutMs, signal })`                                                                             | resolve once the job has printed it (see Waiting for output); never kills                                                                                                              |
 | `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
@@ -242,6 +251,9 @@ end was handed to you, and only that incarnation; leave it off and the job and i
 re-reads or skips a byte and never reads a later job that reused the id (`JobGoneError`); a cursor that was cut or changed is
 `InvalidRequestError`. A bare offset cannot do that, which is why `output({ from })` only seeks inside a handle.
 
+`list()` gives a job in a state this version does not know as `state: "unknown"` with the sandbox's word in `rawState`, and
+a row it cannot read fails the call (`ProtocolError`) rather than being left out.
+
 A start carries an idempotency key, one per `start()` call unless you pass `idempotencyKey`: a start whose answer was lost is
 sent again and answers the same job, and the key of another command is `KeyConflictError`. Pass your own so a re-run of a whole
 program returns its job.
@@ -257,7 +269,7 @@ endpoint that does not name the job's mark (it predates marks) is `NotOfferedErr
 Job failures are typed, each a subclass of the kind it was before (`catch (e) { if (e instanceof NotFoundError) ... }` keeps
 working): `JobGoneError` (a `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s: `start` of an id that
 exists, or a key used for another command), `JobRunningError` (a `ConflictError`), `DiskFullError` (an `IoError`: 507),
-`OutputLostError` (kind `output_lost`), `SandboxGoneError` and `SessionEndedError` (`NotFoundError`s: the one answer that ends a handle for a sandbox it cannot reach, the backend's own word that the sandbox no longer exists or that the front's session has ended; a busy front, a refused connection or a 502 that is not that answer never ends a handle), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
+`OutputLostError` (kind `output_lost`), `SandboxGoneError` and `SessionEndedError` (`NotFoundError`s: the one answer that ends a handle for a sandbox it cannot reach, the backend's own word that the sandbox no longer exists (for a transport given that sandbox's `sandboxId`) or that the front's session has ended; a busy front, a refused connection or a 502 that is not that answer never ends a handle), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
 and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
@@ -321,8 +333,8 @@ const counts = await sb.logCounts({
 });
 ```
 
-Job names, `retainBytes`, `logFields` and `logCounts` need an `execd` that has them; one that ignores names is
-`not_offered` and the job is stopped, but one that ignores `retainBytes` cannot be told apart.
+Job names, `retainBytes`, `logFields` and `logCounts` need an `execd` that has them; one without names refuses a start that
+asks for one, but one that ignores `retainBytes` cannot be told apart.
 
 ### Errors
 
@@ -352,6 +364,8 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 - `exec` and `stream` have no default time limit: a custom transport gets no `timeoutMs` when the caller set none.
 - `JobOps.startHeld` and `JobOps.attach` are one op, `JobOps.open`: one request, answered with its status, never retried. A custom transport implements it; the client kernel decides what the status means.
 - `Transport.jobs` (`JobOps`) has `keep`, `seen`, `resize`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
+- A handle's `signal` and `stdin` send the job's `mark`, which needs an `execd` that takes it (no fallback).
+- A transport no longer reads a sandbox id out of its URL: pass `sandboxId` for a gone sandbox to end a handle.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
 - A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.
 

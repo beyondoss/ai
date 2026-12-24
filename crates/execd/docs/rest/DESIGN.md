@@ -60,7 +60,7 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 Job error codes (standard shape): `400 invalid_job_id`, `invalid_job_name`, `invalid_retain_bytes`, `409 retain_over_budget`, `name_taken`, `invalid_idempotency_key`, `invalid_pty`, `unsupported_signal`,
 `invalid_notify`, `terminal_has_no_eof`, `missing_scope`, `unknown_field`, `invalid_request` (malformed JSON or wrong types); `404 job_not_found` (also an `attach`/`read`
 `mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`),
-`no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
+`no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` (a `?mark=` or body `mark` of another incarnation, on `DELETE`, `PATCH`, `stop`, `signal` and `stdin`) and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
 `overloaded`, each with `Retry-After: 1` (every 503 is "try again": a terminal frees when a job ends, a load
 peak passes, a retiring execd's successor takes requests); `507 disk_full` (a job's spool, and every file or archive write that hits `ENOSPC` or `EDQUOT`; the target is unchanged and no temp or new parent directory is left, except an archive whose apply ran out of room part-way: the upload is over, `applied` and `not_applied` list what is in place and what is not, and nothing applies the rest later).

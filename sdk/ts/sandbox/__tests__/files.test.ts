@@ -351,3 +351,24 @@ d("files over /v1", () => {
     }
   });
 });
+
+d("names that are not plain text, against execd", () => {
+  it("downloads a file whose name is not UTF-8 by its bytes", async () => {
+    const sb = await connect();
+    const dir = scratch();
+    const odd = Buffer.from([0x6e, 0xff, 0x2e, 0x74]);
+    const path = (root: string) =>
+      Buffer.concat([Buffer.from(`${root}/`), odd]);
+    writeFileSync(path(dir), "odd");
+    writeFileSync(`${dir}/plain`, "plain");
+    const to = local();
+    await sb.download(dir, to);
+    expect(readFileSync(path(to), "utf8")).toBe("odd");
+    expect(readFileSync(`${to}/plain`, "utf8")).toBe("plain");
+  });
+
+  it("refuses a path with a lone surrogate as an invalid request", async () => {
+    const sb = await connect();
+    expect(await code(sb.files.stat("a\ud800b"))).toBe("invalid_request");
+  });
+});
