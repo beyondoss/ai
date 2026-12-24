@@ -168,7 +168,8 @@ impl Reader {
         }
         // A run resumed by the mark is read before anything after it: one not read yet is still to be got back to.
         let caught_up = !self.srcs.iter().any(|s| s.started && s.back_by_mark());
-        if !reread_paid(self.again, self.read, caught_up) {
+        let capped = self.since.elapsed() >= self.cap;
+        if !reread_paid(self.again, self.read, caught_up, capped) {
             return false;
         }
         let doc = self.cursor_doc();

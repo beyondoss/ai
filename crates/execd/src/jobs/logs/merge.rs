@@ -71,6 +71,8 @@ pub(crate) struct Reader {
     /// When this answer began, and how long a search may read.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
+    /// [`turn::SEARCH_CAP`].
+    pub(super) cap: std::time::Duration,
     /// The mark of the cursor this answer began from.
     pub(super) asked: Key,
     /// The log bytes this answer read, and those of them read to get back to where the runs it resumed by the
@@ -141,6 +143,7 @@ impl Reader {
             skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
+            cap: turn::SEARCH_CAP,
             asked: ZERO,
             read: 0,
             again: 0,

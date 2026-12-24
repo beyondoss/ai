@@ -1486,7 +1486,11 @@ It filters lines only. `names` and `run` choose the jobs. `limit` ends the answe
 **Search budget** (`src/jobs/logs/turn.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
 chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given
 (`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs must all be read before
-the mark can move. A follow
+the mark can move. A cursor
+names only so many runs, so an answer reads the finished runs it left out again from the mark. It does not end until it
+has read them all and as much again (`reread_paid`), however little time it had, so all the answers together read at
+most about twice what is held; one that has read for `SEARCH_CAP` (10 s) waits for none of that and ends at its first
+later cursor. A follow
 says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
 says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
 its client takes no batch for as long as the budget, and while a follow has nothing to read. An answer that is past its budget and cannot end yet (`search_stops`) lets those waiting read first and takes the turn again behind them. One that waits

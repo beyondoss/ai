@@ -258,13 +258,13 @@ impl Src {
         }
     }
 
-    /// The next entry of this job, or what must be read to know it.
     /// A finished run that the cursor left to its mark, and that is not read yet: only reading it says where it
     /// goes on from. (A run still writing is never left out, so it is resumed this way once at most.)
     pub(super) fn back_by_mark(&self) -> bool {
         self.over && self.after.is_some() && self.seek.is_some()
     }
 
+    /// The next entry of this job, or what must be read to know it.
     pub(super) fn next(&self) -> Option<(Key, Step)> {
         if self.gone {
             return self.owes.then_some((self.bound.key(), Step::Lost));

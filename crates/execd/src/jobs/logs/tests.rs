@@ -301,14 +301,21 @@ async fn ask(ctx: &Arc<Ctx>, query: crate::LogsQuery) -> Answer {
 }
 
 /// [`ask`], by a reader whose answers read for `budget`.
-async fn ask_reading(
+async fn ask_reading(ctx: &Arc<Ctx>, query: crate::LogsQuery, budget: Option<Duration>) -> Answer {
+    ask_capped(ctx, query, budget, None).await
+}
+
+/// [`ask_reading`], by a reader whose answers stop waiting to have read enough after `cap`.
+async fn ask_capped(
     ctx: &Arc<Ctx>,
     mut query: crate::LogsQuery,
     budget: Option<Duration>,
+    cap: Option<Duration>,
 ) -> Answer {
     query.scope = Some("s".into());
     let mut r = open(ctx, query, false).unwrap();
     r.budget = budget.unwrap_or(r.budget);
+    r.cap = cap.unwrap_or(r.cap);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
     let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let collect = tokio::spawn(async move {
@@ -1128,6 +1135,49 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
 async fn a_search_whose_answers_have_no_time_reads_little_more_than_is_held() {
     let _shared = CROWD.read().await;
     gets_through_side_by_side(100, Some(Duration::ZERO)).await;
+}
+
+/// LG29: an answer that has read for its cap ends at its first later cursor, short of having read as much again,
+/// and the answers still give every match once.
+#[tokio::test]
+async fn a_search_whose_answers_are_past_their_cap_stops_at_a_later_cursor() {
+    let _shared = CROWD.read().await;
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs: Vec<Modelled> = (0..100)
+        .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
+        .collect();
+    for j in &mut jobs {
+        j.write("hay\nneedle\n", false, 2_000_000_000);
+        j.end(3_000_000_000);
+    }
+    let query = crate::LogsQuery {
+        query: Some("needle".into()),
+        ..Default::default()
+    };
+    let (mut cursor, mut got) = (None, Vec::new());
+    let mut seen = std::collections::HashSet::new();
+    let mut answers = 0;
+    loop {
+        let mut query = query.clone();
+        query.cursor.clone_from(&cursor);
+        let zero = Some(Duration::ZERO);
+        let a = ask_capped(&ctx, query, zero, zero).await;
+        answers += 1;
+        got.extend(a.entries);
+        if !a.more {
+            break;
+        }
+        let next = a.cursor.expect("a cursor");
+        assert!(seen.insert(next.clone()), "a cursor given before");
+        cursor = Some(next);
+        assert!(answers < 1000, "reading on does not end");
+    }
+    let lines = lines_given(&got);
+    assert_eq!(lines.len(), 100);
+    assert!(lines.windows(2).all(|w| w[0] != w[1]), "a match twice");
+    // Each answer that waited to read as much again would take in many runs at once.
+    assert!(answers > 100, "only {answers} answers");
 }
 
 /// `runs` runs that wrote side by side and ended, searched for what none says, by answers that each read for
