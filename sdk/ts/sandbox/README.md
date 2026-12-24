@@ -95,6 +95,9 @@ retries, not even on a `401`; a token function is asked before each such write. 
 thrown and nothing is written. Any other error has `nothingWritten: true` when the body never left whole, so the file
 cannot have changed; `false` says nothing either way, and `code` does.
 
+A stream goes in frames that say where it ends, since over HTTP/2 `fetch` can deliver a body that broke as a whole one.
+An execd too old for that refuses it (`InvalidRequestError`); it is not sent another way.
+
 ```ts
 await sb.files.write("/work/model.bin", (await fetch(url)).body!);
 ```

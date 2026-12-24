@@ -124,14 +124,10 @@ impl Checker {
         }
     }
 
-    /// Whether the archive may end here: after its end marker, or at a header boundary (an archive with no end
-    /// marker reads as complete, as `tar` reads it). Anywhere else a member is cut short.
+    /// Whether the archive may end here: only after its end marker. `tar` reads one cut between members as whole,
+    /// but so would the server an upload that broke there (`framed.rs`): the marker is what says nothing is missing.
     pub(crate) fn complete(&self) -> bool {
-        match self.state {
-            State::Ended => true,
-            State::Header => self.block.is_empty(),
-            State::Data { .. } | State::Meta { .. } => false,
-        }
+        matches!(self.state, State::Ended)
     }
 
     /// Check `chunk`, appending to `out` the bytes that are archive and passed. Returns `true` once the end
@@ -591,9 +587,10 @@ mod tests {
         assert!(run(&good[..700], 512).is_err(), "cut in a header");
         assert!(run(&good[..1100], 512).is_err(), "cut in data");
         assert!(
-            run(&good[..1536], 512).is_ok(),
-            "a boundary without an end marker reads as complete"
+            run(&good[..1536], 512).is_err(),
+            "cut between members: no end marker"
         );
+        assert!(run(&[], 512).is_err(), "nothing at all");
         assert!(run(&end(), 512).unwrap().1, "an empty archive");
     }
 
