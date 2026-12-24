@@ -1889,6 +1889,10 @@ each and a job's `trap` running on each.
   `format!` and an `fs::read` per process, so its allocations do not grow with the box either: the blocks valgrind attributes
   to `proc.rs` per cycle went from 5 755 at 333 processes and 13 437 at 733 to 307 and 309 — flat, and made of the thread and
   channel `off_runtime` starts per cycle, not of the scan.
+  **Jobs that end together share the scan.** A job asks, and one scan thread answers everyone who asked before its pass
+  over `/proc` began; who asks later waits for the next pass (`proc::job_gone_by_scan`). A scan each made the work jobs
+  times processes: 1,000 jobs ending at once took both CPUs of a sandbox and held a log search for seconds.
+  A pass that could not read the table, or was refused a descriptor or memory partway, ends no job: each is asked again.
 - **Reaping.** execd reaps every child itself, like an init, and tokio's own child handling is never used (it would race).
   A command is spawned with std's `Command`, which never waits for a child, its pipes become async descriptors, and its exit
   status comes down a oneshot channel. The reaper task runs a pass at start and after every `SIGCHLD`: it calls `waitpid` until

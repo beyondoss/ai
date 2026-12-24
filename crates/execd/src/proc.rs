@@ -650,6 +650,8 @@ struct Scratch {
     /// `EXECD_JOB_MARK=<mark>`, built once per scan; empty for a scan that only reads `stat`.
     want: Vec<u8>,
     buf: Vec<u8>,
+    /// A read refused for want of a descriptor or of memory: the process it was of may well be there.
+    starved: Option<io::Error>,
 }
 
 impl Scratch {
@@ -666,6 +668,7 @@ impl Scratch {
             // A process's `environ` is a few KiB: the first read grows the buffer, and every later
             // process's fits in it.
             buf: Vec::with_capacity(4 << 10),
+            starved: None,
         }
     }
 
@@ -678,11 +681,18 @@ impl Scratch {
         self.path.clear();
         // Writing to a `String` cannot fail.
         let _ = write!(self.path, "/proc/{pid}/{file}");
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
-            return false;
-        };
         self.buf.clear();
-        f.read_to_end(&mut self.buf).is_ok()
+        let read = std::fs::File::open(&self.path).and_then(|mut f| f.read_to_end(&mut self.buf));
+        match read {
+            Ok(_) => true,
+            Err(why) => {
+                let want = [Errno::EMFILE, Errno::ENFILE, Errno::ENOMEM];
+                if want.iter().any(|&e| why.raw_os_error() == Some(e as i32)) {
+                    self.starved = Some(why);
+                }
+                false
+            }
+        }
     }
 
     /// `(state, ppid, pgrp)` of `pid`, from `/proc/<pid>/stat`.
@@ -909,23 +919,162 @@ pub(crate) async fn job_gone_owned(pgid: i32, mark: &str, precise: bool) -> bool
 }
 
 /// The scan's answer, off the runtime: no live process of the job is left.
+///
+/// **One reader of `/proc` for all who ask.** Jobs end together (a build's steps, a sandbox's thousand programs at a
+/// gate), and a scan each reads the whole table once per job: a thousand at once took every CPU and held up
+/// everything else execd serves. So a job asks, and the one scan thread answers all who have asked by the time it
+/// begins a pass; who asks during a pass waits for the next, which began after it asked, as its own scan would have.
 async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
     if cfg!(feature = "mut_end_group_only") {
         return true;
     }
-    let mark = mark.to_string();
-    off_runtime(Spare::Kernel, move || {
-        // `/proc` is read directory batch by batch, not at one instant, so a scan that runs while the
-        // job forks can miss a process: the batch listed its parent, which has exited by the time it
-        // is read, and the child was born after the listing. A daemon that double-forked is exactly
-        // that chain (the arm64 flake of `a_job_is_not_ended_while_its_double_forked_daemon_runs`:
-        // the scan read "empty" while the daemon's `sleep` ran). A process the first scan missed was
-        // born during it, so it is alive when the second one starts and is found; an empty answer is
-        // believed only when a scan that began after the first one ended agrees.
-        let empty = job_members(pgid, &mark).is_empty() && job_members(pgid, &mark).is_empty();
-        job_kernel::fence::job_ended(false, true, empty)
-    })
-    .await
+    let (tx, rx) = oneshot::channel();
+    let first = {
+        let mut queue = locked(&ENDING);
+        let idle = queue.is_none();
+        queue.get_or_insert_default().push(Ending {
+            pgid,
+            mark: mark.to_string(),
+            tx,
+        });
+        idle
+    };
+    if first {
+        // A task of its own: the passes go on for the others when this caller leaves.
+        tokio::spawn(scan_endings());
+    }
+    // Never "gone" when no scan answered: the caller asks again.
+    rx.await.unwrap_or_default()
+}
+
+/// A job waiting to hear whether it has a live process.
+struct Ending {
+    pgid: i32,
+    mark: String,
+    tx: oneshot::Sender<bool>,
+}
+
+/// Those waiting for the next pass. `None`: no one is answering, so whoever asks starts it.
+static ENDING: Mutex<Option<Vec<Ending>>> = Mutex::new(None);
+
+/// Answer every [`Ending`], a batch at a time, until none is left. A turn of its own for each, so that what waits
+/// for the same spare thread (a signal) gets it between two.
+async fn scan_endings() {
+    /// Dropped before the queue is drained (a scan that panics, a runtime that ends): those waiting are let go,
+    /// who then ask again, and the next asker starts anew.
+    struct Unstaffed(bool);
+    impl Drop for Unstaffed {
+        fn drop(&mut self) {
+            if self.0 {
+                *locked(&ENDING) = None;
+            }
+        }
+    }
+    let mut unstaffed = Unstaffed(true);
+    while let Some(more) = off_runtime(Spare::Kernel, answer_endings).await {
+        if !more {
+            unstaffed.0 = false;
+            return;
+        }
+    }
+}
+
+/// Answer those waiting now. Whether more have asked since: if not, the queue is closed.
+fn answer_endings() -> Option<bool> {
+    let mut asked = locked(&ENDING)
+        .as_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    // `/proc` is read directory batch by batch, not at one instant, so a scan that runs while the job forks can
+    // miss a process: the batch listed its parent, which has exited by the time it is read, and the child was
+    // born after the listing. A daemon that double-forked is exactly that chain (the arm64 flake of
+    // `a_job_is_not_ended_while_its_double_forked_daemon_runs`: the scan read "empty" while the daemon's `sleep`
+    // ran). A process the first pass missed was born during it, so it is alive when the second one starts and is
+    // found; an empty answer is believed only when a pass that began after the first one ended agrees.
+    for last in [false, true] {
+        // Who has left is not scanned for.
+        asked.retain(|a| !a.tx.is_closed());
+        let live = with_live("/proc", &asked);
+        let mut empty = Vec::new();
+        for (ending, live) in asked.into_iter().zip(live) {
+            if live || last {
+                let gone = job_kernel::fence::job_ended(false, true, !live);
+                let _ = ending.tx.send(gone);
+            } else {
+                empty.push(ending);
+            }
+        }
+        asked = empty;
+        if asked.is_empty() {
+            break;
+        }
+    }
+    let mut queue = locked(&ENDING);
+    let more = queue.as_ref().is_some_and(|q| !q.is_empty());
+    if !more {
+        *queue = None;
+    }
+    Some(more)
+}
+
+/// One pass over `/proc`: which of `asked` has a live process, in its group or carrying its mark
+/// ([`wire::is_member`], as [`scan`] has it for one job).
+fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
+    let mut live = vec![false; asked.len()];
+    // Every asker of a job, and every job under a number a later one was given.
+    let mut by_group: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut by_mark: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (i, a) in asked.iter().enumerate() {
+        by_group.entry(a.pgid).or_default().push(i);
+        by_mark.entry(a.mark.as_bytes()).or_default().push(i);
+    }
+    // What could not be read is not known to be gone.
+    let unread = |why: &io::Error| {
+        crate::log_error!("cannot read the process table, so no job is ended by it: {why}");
+        vec![true; asked.len()]
+    };
+    let dir = match std::fs::read_dir(proc) {
+        Ok(dir) => dir,
+        Err(why) => return unread(&why),
+    };
+    let me = std::process::id();
+    let mut scratch = Scratch::new(None);
+    for e in dir {
+        let e = match e {
+            Ok(e) => e,
+            Err(why) => return unread(&why),
+        };
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Some((state, _, pg)) = scratch.stat(pid) else {
+            continue;
+        };
+        if !is_live(state) {
+            continue;
+        }
+        for &i in by_group.get(&pg).into_iter().flatten() {
+            live[i] |= wire::is_member(asked[i].pgid, pg, false, false);
+        }
+        if !scratch.read(pid, "environ") {
+            continue;
+        }
+        for kv in scratch.buf.split(|&b| b == 0) {
+            let mark = kv
+                .strip_prefix(JOB_MARK_ENV.as_bytes())
+                .and_then(|v| v.strip_prefix(b"="));
+            for &i in mark.and_then(|m| by_mark.get(m)).into_iter().flatten() {
+                live[i] |= wire::is_member(asked[i].pgid, pg, true, false);
+            }
+        }
+    }
+    if let Some(why) = &scratch.starved {
+        return unread(why);
+    }
+    live
 }
 
 /// `sig` to the job's group, and to every other process of the job: every process of the job hears
@@ -1598,6 +1747,87 @@ mod tests {
             let _ = killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
             let _ = self.0.wait();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pass_tests {
+    use super::{Ending, JOB_MARK_ENV, with_live};
+    use std::os::unix::process::CommandExt as _;
+
+    /// One pass answers each job by its own group and its own mark, and no other job's.
+    #[test]
+    fn one_pass_answers_every_job_asked() {
+        let start = |mark: &str| {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .env(JOB_MARK_ENV, mark)
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut children = [start("pass-by-group"), start("pass-by-mark")];
+        let asked = |pgid, mark: &str| Ending {
+            pgid,
+            mark: mark.to_string(),
+            tx: tokio::sync::oneshot::channel().0,
+        };
+        // Groups no process is in: above the kernel's highest pid.
+        let group = i32::try_from(children[0].id()).unwrap();
+        let live = with_live(
+            "/proc",
+            &[
+                asked(group, "pass-nobody-1"),
+                asked(i32::MAX, "pass-by-mark"),
+                asked(i32::MAX - 1, "pass-nobody-2"),
+            ],
+        );
+        for child in &mut children {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(live, [true, true, false]);
+    }
+
+    /// Two who ask about one live job (its supervisor and a stop, or a caller that asked again) are both told.
+    #[test]
+    fn every_asker_of_a_job_is_answered() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env(JOB_MARK_ENV, "pass-twice")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = i32::try_from(child.id()).unwrap();
+        let asked = |pgid, mark: &str| Ending {
+            pgid,
+            mark: mark.to_string(),
+            tx: tokio::sync::oneshot::channel().0,
+        };
+        // By group, then by mark.
+        let by_group = with_live(
+            "/proc",
+            &[asked(group, "pass-nobody-3"), asked(group, "pass-nobody-3")],
+        );
+        let by_mark = with_live(
+            "/proc",
+            &[asked(i32::MAX, "pass-twice"), asked(i32::MAX, "pass-twice")],
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((by_group, by_mark), (vec![true; 2], vec![true; 2]));
+    }
+
+    /// A process table that cannot be read ends no job.
+    #[test]
+    fn an_unread_process_table_ends_no_job() {
+        let asked = Ending {
+            pgid: i32::MAX,
+            mark: "pass-unread".to_string(),
+            tx: tokio::sync::oneshot::channel().0,
+        };
+        assert_eq!(with_live("/proc/no-such", &[asked]), [true]);
     }
 }
 
