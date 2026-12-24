@@ -117,6 +117,15 @@ struct Index<'h> {
     files: BTreeMap<(u32, &'h str), &'h str>,
 }
 
+/// The points the output keeper reaches itself: a death at one is the keeper's, not execd's.
+const KEEPER_POINTS: [&str; 5] = [
+    "keeper.exec",
+    "log.create",
+    "log.header",
+    "log.append",
+    "log.unlink",
+];
+
 impl<'h> Index<'h> {
     fn new(h: &'h History, v: &mut Verdict) -> Self {
         let mut calls: Vec<Call<'h>> = Vec::new();
@@ -286,7 +295,7 @@ impl<'h> Index<'h> {
         };
         self.h.events.iter().enumerate().any(|(died, e)| {
             matches!(e, Event::Injected { point, fault: PointFault::Die, .. }
-                if point == "keeper.exec" || point == "log.header")
+                if KEEPER_POINTS.contains(&point.as_str()))
                 && held(died)
         }) && self.calls.iter().any(|c| {
             matches!(c.answer, Some((_, Answer::Rows(rows)))
