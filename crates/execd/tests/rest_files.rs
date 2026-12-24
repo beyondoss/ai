@@ -636,6 +636,137 @@ async fn put_creates_replaces_and_makes_parents() {
     assert_eq!(std::fs::read(fx.p("abs.txt")).unwrap(), b"abs");
 }
 
+/// `etag=false` on a read and a stat: the same bytes and the same object, and no ETag anywhere.
+#[tokio::test]
+async fn etag_false_answers_without_an_etag() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("e"), b"0123456789").unwrap();
+    let path = fx.rel("e");
+    let q = [("path", path.as_str()), ("etag", "false")];
+    for (headers, status, body) in [
+        (&[][..], 200, "0123456789"),
+        (&[("Range", "bytes=2-5")][..], 206, "2345"),
+    ] {
+        let a = fx.get("/v1/files", &q, headers).await;
+        assert_eq!(a.status, status, "{}", String::from_utf8_lossy(&a.body));
+        assert_eq!(a.body, body.as_bytes());
+        assert_eq!(a.header("etag"), None);
+    }
+    // No stated size (`/proc`).
+    let a = fx
+        .get(
+            "/v1/files",
+            &[("path", "/proc/version"), ("etag", "false")],
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.body, std::fs::read("/proc/version").unwrap());
+    assert_eq!(a.header("etag"), None);
+
+    let plain = fx.get("/v1/files/stat", &[("path", &path)], &[]).await;
+    let bare = fx.get("/v1/files/stat", &q, &[]).await;
+    assert_eq!(bare.status, 200, "{}", String::from_utf8_lossy(&bare.body));
+    assert_eq!(bare.header("etag"), None);
+    let mut want = plain.json();
+    assert!(want.as_object_mut().unwrap().remove("etag").is_some());
+    assert_eq!(bare.json(), want);
+    // `true` is the default.
+    let a = fx
+        .get("/v1/files/stat", &[("path", &path), ("etag", "true")], &[])
+        .await;
+    assert_eq!(a.json(), plain.json());
+}
+
+/// A condition needs the ETag the request says it does not want: refused on both routes, never ignored.
+#[tokio::test]
+async fn etag_false_with_a_condition_is_400() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("e"), b"x").unwrap();
+    let path = fx.rel("e");
+    for route in ["/v1/files", "/v1/files/stat"] {
+        for name in ["If-Match", "If-None-Match", "If-Range"] {
+            let a = fx
+                .get(route, &[("path", &path), ("etag", "false")], &[(name, "*")])
+                .await;
+            is_err(&a, 400, "invalid_request");
+        }
+        let a = fx.get(route, &[("path", &path), ("etag", "no")], &[]).await;
+        is_err(&a, 400, "invalid_request");
+    }
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &path), ("etag", "false")],
+            &[],
+            b"y",
+        )
+        .await;
+    is_err(&a, 400, "invalid_request");
+    assert_eq!(std::fs::read(fx.p("e")).unwrap(), b"x");
+}
+
+/// `parents=false`: a missing parent is `404`, and nothing is made.
+#[tokio::test]
+async fn put_parents_false_refuses_a_missing_parent() {
+    let fx = Fx::new();
+    let before = names(&fx.p(""));
+    let deep = fx.rel("a/b/new");
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &deep), ("parents", "false")],
+            &[],
+            b"x",
+        )
+        .await;
+    is_err(&a, 404, "not_found");
+    assert_eq!(names(&fx.p("")), before);
+    // With the parent there it is a write like any other, and leaves no temporary file.
+    std::fs::create_dir_all(fx.p("a/b")).unwrap();
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &deep), ("parents", "false")],
+            &[],
+            b"x",
+        )
+        .await;
+    assert_eq!(a.status, 201, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(names(&fx.p("a/b")), ["new"]);
+    // A parent that is a file is what it was.
+    let under = fx.rel("a/b/new/under");
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &under), ("parents", "false")],
+            &[],
+            b"x",
+        )
+        .await;
+    is_err(&a, 400, "not_a_directory");
+    // `true` is the default; anything else is refused.
+    let made = fx.rel("c/d");
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &made), ("parents", "no")],
+            &[],
+            b"x",
+        )
+        .await;
+    is_err(&a, 400, "invalid_request");
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &made), ("parents", "true")],
+            &[],
+            b"x",
+        )
+        .await;
+    assert_eq!(a.status, 201, "{}", String::from_utf8_lossy(&a.body));
+}
+
 /// row: 19
 #[tokio::test]
 async fn put_has_no_32_mib_cap() {

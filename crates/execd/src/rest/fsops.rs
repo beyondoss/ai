@@ -46,16 +46,21 @@ pub(crate) enum Req {
     Stat {
         path: PathBuf,
         shown: String,
+        /// `false`: nothing is hashed and no ETag is answered.
+        etag: bool,
     },
     Read {
         path: PathBuf,
         range: Option<String>,
         if_none_match: Vec<String>,
+        etag: bool,
     },
     Write {
         path: PathBuf,
         shown: String,
         cond: Conditions,
+        /// `false`: a missing parent directory is `404`, not made.
+        parents: bool,
     },
     Delete {
         path: PathBuf,
@@ -167,13 +172,19 @@ pub(crate) fn fs_err(e: &io::Error) -> FsErr {
 /// answer could not be delivered (the reader left); a refused or failed operation is an `Ok` that said so.
 pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Result<()> {
     let r = match req {
-        Req::Stat { path, shown } => stat(&path, &shown, out),
+        Req::Stat { path, shown, etag } => stat(&path, &shown, etag, out),
         Req::Read {
             path,
             range,
             if_none_match,
-        } => read(&path, range.as_deref(), &if_none_match, out),
-        Req::Write { path, shown, cond } => write(&path, &shown, &cond, body, out),
+            etag,
+        } => read(&path, range.as_deref(), &if_none_match, etag, out),
+        Req::Write {
+            path,
+            shown,
+            cond,
+            parents,
+        } => write(&path, &shown, &cond, parents, body, out),
         Req::Delete { path, recursive } => delete(&path, recursive, out),
         Req::List {
             path,
@@ -459,7 +470,13 @@ fn writable(path: &Path) -> bool {
 }
 
 /// The stat object (DESIGN.md "Response shapes").
-fn stat_object(shown: &str, req_path: &Path, m: &Metadata, etag: &str, may_write: bool) -> Value {
+fn stat_object(
+    shown: &str,
+    req_path: &Path,
+    m: &Metadata,
+    etag: Option<&str>,
+    may_write: bool,
+) -> Value {
     let mut v = json!({
         "path": shown,
         "kind": kind_of(m),
@@ -467,8 +484,10 @@ fn stat_object(shown: &str, req_path: &Path, m: &Metadata, etag: &str, may_write
         "mtime": rfc3339(m.mtime(), m.mtime_nsec()),
         "mode": format!("{:04o}", m.mode() & 0o7777),
         "writable": may_write,
-        "etag": etag,
     });
+    if let Some(etag) = etag {
+        v["etag"] = json!(etag);
+    }
     if let Ok(link) = std::fs::read_link(req_path)
         && let Some(text) = link.to_str()
     {
@@ -485,11 +504,15 @@ fn etag_header(tag: &str) -> (String, String) {
 // stat, read
 // ---------------------------------------------------------------------------------------------
 
-fn stat(path: &Path, shown: &str, out: &mut dyn Out) -> R {
+fn stat(path: &Path, shown: &str, etag: bool, out: &mut dyn Out) -> R {
     let m = std::fs::metadata(path)?;
-    let tag = etag_of_path(path, &m, &|| out.alive()).map_err(out_err)?;
-    let v = stat_object(shown, path, &m, &tag, writable(path));
-    reply_json(out, 200, vec![etag_header(&tag)], &v)
+    let tag = etag
+        .then(|| etag_of_path(path, &m, &|| out.alive()))
+        .transpose()
+        .map_err(out_err)?;
+    let v = stat_object(shown, path, &m, tag.as_deref(), writable(path));
+    let headers = tag.iter().map(|t| etag_header(t)).collect();
+    reply_json(out, 200, headers, &v)
 }
 
 /// The bytes a `Range` header selects of `size`: `Ok(None)` when the header is not one this serves (answered
@@ -532,8 +555,14 @@ fn byte_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, FsE
     Ok(Some((start, end.min(size - 1))))
 }
 
-fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dyn Out) -> R {
-    let (head, mut download) = open_read(path, range, if_none_match, &|| out.alive())?;
+fn read(
+    path: &Path,
+    range: Option<&str>,
+    if_none_match: &[String],
+    etag: bool,
+    out: &mut dyn Out,
+) -> R {
+    let (head, mut download) = open_read(path, range, if_none_match, etag, &|| out.alive())?;
     out.head(&head).map_err(out_err)?;
     while let Some(chunk) = download.next().map_err(out_err)? {
         out.body(chunk).map_err(out_err)?;
@@ -577,9 +606,10 @@ pub(crate) fn begin_read(
     path: &Path,
     range: Option<&str>,
     if_none_match: &[String],
+    etag: bool,
     out: &dyn Out,
 ) -> (Head, Download) {
-    match open_read(path, range, if_none_match, &|| out.alive()) {
+    match open_read(path, range, if_none_match, etag, &|| out.alive()) {
         Ok(r) => r,
         Err(Fail::Fs(e)) => (Head::Err(e), Download::nothing()),
         // The client left while the file was hashed: there is nobody to tell.
@@ -591,6 +621,7 @@ fn open_read(
     path: &Path,
     range: Option<&str>,
     if_none_match: &[String],
+    etag: bool,
     alive: &dyn Fn() -> bool,
 ) -> R<(Head, Download)> {
     let m = std::fs::metadata(path)?;
@@ -602,8 +633,8 @@ fn open_read(
     }
     let (mut f, m) = open_regular(path)?;
     if m.len() > 0 {
-        let tag = etag_of_open(&mut f, &m, alive)?;
-        return select(f, m.len(), &tag, range, if_none_match);
+        let tag = etag.then(|| etag_of_open(&mut f, &m, alive)).transpose()?;
+        return select(f, m.len(), tag.as_deref(), range, if_none_match);
     }
     // No stated size is not no bytes (`/proc`): what there is, is read once, and it is what is counted,
     // tagged and sent.
@@ -620,9 +651,15 @@ fn open_read(
             e.into()
         }
     })?;
-    let tag = make_etag(Some(&Sha256::digest(&data)), &m);
+    let tag = etag.then(|| make_etag(Some(&Sha256::digest(&data)), &m));
     let size = data.len() as u64;
-    select(io::Cursor::new(data), size, &tag, range, if_none_match)
+    select(
+        io::Cursor::new(data),
+        size,
+        tag.as_deref(),
+        range,
+        if_none_match,
+    )
 }
 
 fn not_regular() -> FsErr {
@@ -633,11 +670,14 @@ fn not_regular() -> FsErr {
 fn select(
     mut f: impl Read + Seek + Send + 'static,
     size: u64,
-    tag: &str,
+    tag: Option<&str>,
     range: Option<&str>,
     if_none_match: &[String],
 ) -> R<(Head, Download)> {
-    if not_modified(tag, if_none_match) {
+    // No tag means no condition was sent (`files.rs` refuses the two together).
+    if let Some(tag) = tag
+        && not_modified(tag, if_none_match)
+    {
         let head = Head::Ok {
             status: 304,
             headers: vec![etag_header(tag)],
@@ -654,9 +694,9 @@ fn select(
             "application/octet-stream".to_owned(),
         ),
         ("accept-ranges".to_owned(), "bytes".to_owned()),
-        etag_header(tag),
         ("content-length".to_owned(), len.to_string()),
     ];
+    headers.extend(tag.map(etag_header));
     if let Some(cr) = content_range {
         headers.push(("content-range".to_owned(), cr));
     }
@@ -810,8 +850,15 @@ fn unique_suffix() -> u64 {
 /// Atomic against readers, other REST writers and an execd that dies mid-write (rename). Not synced to the
 /// device: like the route this replaces (Beyond's `PUT /files`), a power loss on the host may lose a write that
 /// was answered. An `fsync` per write costs milliseconds (p50 8 ms, p95 0.7 s on the homelab disk, DESIGN.md).
-fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: &mut dyn Out) -> R {
-    let mut staged = Staged::begin(path, cond)?;
+fn write(
+    path: &Path,
+    shown: &str,
+    cond: &Conditions,
+    parents: bool,
+    body: &mut dyn Read,
+    out: &mut dyn Out,
+) -> R {
+    let mut staged = Staged::begin(path, cond, parents)?;
     let mut buf = vec![0u8; CHUNK];
     loop {
         let n = body.read(&mut buf)?;
@@ -855,7 +902,7 @@ fn replaceable(m: Option<&Metadata>) -> Result<(), FsErr> {
 }
 
 impl Staged {
-    fn begin(path: &Path, cond: &Conditions) -> R<Self> {
+    fn begin(path: &Path, cond: &Conditions, parents: bool) -> R<Self> {
         let (target, existing) = resolve_leaf(path)?;
         replaceable(existing.as_ref())?;
         // Refuse before making anything, so a refused write leaves no parent directory behind.
@@ -872,7 +919,14 @@ impl Staged {
         if tmp_path == target {
             tmp_path.set_extension("temp");
         }
-        let file = open_tmp(&tmp_path, || make_parents(parent))?;
+        // With `parents=false` the create itself is the check: it fails when the parent is not there.
+        let file = open_tmp(&tmp_path, || {
+            if parents {
+                make_parents(parent)
+            } else {
+                Err(FsErr::NotFound)
+            }
+        })?;
         Ok(Self {
             target,
             file,
@@ -912,7 +966,7 @@ impl Staged {
         // After the rename: its ctime is the one a later read will see.
         let m = self.file.metadata()?;
         let tag = make_etag(Some(&self.hash.finalize()), &m);
-        let v = stat_object(shown, path, &m, &tag, true);
+        let v = stat_object(shown, path, &m, Some(&tag), true);
         let status = if now.is_some() { 200 } else { 201 };
         reply_json(out, status, vec![etag_header(&tag)], &v)
     }
@@ -923,15 +977,17 @@ pub(crate) struct Upload {
     path: PathBuf,
     shown: String,
     cond: Conditions,
+    parents: bool,
     staged: Option<Staged>,
 }
 
 impl Upload {
-    pub(crate) fn new(path: PathBuf, shown: String, cond: Conditions) -> Self {
+    pub(crate) fn new(path: PathBuf, shown: String, cond: Conditions, parents: bool) -> Self {
         Self {
             path,
             shown,
             cond,
+            parents,
             staged: None,
         }
     }
@@ -947,7 +1003,7 @@ impl Upload {
         let done = (|| -> R<Option<Staged>> {
             let mut staged = match self.staged.take() {
                 Some(s) => s,
-                None => Staged::begin(&self.path, &self.cond)?,
+                None => Staged::begin(&self.path, &self.cond, self.parents)?,
             };
             for c in chunks {
                 staged.push(c.as_ref())?;

@@ -615,7 +615,7 @@ of time says `more`, `cursor` and `counted_until`, as above.
 
 ### Write a file
 
-The body is the bytes. Parents are made. A new file is `201`, a replacement `200`. The write is atomic (a temporary file, then a rename):
+The body is the bytes. Parents are made; with `parents=false` a missing parent is `404 not_found` and nothing is made. A new file is `201`, a replacement `200`. The write is atomic (a temporary file, then a rename):
 
 ```sh
 c -X PUT "$H/v1/files?path=src/hello.txt" --data-binary $'hello\nworld\n'
@@ -702,6 +702,18 @@ c "$H/v1/files/stat?path=src/hello.txt"
 ```
 
 `kind` is `file`, `directory` or `other`. A symlink adds `"symlink":"<target text>"`.
+
+### Skip the etag
+
+The etag is a hash of the whole file, so a read or a stat of a large file reads all of it first. `etag=false`, on either route, hashes
+nothing and sends no etag:
+
+```sh
+c "$H/v1/files?path=big.bin&etag=false" -H 'Range: bytes=0-4095'
+c "$H/v1/files/stat?path=big.bin&etag=false"
+```
+
+It cannot be combined with `If-Match`, `If-None-Match` or `If-Range` (`400 invalid_request`).
 
 ### List a directory or a tree
 

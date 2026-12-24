@@ -156,7 +156,8 @@ a rename, so a reader sees the old file or the new one). The archive routes (K5)
 A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`) and anything else that is not a
 regular file (`400 invalid_request`, the read's answer); read the file's ETag if a condition
 names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
-(`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file);
+(`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file; with
+`parents=false` the create fails instead, `404 not_found`, so the check is the create itself);
 copy the body into it, hashing as it goes; read the ETag again and `decide` again, now that the body has ended (a writer outside
 execd that changed the file during the upload is seen, though K4 promises nothing against one: the window left is the few
 microseconds between that read and the rename); give the temporary what the old file has (below); rename over the target. Both
@@ -221,6 +222,8 @@ The idle time is the only bound on a download whose client is there and takes no
 sooner, as on any answer ("A vanished peer, and a slow one").
 
 The ETag hashes the whole file before the first byte, so a read's first byte waits for it: `sha2`'s `asm` feature on arm64.
+A read or stat with `etag=false` hashes nothing and sends no ETag, for a caller that will put no condition on it (with a
+condition header it is `400`).
 
 ### Archive (`rest/archive.rs`, K5)
 
