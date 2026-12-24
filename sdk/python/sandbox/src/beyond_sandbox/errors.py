@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import builtins
 import json
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from .models import JobEnd
 
 
 class SandboxError(Exception):
@@ -85,6 +88,7 @@ _SENTENCES: tuple[tuple[str, str], ...] = (
 
 #: The sandbox sends no hint, so the client says what to do next for the codes where there is something to do.
 _HINTS: dict[str, str] = {
+    "ended_before_output": "Read `end` and `output` to see why the job stopped.",
     "job_exists": "Pick another id, or remove the job first.",
     "name_taken": "Kill the job that holds the name, or pick another name.",
     "key_conflict": "Use a new idempotency key for a different command or id.",
@@ -289,6 +293,40 @@ class OutputLostError(SandboxError):
         super().__init__(detail)
         self.bytes = bytes
         self.offset = offset
+
+
+def _end_text(end: JobEnd) -> str:
+    if end.type == "exited":
+        return f"exited with code {end.exit_code}"
+    if end.type == "killed":
+        return f"was killed by {end.signal}"
+    return "was lost (how it ended is unknown)"
+
+
+class EndedBeforeOutputError(ConflictError):
+    """``wait_for_output``: the job ended and the text was not found. ``end`` is how it ended, ``output`` the end of
+    what was read (up to 4096 characters) and ``dropped`` the bytes that were lost and so never searched: with
+    any, or with a lost end, the text may have been printed."""
+
+    def __init__(self, *, id: str, what: str, end: JobEnd, output: str, dropped: int) -> None:  # noqa: A002
+        if dropped:
+            detail = (
+                f"job {id} {_end_text(end)}; {what} was not in the output that was still kept, and {dropped} "
+                "bytes were dropped, so it may have been printed"
+            )
+        elif end.type == "lost":
+            detail = f"job {id} {_end_text(end)}; {what} was not in the output that was read, and it may have been printed"
+        else:
+            detail = f"job {id} {_end_text(end)} without printing {what}"
+        super().__init__(detail)
+        self.id = id
+        self.end = end
+        self.output = output
+        self.dropped = dropped
+
+    @property
+    def code(self) -> str:
+        return "ended_before_output"
 
 
 class DiskFullError(IoError):

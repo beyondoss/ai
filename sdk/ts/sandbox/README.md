@@ -133,7 +133,8 @@ instead), and `stream` is `"pty"` for a terminal.
 | `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, name, retainBytes, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output({ from, encoding, gaps, signal })`                                                                                         | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
 | `job.collect({ from, remove })`                                                                                                        | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
-| `job.wait({ timeoutMs, remove, signal })`                                                                                              | the end `{ exitCode, signal, status, endedAt }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                               |
+| `job.wait({ timeoutMs, remove, signal })`                                                                                              | the end, a `JobEnd`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                                                           |
+| `job.waitForOutput(text \| RegExp, { timeoutMs, signal })`                                                                             | resolve once the job has printed it (see Waiting for output); never kills                                                                                                              |
 | `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
 | `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
 | `job.remove()`                                                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
@@ -173,6 +174,20 @@ later `keep()` without `notify` removes it. A callback is a hint: a receiver lea
 with `list`. The token is sent once and is held by no handle. Times come from the sandbox's records: `info()` has
 `startedAt` and `endedAt`, and a `JobEnd` has the same `endedAt`, read from the end's own frame (`null` from an endpoint that does not send one, never the client's clock).
 
+#### Waiting for output
+
+```ts
+const server = await sb.jobs.start("npm", ["run", "start"]);
+await server.waitForOutput(/listening on :\d+\n/, { timeoutMs: 30_000 });
+```
+
+It searches stdout and stderr, each by itself, from the oldest output still kept, so a line printed before the call
+counts, and it leaves `output()`'s position alone. A string is found however the output is cut into chunks. A `RegExp` is
+matched against output as it arrives, so `$` means the end of what has arrived, and a match longer than 16,384 characters
+(`REGEXP_WINDOW`) may be missed. Only that much is held, however much the job prints. If the job ends first it throws
+`EndedBeforeOutputError` (`code` `ended_before_output`), with `end`, the end of the `output` and `dropped`: when `dropped`
+is above 0 some output was never searched, so the text may have been printed.
+
 #### Terminals
 
 A job started with `pty: { cols, rows }` runs on a terminal and its handle is a `PtyJob`. The terminal belongs to the sandbox, so
@@ -203,7 +218,9 @@ for await (const c of view.output({ encoding: "utf8" })) screen += c.data;
 // `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 ```
 
-`exitCode` is `null` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`): the sandbox is Linux
+A `JobEnd` is `{ type: "exited", exitCode, status }`, `{ type: "killed", signal, status }` or `{ type: "lost" }` (the
+sandbox no longer knows how it ended), each with `endedAt`; check `type` and the compiler knows which fields are set.
+`exitCode` is `null` unless the shell exited, and `signal` is its Linux name (`"SIGKILL"`) or `null`: the sandbox is Linux
 whatever your machine is. A non-zero exit is a result, never an error. `wait({ remove: true })` deletes the job once its
 end was handed to you, and only that incarnation; leave it off and the job and its end stay for every other reader until
 `job.remove()`.
