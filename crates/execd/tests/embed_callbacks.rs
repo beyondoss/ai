@@ -125,7 +125,9 @@ async fn a_callback_is_owed_through_its_retries_and_not_after_the_200() {
     assert!(moved > 0, "the view never moved");
     assert!(rx.has_changed().unwrap(), "settling did not bump the view");
     assert_eq!(seen.load(Ordering::SeqCst), 3);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A receiver that says never (404) settles it; so does removing the job while a retry waits.
@@ -151,6 +153,10 @@ async fn a_stop_answer_or_a_removal_settles_it() {
         { "op": "kill", "scope": "s", "ids": ["j"], "remove": true, "grace_ms": 100 } });
     assert_eq!(post(addr2, &[], &kill).await.status, 200);
     assert_eq!(server2.activity().callbacks_owed, 0);
-    server.shutdown().await;
-    server2.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
+    server2
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

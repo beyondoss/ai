@@ -27,5 +27,7 @@ async fn serve_has_opened_every_descriptor_it_will_hold_idle_when_it_returns() {
         at_return,
         "a descriptor was opened after serve returned (it was {before} before serve)"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

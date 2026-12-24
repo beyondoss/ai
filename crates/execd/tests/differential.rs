@@ -588,5 +588,7 @@ async fn execd_agrees_with_the_host_on_random_programs() {
         "{cases} programs from seed {first} agreed in {:?}",
         started.elapsed()
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

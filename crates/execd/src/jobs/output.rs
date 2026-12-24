@@ -923,12 +923,13 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
         }
         j.follow = Some(follower.clone());
     }
-    // Before anyone is told of the job: what it already printed is there.
-    let first = follower.catch_up(ctx, cell).await;
     let (ctx, cell) = (ctx.clone(), cell.clone());
+    let (looked, first) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut failed = 0u32;
-        let mut done = first;
+        let mut done = follower.catch_up(&ctx, &cell).await;
+        // The caller may have stopped waiting.
+        let _ = looked.send(());
         loop {
             match done {
                 Ok(()) => failed = 0,
@@ -960,6 +961,9 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
             done = follower.catch_up(&ctx, &cell).await;
         }
     });
+    // Before anyone is told of the job, what it already printed is there; but a disk that does not answer
+    // holds no start: the look goes on, and is published when it ends.
+    let _ = tokio::time::timeout(FRESH, first).await;
 }
 
 impl Follower {
