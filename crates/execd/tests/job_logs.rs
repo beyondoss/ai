@@ -435,7 +435,7 @@ async fn times(a: SocketAddr) -> Vec<(String, String)> {
 }
 
 /// A line's `t` is when execd read it: two short lines 300 ms apart have times that far apart, and a restart of
-/// execd gives every line the `t` it had. Red under `mut_index_sparse_from_start`.
+/// execd gives every line the `t` it had.
 #[tokio::test]
 async fn a_lines_time_survives_a_restart() {
     let state = tempfile::tempdir().unwrap();

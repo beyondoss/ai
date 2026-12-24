@@ -839,10 +839,7 @@ async fn a_stop_does_not_wait_for_a_cgroup_that_stays() {
 
 /// X1, X2: a client that resumes through `read` at its offset sees no gap across a crash of execd:
 /// what the new execd answers from offset 0 begins with exactly what the old one answered, bytes and
-/// stderr labels, and goes on. The job writes both streams in step, past a chunk, so the ring's
-/// files and the journal's unfinished chunk are both rebuilt. Red under `mut_resume_cursor_lags`
-/// (journalled bytes are read from the spool again: repeated) and `mut_resume_end_drops_journal`
-/// (the ring ends before them: a gap).
+/// stderr labels, and goes on. The job writes both streams in step.
 #[tokio::test]
 async fn a_client_resumes_at_its_offset_across_a_crash_with_no_gap() {
     let state = tempfile::tempdir().unwrap();
@@ -895,11 +892,10 @@ async fn a_client_resumes_at_its_offset_across_a_crash_with_no_gap() {
     until(a2, "w", "ended").await;
 }
 
-/// S7: with a ledger, a job's spool (its files, journal and ring chunks) is under the jobs
+/// S7: with a ledger, a job's spool (its log among it) is under the jobs
 /// directory, never the state directory, which in a sandbox is a tmpfs: 8 MiB per job there is RAM.
 /// A `SIGHUP` restart still answers `read` at the old offsets, because the ledger names the spool by
-/// its path. The state and jobs directories are different directories. Red under
-/// `mut_spool_under_state`.
+/// its path. The state and jobs directories are different directories.
 #[tokio::test]
 async fn a_ledgers_spools_are_in_the_jobs_directory_and_survive_a_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -1460,7 +1456,7 @@ async fn a_restart_on_a_full_disk_keeps_every_line_of_kept_output() {
     ];
     let mut first = Execd::start(&settings, &[]);
     let a1 = SocketAddr::V4(first.addr);
-    // Several ring chunks, so most of it is no longer in the spool files.
+    // More than one segment of its log.
     start(
         a1,
         "j",
