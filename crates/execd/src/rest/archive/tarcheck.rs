@@ -124,8 +124,8 @@ impl Checker {
         }
     }
 
-    /// Whether the archive may end here: only after its end marker. `tar` reads one cut between members as whole,
-    /// but so would the server an upload that broke there (`framed.rs`): the marker is what says nothing is missing.
+    /// Whether the archive may end here: only after its end marker. Without it, an upload
+    /// that broke between two members (`framed.rs`) would pass for a whole archive, as it does for `tar`.
     pub(crate) fn complete(&self) -> bool {
         matches!(self.state, State::Ended)
     }
