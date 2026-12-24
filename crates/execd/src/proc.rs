@@ -584,6 +584,29 @@ pub(crate) fn group_exists(pgid: i32) -> bool {
     pgid > 1 && !matches!(killpg(Pid::from_raw(pgid), None), Err(Errno::ESRCH))
 }
 
+/// A look for processes that could not be completed: no descriptor or memory, or `/proc` (or a cgroup's
+/// list) unreadable. Never "there are none". `found` is what it saw before it failed.
+#[derive(Debug, Default)]
+pub(crate) struct Unseen {
+    pub found: Vec<u32>,
+}
+
+/// What a look for a job's processes came to.
+pub(crate) type Look = Result<Vec<u32>, Unseen>;
+
+/// The processes a caller must take to be left: `None` only when a look saw them all and there are none.
+pub(crate) fn left_of(look: Look) -> Option<Vec<u32>> {
+    match look {
+        Ok(pids) => (!pids.is_empty()).then_some(pids),
+        Err(unseen) => Some(unseen.found),
+    }
+}
+
+fn unseen(found: Vec<u32>, why: &io::Error) -> Look {
+    crate::log_error!("cannot look for a job's processes: {why}");
+    Err(Unseen { found })
+}
+
 /// The live (non-zombie) members of group `pgid`, by reading `/proc`: the pids, for an operation
 /// that reports them. A zombie never counts: the spec says a group of zombies is empty.
 #[cfg(test)]
@@ -591,7 +614,7 @@ pub(crate) fn live_members(pgid: i32) -> Vec<u32> {
     if !group_exists(pgid) {
         return Vec::new();
     }
-    live_members_scan(pgid)
+    live_members_scan(pgid).unwrap_or_default()
 }
 
 fn is_live(state: char) -> bool {
@@ -599,7 +622,7 @@ fn is_live(state: char) -> bool {
 }
 
 /// [`live_members`] by reading every process in `/proc`.
-fn live_members_scan(pgid: i32) -> Vec<u32> {
+fn live_members_scan(pgid: i32) -> Look {
     scan(pgid, None, false)
 }
 
@@ -610,14 +633,20 @@ fn live_members_scan(pgid: i32) -> Vec<u32> {
 /// One [`Scratch`] serves the whole scan, so the work here is one `openat` and one `read` per
 /// process and nothing per process on the heap: a box with two processes allocates what a box with
 /// two thousand does (`benches/proc_scan.py` counts both).
-fn scan(pgid: i32, mark: Option<&str>, strays_only: bool) -> Vec<u32> {
+fn scan(pgid: i32, mark: Option<&str>, strays_only: bool) -> Look {
     let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
+    let who = mark.map_or(Who::Execd, Who::Mark);
+    let dir = match fault::io(At::ProcList, who, || std::fs::read_dir("/proc")) {
+        Ok(dir) => dir,
+        Err(why) => return unseen(out, &why),
     };
     let me = std::process::id();
     let mut scratch = Scratch::new(mark);
-    for e in dir.flatten() {
+    for e in dir {
+        let e = match e {
+            Ok(e) => e,
+            Err(why) => return unseen(out, &why),
+        };
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
@@ -638,7 +667,10 @@ fn scan(pgid: i32, mark: Option<&str>, strays_only: bool) -> Vec<u32> {
             out.push(pid);
         }
     }
-    out
+    match scratch.starved {
+        Some(why) => unseen(out, &why),
+        None => Ok(out),
+    }
 }
 
 /// The buffers one `/proc` scan reuses: the path it opened last, the mark it looks for, and the file
@@ -730,12 +762,16 @@ pub(crate) async fn group_gone(pgid: i32, precise: bool) -> bool {
     if SUBREAPER.load(Ordering::Relaxed) && !precise {
         return false;
     }
-    off_runtime(Spare::Kernel, move || live_members_scan(pgid).is_empty()).await
+    off_runtime(Spare::Kernel, move || {
+        left_of(live_members_scan(pgid)).is_none()
+    })
+    .await
 }
 
 /// Run `f`, which blocks, on a thread of its own, never on a thread that serves. Where the process cannot make one
 /// (its process limit is reached), `f` waits its turn on the spare `which`: what `f` may wait on says which. A caller
-/// with a time limit keeps it by its own timeout. `T::default()` if `f` panics.
+/// with a time limit keeps it by its own timeout. `T::default()` if `f` panics: a default must never read as
+/// "no process is left".
 pub(crate) async fn off_runtime<T: Default + Send + 'static>(
     which: Spare,
     f: impl FnOnce() -> T + Send + 'static,
@@ -791,29 +827,42 @@ pub(crate) fn new_job_mark(seq: u64) -> String {
 /// they have gone and whatever they did to their environment; an unfenced job's are its process
 /// group's members and everything that carries its mark, by reading `/proc` (F3: the kernel says
 /// which).
-pub(crate) fn job_members(pgid: i32, mark: &str) -> Vec<u32> {
+pub(crate) fn job_members(pgid: i32, mark: &str) -> Look {
     let fence = fence::of(mark);
     match job_kernel::fence::members_source(fence.is_some()) {
-        job_kernel::fence::Source::Cgroup => fence.map_or_else(Vec::new, |f| f.members()),
+        job_kernel::fence::Source::Cgroup => {
+            fence.map_or_else(|| Ok(Vec::new()), |f| fenced_members(&f))
+        }
         job_kernel::fence::Source::Scan => members(pgid, mark, false),
+    }
+}
+
+/// What a fenced job's cgroup holds. Where its list cannot be read, its other file may still say none.
+fn fenced_members(f: &fence::Fence) -> Look {
+    match f.members() {
+        Ok(pids) => Ok(pids),
+        Err(_) if f.empty() => Ok(Vec::new()),
+        Err(why) => unseen(Vec::new(), &why),
     }
 }
 
 /// The scan behind [`job_members`]; `strays_only` keeps just the marked processes that have left
 /// the job's group.
-fn members(pgid: i32, mark: &str, strays_only: bool) -> Vec<u32> {
+fn members(pgid: i32, mark: &str, strays_only: bool) -> Look {
     scan(pgid, Some(mark), strays_only)
 }
 
 /// [`job_members`] without holding up the runtime for the `/proc` scan.
-pub(crate) async fn job_members_async(pgid: i32, mark: &str) -> Vec<u32> {
+pub(crate) async fn job_members_async(pgid: i32, mark: &str) -> Look {
     let mark = mark.to_string();
-    off_runtime(Spare::Kernel, move || job_members(pgid, &mark)).await
+    off_runtime(Spare::Kernel, move || Some(job_members(pgid, &mark)))
+        .await
+        .unwrap_or_else(|| Err(Unseen::default()))
 }
 
 /// Whether a job has no live process, for a caller that is already off the runtime. A fenced job
 /// asks its cgroup. Where execd is the subreaper a group that exists is alive (a zombie is
-/// collected at once).
+/// collected at once). `false` when it cannot be seen.
 pub(crate) fn job_empty(pgid: i32, mark: &str) -> bool {
     if let Some(f) = fence::of(mark) {
         // The leader has exited once its group is gone (a zombie is still in it, until reaped).
@@ -822,7 +871,7 @@ pub(crate) fn job_empty(pgid: i32, mark: &str) -> bool {
     if group_exists(pgid) && SUBREAPER.load(Ordering::Relaxed) {
         return false;
     }
-    job_members(pgid, mark).is_empty()
+    left_of(job_members(pgid, mark)).is_none()
 }
 
 /// Whether execd has no child at all, as the kernel answers it: `waitid` with `WNOWAIT` reports a
@@ -876,10 +925,15 @@ async fn fenced_gone(f: &Arc<fence::Fence>, leader_exited: bool) -> bool {
 
 /// Whether the leader `pid` is gone: no such process, or a zombie.
 fn leader_gone(pid: i32) -> bool {
-    u32::try_from(pid)
-        .ok()
-        .and_then(|p| Scratch::new(None).stat(p))
-        .is_none_or(|(state, _, _)| !is_live(state))
+    let Ok(pid) = u32::try_from(pid) else {
+        return true;
+    };
+    let mut scratch = Scratch::new(None);
+    match scratch.stat(pid) {
+        Some((state, _, _)) => !is_live(state),
+        // Not there to be read, unless it was the read that was refused.
+        None => scratch.starved.is_none(),
+    }
 }
 
 /// [`job_gone`] for a job this server spawned: its processes are this process's descendants, so a
@@ -971,16 +1025,37 @@ async fn scan_endings() {
         }
     }
     let mut unstaffed = Unstaffed(true);
-    while let Some(more) = off_runtime(Spare::Kernel, answer_endings).await {
-        if !more {
-            unstaffed.0 = false;
-            return;
+    let mut rest = LOOK_EVERY;
+    while let Some(next) = off_runtime(Spare::Kernel, answer_endings).await {
+        match next {
+            Pass::Idle => {
+                unstaffed.0 = false;
+                return;
+            }
+            Pass::More => rest = LOOK_EVERY,
+            Pass::Unread => {
+                tokio::time::sleep(rest).await;
+                rest = (rest * 2).min(LOOK_REST_MAX);
+            }
         }
     }
 }
 
-/// Answer those waiting now. Whether more have asked since: if not, the queue is closed.
-fn answer_endings() -> Option<bool> {
+/// The longest rest between two passes that could not read `/proc`: how late an end is seen once it can be read.
+const LOOK_REST_MAX: Duration = Duration::from_millis(500);
+
+/// What a pass leaves.
+enum Pass {
+    /// No one waits, and the queue is closed.
+    Idle,
+    /// More have asked since.
+    More,
+    /// `/proc` could not be read: who asked still waits.
+    Unread,
+}
+
+/// Answer those waiting now.
+fn answer_endings() -> Option<Pass> {
     let mut asked = locked(&ENDING)
         .as_mut()
         .map(std::mem::take)
@@ -994,7 +1069,13 @@ fn answer_endings() -> Option<bool> {
     for last in [false, true] {
         // Who has left is not scanned for.
         asked.retain(|a| !a.tx.is_closed());
-        let live = with_live("/proc", &asked);
+        let Some(live) = with_live("/proc", &asked) else {
+            // Not known to be gone, nor to be alive: an answer now would have the job wait for the slow tick.
+            if let Some(queue) = locked(&ENDING).as_mut() {
+                queue.append(&mut asked);
+            }
+            return Some(Pass::Unread);
+        };
         let mut empty = Vec::new();
         for (ending, live) in asked.into_iter().zip(live) {
             if live || last {
@@ -1010,16 +1091,16 @@ fn answer_endings() -> Option<bool> {
         }
     }
     let mut queue = locked(&ENDING);
-    let more = queue.as_ref().is_some_and(|q| !q.is_empty());
-    if !more {
-        *queue = None;
+    if queue.as_ref().is_some_and(|q| !q.is_empty()) {
+        return Some(Pass::More);
     }
-    Some(more)
+    *queue = None;
+    Some(Pass::Idle)
 }
 
 /// One pass over `/proc`: which of `asked` has a live process, in its group or carrying its mark
-/// ([`wire::is_member`], as [`scan`] has it for one job).
-fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
+/// ([`wire::is_member`], as [`scan`] has it for one job). `None`: not all of `/proc` could be read.
+fn with_live(proc: &str, asked: &[Ending]) -> Option<Vec<bool>> {
     let mut live = vec![false; asked.len()];
     // Every asker of a job, and every job under a number a later one was given.
     let mut by_group: HashMap<i32, Vec<usize>> = HashMap::new();
@@ -1028,12 +1109,11 @@ fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
         by_group.entry(a.pgid).or_default().push(i);
         by_mark.entry(a.mark.as_bytes()).or_default().push(i);
     }
-    // What could not be read is not known to be gone.
     let unread = |why: &io::Error| {
         crate::log_error!("cannot read the process table, so no job is ended by it: {why}");
-        vec![true; asked.len()]
+        None
     };
-    let dir = match std::fs::read_dir(proc) {
+    let dir = match fault::io(At::ProcList, Who::Execd, || std::fs::read_dir(proc)) {
         Ok(dir) => dir,
         Err(why) => return unread(&why),
     };
@@ -1074,49 +1154,89 @@ fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
     if let Some(why) = &scratch.starved {
         return unread(why);
     }
-    live
+    Some(live)
 }
 
 /// `sig` to the job's group, and to every other process of the job: every process of the job hears
 /// it exactly once (a `SIGINT` handler counts deliveries). A fenced job's others are the cgroup's
 /// members outside the group, and a `SIGKILL` is followed by `cgroup.kill`, which leaves the cgroup
 /// empty whatever forked meanwhile (F2); an unfenced job's are what carries its mark.
-pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
+///
+/// `false`: what has left the group could not all be seen. A `SIGKILL` went to those that were; any
+/// other signal to none of them, so that sending to them again ([`signal_strays`]) reaches each once.
+#[must_use]
+pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) -> bool {
     signal_held_group(&no_reaping(), pg, sig);
-    signal_beyond_group(pg, mark, sig);
+    signal_beyond_group(pg, mark, sig)
 }
+
+/// The jobs a signal could not look beyond the group of.
+pub(crate) type Missed = Vec<(Pg, String)>;
+
+/// How long a signal that could not look keeps looking, as long as a stop waits after its `SIGKILL`.
+const LOOK_WAIT: Duration = Duration::from_secs(1);
+const LOOK_EVERY: Duration = Duration::from_millis(20);
 
 /// [`signal_job`] for each, the finding of what is outside their groups not on a thread that serves. Each group hears it
 /// here, first: `kill(2)` waits on nothing, so neither a thread that cannot be made nor a spare that is held keeps a
 /// signal from a job's group.
-pub(crate) async fn signal_jobs(jobs: Vec<(Pg, String)>, sig: Signal) {
-    if jobs.is_empty() {
-        return;
-    }
+#[must_use]
+pub(crate) async fn signal_jobs(jobs: Vec<(Pg, String)>, sig: Signal) -> Missed {
     {
         let held = no_reaping();
         for (pg, _) in &jobs {
             signal_held_group(&held, *pg, sig);
         }
     }
+    signal_strays(jobs, sig).await
+}
+
+/// The half of [`signal_jobs`] beyond the groups: once more for those it missed.
+#[must_use]
+pub(crate) async fn signal_strays(jobs: Missed, sig: Signal) -> Missed {
+    if jobs.is_empty() {
+        return jobs;
+    }
+    let jobs = Arc::new(jobs);
+    let theirs = jobs.clone();
     off_runtime(Spare::Kernel, move || {
-        for (pg, mark) in &jobs {
-            signal_beyond_group(*pg, mark, sig);
-        }
+        let missed = theirs
+            .iter()
+            .filter(|(pg, mark)| !signal_beyond_group(*pg, mark, sig));
+        Some(missed.cloned().collect())
     })
-    .await;
+    .await
+    .unwrap_or_else(|| jobs.to_vec())
+}
+
+/// [`signal_jobs`], looking again for [`LOOK_WAIT`] for those it missed. What it returns was never seen.
+#[must_use]
+pub(crate) async fn signal_jobs_through(jobs: Vec<(Pg, String)>, sig: Signal) -> Missed {
+    let mut missed = signal_jobs(jobs, sig).await;
+    let by = tokio::time::Instant::now() + LOOK_WAIT;
+    while !missed.is_empty() && tokio::time::Instant::now() < by {
+        tokio::time::sleep(LOOK_EVERY).await;
+        missed = signal_strays(missed, sig).await;
+    }
+    for (pg, _) in &missed {
+        crate::log_error!(
+            "{sig} did not reach what left a job's process group: it could not be looked for pgid={}",
+            pg.id
+        );
+    }
+    missed
 }
 
 /// The half of [`signal_job`] that reaches what has left the group.
-fn signal_beyond_group(pg: Pg, mark: &str, sig: Signal) {
+fn signal_beyond_group(pg: Pg, mark: &str, sig: Signal) -> bool {
     fault::point_blocking(At::ProcSignal, Who::Mark(mark));
     let reaping = no_reaping();
     let fence = fence::of(mark);
     let plan = job_kernel::fence::kill_plan(fence.is_some(), sig == Signal::SIGKILL);
-    let others = match (&fence, plan.from_cgroup) {
-        (Some(f), true) => {
+    let look = match (&fence, plan.from_cgroup) {
+        (Some(f), true) => fenced_members(f).and_then(|pids| {
             let mut scratch = Scratch::new(None);
-            f.members()
+            let others = pids
                 .into_iter()
                 .filter(|&pid| {
                     // A terminal's keeper is execd's, not the job's: a signal that killed it would
@@ -1129,9 +1249,20 @@ fn signal_beyond_group(pg: Pg, mark: &str, sig: Signal) {
                         .stat(pid)
                         .is_some_and(|(_, _, pgrp)| wire::is_member(pg.id, pgrp, true, true))
                 })
-                .collect()
-        }
+                .collect();
+            match scratch.starved {
+                Some(why) => unseen(others, &why),
+                None => Ok(others),
+            }
+        }),
         _ => members(pg.id, mark, true),
+    };
+    let seen = look.is_ok();
+    let others = match look {
+        Ok(pids) => pids,
+        // A second SIGKILL does no harm; a second of another signal would be counted.
+        Err(unseen) if sig == Signal::SIGKILL => unseen.found,
+        Err(_) => Vec::new(),
     };
     // Test-only mutant: a fenced job's kill reaches its group alone, as before the fence.
     let others = if cfg!(feature = "mut_fence_kill_group_only") && fence.is_some() {
@@ -1153,7 +1284,10 @@ fn signal_beyond_group(pg: Pg, mark: &str, sig: Signal) {
         plan.cgroup_kill && !cfg!(feature = "mut_fence_kill_group_only"),
     ) {
         f.kill();
+        // The whole cgroup, seen or not.
+        return true;
     }
+    seen
 }
 
 /// `(state, ppid, pgrp)` of `pid`, from `/proc/<pid>/stat`, for the tests below.
@@ -1458,7 +1592,12 @@ pub(crate) enum Wake {
 /// waiter reads `/proc`. A host without the subreaper gets the tick every 50 ms, because its
 /// orphans go to init and nothing tells execd that they exited. Create one before the first check,
 /// so an exit that races the check is kept.
-pub(crate) struct ChildEvents(watch::Receiver<u64>);
+pub(crate) struct ChildEvents {
+    collected: watch::Receiver<u64>,
+    /// When the next look is due whatever is collected. Kept between waits: a waiter that also wakes for output or a
+    /// heartbeat drops its wait each time, and would otherwise put the look off for ever.
+    tick: tokio::time::Instant,
+}
 
 /// How long a waiter sleeps without a collection before it looks anyway: as long as a heartbeat,
 /// the delay the protocol already tolerates for a silent stream, and rare enough to cost nothing.
@@ -1490,18 +1629,28 @@ impl Waiter {
 
 impl ChildEvents {
     pub fn new() -> Self {
-        Self(reaped().subscribe())
+        Self {
+            collected: reaped().subscribe(),
+            tick: tokio::time::Instant::now() + Self::every(),
+        }
+    }
+
+    fn every() -> Duration {
+        if SUBREAPER.load(Ordering::Relaxed) {
+            GROUP_FALLBACK
+        } else {
+            Duration::from_millis(50)
+        }
     }
 
     pub async fn next(&mut self) -> Wake {
-        if !SUBREAPER.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return Wake::Tick;
-        }
         tokio::select! {
-            r = self.0.changed() => if r.is_ok() { Wake::Exit } else { Wake::Tick },
-            () = tokio::time::sleep(GROUP_FALLBACK) => Wake::Tick,
+            biased;
+            () = tokio::time::sleep_until(self.tick) => {}
+            Ok(()) = self.collected.changed(), if SUBREAPER.load(Ordering::Relaxed) => return Wake::Exit,
         }
+        self.tick = tokio::time::Instant::now() + Self::every();
+        Wake::Tick
     }
 }
 
@@ -1638,7 +1787,7 @@ mod tests {
         }
         assert!(!group_exists(pgid), "freed means the number is free");
         // A signal now names a number that is not ours: refused, whatever the number holds.
-        signal_job(pg, "no-such-mark", Signal::SIGKILL);
+        assert!(signal_job(pg, "no-such-mark", Signal::SIGKILL));
         kill_group(pg);
         // The number taken by a later spawn is not the earlier one's group: its signal is refused.
         if let Some(h) = held_groups().as_mut() {
@@ -1657,7 +1806,7 @@ mod tests {
             sp: pg.sp,
         };
         kill_group(stale);
-        signal_job(stale, "no-such-mark", Signal::SIGKILL);
+        assert!(signal_job(stale, "no-such-mark", Signal::SIGKILL));
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             other.try_wait().unwrap().is_none(),
@@ -1756,18 +1905,30 @@ mod pass_tests {
     use super::{Ending, JOB_MARK_ENV, with_live};
     use std::os::unix::process::CommandExt as _;
 
+    /// `sleep` leading a group of its own with `mark`, once its environment can be read: `spawn` returns when
+    /// the child lets go of this process's memory, a moment before its own environment is in place.
+    fn marked(mark: &str) -> std::process::Child {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .env(JOB_MARK_ENV, mark)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let environ = format!("/proc/{}/environ", child.id());
+        while !std::fs::read(&environ)
+            .unwrap()
+            .windows(mark.len())
+            .any(|w| w == mark.as_bytes())
+        {
+            std::thread::yield_now();
+        }
+        child
+    }
+
     /// One pass answers each job by its own group and its own mark, and no other job's.
     #[test]
     fn one_pass_answers_every_job_asked() {
-        let start = |mark: &str| {
-            std::process::Command::new("sleep")
-                .arg("30")
-                .env(JOB_MARK_ENV, mark)
-                .process_group(0)
-                .spawn()
-                .unwrap()
-        };
-        let mut children = [start("pass-by-group"), start("pass-by-mark")];
+        let mut children = [marked("pass-by-group"), marked("pass-by-mark")];
         let asked = |pgid, mark: &str| Ending {
             pgid,
             mark: mark.to_string(),
@@ -1787,18 +1948,13 @@ mod pass_tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert_eq!(live, [true, true, false]);
+        assert_eq!(live.unwrap(), [true, true, false]);
     }
 
     /// Two who ask about one live job (its supervisor and a stop, or a caller that asked again) are both told.
     #[test]
     fn every_asker_of_a_job_is_answered() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .env(JOB_MARK_ENV, "pass-twice")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = marked("pass-twice");
         let group = i32::try_from(child.id()).unwrap();
         let asked = |pgid, mark: &str| Ending {
             pgid,
@@ -1816,7 +1972,8 @@ mod pass_tests {
         );
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!((by_group, by_mark), (vec![true; 2], vec![true; 2]));
+        assert_eq!(by_group.unwrap(), [true; 2]);
+        assert_eq!(by_mark.unwrap(), [true; 2]);
     }
 
     /// A process table that cannot be read ends no job.
@@ -1827,7 +1984,7 @@ mod pass_tests {
             mark: "pass-unread".to_string(),
             tx: tokio::sync::oneshot::channel().0,
         };
-        assert_eq!(with_live("/proc/no-such", &[asked]), [true]);
+        assert_eq!(with_live("/proc/no-such", &[asked]), None);
     }
 }
 
