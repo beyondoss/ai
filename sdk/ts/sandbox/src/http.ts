@@ -139,6 +139,11 @@ export interface Request {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** A function makes a fresh stream each time the request is sent. */
   body?: string | Uint8Array | (() => ReadableStream<Uint8Array>) | undefined;
+  /**
+   * The body can be made only once, so the request is never sent again. A token source is asked before it is sent,
+   * since a `401` cannot be answered by retrying.
+   */
+  once?: boolean | undefined;
   headers?: Record<string, string> | undefined;
   /** The whole exchange's limit; absent: none. */
   deadlineMs?: number | undefined;
@@ -454,8 +459,11 @@ export class HttpTransport implements Transport {
 
   /** One request, with the one `401` token refresh: the only retry this client makes. */
   private async request(url: string, r: Request): Promise<Exchange> {
-    let ex = await this.send(url, r, false);
-    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
+    const once = r.once === true;
+    let ex = await this.send(url, r, once);
+    if (
+      !once && ex.res.status === 401 && typeof this.tokenSource === "function"
+    ) {
       ex.close();
       ex = await this.send(url, r, true);
     }
@@ -827,20 +835,43 @@ class HttpFiles implements FileRoutes {
 
   async write(
     path: string,
-    data: Uint8Array,
+    data: Uint8Array | ReadableStream<Uint8Array>,
     condition: WriteCondition,
   ): Promise<EtagStat> {
     const query: Operations["writeFile"]["parameters"]["query"] = { path };
-    const v = await this.answer(`write ${path}`, target("/v1/files", query), {
+    const url = target("/v1/files", query);
+    const request: Request = {
       method: "PUT",
       headers: {
         "content-type": "application/octet-stream",
         ...asHeaders(condition),
       },
-      body: data,
       deadlineMs: TRANSFER_TIMEOUT_MS,
-    });
-    return this.withEtag(v);
+    };
+    if (data instanceof Uint8Array) {
+      request.body = data;
+      return this.withEtag(
+        await this.answer(`write ${path}`, url, request),
+      );
+    }
+    const source = chunksOf(data);
+    let body: SentBody | undefined;
+    request.once = true;
+    request.body = () => (body = sentBody(source)).stream;
+    try {
+      return this.withEtag(await this.answer(`write ${path}`, url, request));
+    } catch (e) {
+      const thrown = body?.failed ? body.failed.error : e;
+      // A body that never left whole is one execd cannot have applied.
+      if (!body?.whole && thrown instanceof SandboxError) {
+        thrown.nothingWritten = true;
+      }
+      throw thrown;
+    } finally {
+      // Closed even if the request failed before it asked for the body.
+      if (body) body.stop();
+      else close(source);
+    }
   }
 
   async list(query: ListQuery): Promise<Listing> {
@@ -896,36 +927,19 @@ class HttpFiles implements FileRoutes {
 
   async uploadArchive(
     path: string,
-    body: () => AsyncIterator<Uint8Array>,
+    source: () => AsyncIterator<Uint8Array>,
   ): Promise<void> {
     const query: Operations["writeArchive"]["parameters"]["query"] = { path };
-    // What the source threw, which `fetch` would report as its own failure.
-    let failed: { error: unknown } | undefined;
-    const stream = () => {
-      failed = undefined;
-      const source = body();
-      return new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          try {
-            const next = await source.next();
-            if (next.done) controller.close();
-            else controller.enqueue(next.value);
-          } catch (error) {
-            failed = { error };
-            // An errored body ends the request short, so execd applies nothing.
-            controller.error(error);
-          }
-        },
-        async cancel() {
-          await source.return?.();
-        },
-      });
-    };
+    let body: SentBody | undefined;
     try {
       const ex = await this.t.call(target("/v1/files/archive", query), {
         method: "PUT",
         headers: { "content-type": "application/x-tar" },
-        body: stream,
+        body: () => {
+          body?.stop();
+          body = sentBody(source());
+          return body.stream;
+        },
         deadlineMs: TRANSFER_TIMEOUT_MS,
       });
       try {
@@ -936,7 +950,9 @@ class HttpFiles implements FileRoutes {
         ex.close();
       }
     } catch (e) {
-      throw failed ? failed.error : e;
+      throw body?.failed ? body.failed.error : e;
+    } finally {
+      body?.stop();
     }
   }
 
@@ -1041,6 +1057,87 @@ class HttpFiles implements FileRoutes {
       retryAfterOf(ex.res),
     );
   }
+}
+
+/** A request body being sent from a source of chunks. */
+interface SentBody {
+  stream: ReadableStream<Uint8Array>;
+  /** The source ended and the body was closed: the endpoint may have all of it. */
+  whole: boolean;
+  /** What the source threw, which `fetch` would report as its own failure. */
+  failed: { error: unknown } | undefined;
+  /** The request is over: close the source, and send nothing more. */
+  stop(): void;
+}
+
+/** Close a source nobody reads any longer. The request's own outcome is what its caller is told. */
+function close(source: AsyncIterator<Uint8Array>): void {
+  source.return?.().catch(() => {});
+}
+
+/** A body that holds one chunk of `source` at a time. */
+function sentBody(source: AsyncIterator<Uint8Array>): SentBody {
+  // Once stopped, the stream may already be cancelled, and the source may be ending because we closed it: what a
+  // pending chunk brings is neither sent, nor the end of the body, nor an error.
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    close(source);
+  };
+  const body: SentBody = {
+    whole: false,
+    failed: undefined,
+    stop,
+    stream: new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        let next: IteratorResult<Uint8Array>;
+        try {
+          next = await source.next();
+        } catch (error) {
+          if (stopped) return;
+          body.failed = { error };
+          // An errored body ends the request short, so execd applies nothing.
+          controller.error(error);
+          return;
+        }
+        if (stopped) return;
+        if (next.done) {
+          body.whole = true;
+          controller.close();
+        } else controller.enqueue(next.value);
+      },
+      cancel: stop,
+    }),
+  };
+  return body;
+}
+
+/**
+ * The chunks of a caller's stream, which is taken for good: it stays locked, so sending it again is refused rather
+ * than writing what is left of it. `return` cancels it, which also ends a read that is waiting.
+ */
+function chunksOf(
+  stream: ReadableStream<Uint8Array>,
+): AsyncIterator<Uint8Array> {
+  if (stream.locked) {
+    throw new InvalidRequestError(
+      "the stream is locked: it is being read, or was already sent",
+    );
+  }
+  const reader = stream.getReader();
+  return {
+    async next() {
+      const r = await reader.read();
+      return r.done
+        ? { done: true, value: undefined }
+        : { done: false, value: r.value };
+    },
+    async return() {
+      await reader.cancel();
+      return { done: true, value: undefined };
+    },
+  };
 }
 
 const isKind = (v: unknown): v is Stat["kind"] =>

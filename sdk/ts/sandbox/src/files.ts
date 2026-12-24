@@ -182,10 +182,14 @@ export class Files {
    * Replace the file's whole content, atomically, making missing parent directories. Keeps the file's owner and
    * mode, and writes through symlinks. A condition that does not hold is `PreconditionFailedError`, and nothing
    * is written.
+   *
+   * A stream is sent as it is read, never held whole, and no length is needed. It can be sent once: the call takes
+   * it (it stays locked), closes it however the call ends, and never retries. If the stream fails, its own error is
+   * thrown and nothing is written. Any other error says in `nothingWritten` whether the file can have changed.
    */
   async write(
     path: string,
-    data: Uint8Array | string,
+    data: Uint8Array | string | ReadableStream<Uint8Array>,
     options: WriteOptions = {},
   ): Promise<EtagStat> {
     const { ifUnchanged, createOnly } = options;
@@ -274,7 +278,10 @@ export class Files {
 
 /** A path below a file names nothing, as `stat` and every other client say. */
 function belowFile(e: unknown): unknown {
-  return e instanceof NotADirectoryError ? new NotFoundError(e.detail) : e;
+  if (!(e instanceof NotADirectoryError)) return e;
+  const missing = new NotFoundError(e.detail);
+  missing.nothingWritten = e.nothingWritten;
+  return missing;
 }
 
 /** The file routes of a transport, or `not_offered` for one without them. */
