@@ -1,4 +1,4 @@
-# @beyond.dev/sandbox
+# @beyond.dev/execd
 
 **Connect to any sandbox that speaks the exec protocol.** This package does **not** create, pause, or
 destroy VMs — lifecycle stays with the platform that gave you the URL (Beyond, E2B with
@@ -7,7 +7,7 @@ read and write files atomically, search, and keep background jobs. No runtime de
 and web streams, on Node 18+ and Bun.
 
 ```ts
-import { Sandbox } from "@beyond.dev/sandbox";
+import { Sandbox } from "@beyond.dev/execd";
 
 const sb = await Sandbox.connect({
   url: process.env.EXEC_URL!,
@@ -46,7 +46,8 @@ Transport  run, stream, jobs                           raw exec; replace it with
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
    `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal). One protocol, no versions: every endpoint is `execd`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
-   a `401`, retrying that request once. That is the only retry the package makes.
+   a `401`, retrying that request once. That is the only retry the package makes. It never follows a
+   redirect: that would replay the command, and your headers, at another address.
 2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything but the transport, so a helper
    you write has the same powers. `Files` looks at the sandbox once, in ONE `sh -c` round trip on the first operation that
    needs it (`read`, `list`, `search` — a write needs nothing and never probes): `rg` or GNU `grep` or busybox `grep`;
@@ -65,7 +66,7 @@ a pipeline, run a **fixed** script and pass variables as `$1`, `$2`:
 ```ts
 await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
 // or Files.sh for the same argv shape:
-import { sh } from "@beyond.dev/sandbox";
+import { sh } from "@beyond.dev/execd";
 await transport.run("sh", sh("find \"$1\" -name \"$2\"", [dir, "*.ts"]));
 ```
 
@@ -289,7 +290,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 ## Bring your own transport
 
 ```ts
-import { Files, type Transport } from "@beyond.dev/sandbox";
+import { Files, type Transport } from "@beyond.dev/execd";
 
 const overSsh: Pick<Transport, "run"> = {
   async run(command, args, { stdin, timeoutMs } = {}) {

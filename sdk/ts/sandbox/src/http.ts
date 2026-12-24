@@ -429,6 +429,9 @@ export class HttpTransport implements Transport {
         method: json === null ? "GET" : "POST",
         headers,
         ...(json === null ? {} : { body: json }),
+        // The endpoint is fixed: following a redirect would replay the command and hand the
+        // configured headers to another origin. The 3xx is the answer, and it is not a success.
+        redirect: "manual",
         signal: ctl.signal,
       });
     } catch (e) {

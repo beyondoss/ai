@@ -24,6 +24,33 @@ const kindOf = async (p: Promise<unknown>): Promise<string> => {
   }
 };
 
+describe("redirects", () => {
+  // A redirect would replay the command, and carry every custom header, at an origin nobody chose.
+  it.each([301, 302, 303, 307, 308])(
+    "refuses a %d and sends nothing to its target",
+    async (status) => {
+      const target = await endpoint((_, res) => json(res, 200, ok("hijacked")));
+      const e = await endpoint((_, res) => {
+        res.writeHead(status, { location: target.url });
+        res.end();
+      });
+      const t = new HttpTransport({
+        url: e.url,
+        token: "sekret",
+        headers: { "x-traffic-token": "also-sekret" },
+      });
+      await expect(t.run("true", [])).rejects.toMatchObject({
+        kind: "endpoint",
+        status,
+      });
+      const logs = await t.openLogs(new URLSearchParams(), { follow: false });
+      expect(logs.status).toBe(status);
+      expect(e.requests).toHaveLength(2);
+      expect(target.requests).toHaveLength(0);
+    },
+  );
+});
+
 describe("HttpTransport.run", () => {
   it("posts the request envelope with the bearer and returns bytes", async () => {
     const e = await endpoint((_, res) => json(res, 200, ok("héllo", 3, "err")));

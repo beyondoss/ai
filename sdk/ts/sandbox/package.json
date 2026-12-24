@@ -1,5 +1,5 @@
 {
-  "name": "@beyond.dev/sandbox",
+  "name": "@beyond.dev/execd",
   "version": "0.1.0-dev",
   "description": "Run commands, read and write files, search and keep jobs in a Beyond sandbox over the exec protocol. Zero dependencies.",
   "type": "module",

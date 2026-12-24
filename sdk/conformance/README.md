@@ -2,7 +2,7 @@
 
 One specification, one set of scenarios, and a reference check, for the family of
 clients that drive a sandbox over the exec protocol: the Rust crate
-`beyond-sandbox`, the MCP server `sandbox-mcp`, `@beyond.dev/sandbox` (TypeScript)
+`beyond-sandbox`, the MCP server `sandbox-mcp`, `@beyond.dev/execd` (TypeScript)
 and `beyond-sandbox` (Python). They must behave identically.
 
 | file                                     | what it is                                                                                                                                                           |
