@@ -2484,6 +2484,19 @@ async fn archive_errors() {
         .await;
     is_err(&a, 400, "invalid_archive");
     assert!(!fx.p("dest").exists(), "nothing was made");
+    // A tar cut between members, or before the first: without its end-of-archive blocks it is not whole.
+    for cut in [tar_member("f", b'0', 0o644, "", b"new"), Vec::new()] {
+        let a = fx
+            .put(
+                "/v1/files/archive",
+                &[("path", &fx.rel("dest"))],
+                &[("Content-Type", "application/x-tar")],
+                &cut,
+            )
+            .await;
+        is_err(&a, 400, "invalid_archive");
+        assert!(!fx.p("dest").exists(), "nothing was made");
+    }
     // Members that would land outside the destination are refused, and nothing escapes.
     for (label, members) in [
         (

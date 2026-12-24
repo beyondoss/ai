@@ -33,14 +33,20 @@ pub enum After {
     Sent(u32),
     /// The step is over: answered, or applied.
     Done(u32),
-    /// The request of `step` reached the point.
+    /// The request of `step` reached the point, or is over.
     Reached { point: String, step: u32 },
+    /// The fault `step` has waiting at the point was applied: being over is not enough. A plan uses
+    /// it where the point can come after the answer and nothing that follows is needed to get there.
+    Struck { point: String, step: u32 },
 }
 
 impl After {
     pub fn step(&self) -> u32 {
         match self {
-            Self::Sent(s) | Self::Done(s) | Self::Reached { step: s, .. } => *s,
+            Self::Sent(s)
+            | Self::Done(s)
+            | Self::Reached { step: s, .. }
+            | Self::Struck { step: s, .. } => *s,
         }
     }
 }

@@ -574,7 +574,7 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     if !tar_gone {
         if !check.complete() {
             drop(kill);
-            return Err(invalid_archive("it ends inside a member"));
+            return Err(invalid_archive("it ends before its end-of-archive blocks"));
         }
         // The end marker is ours, so what tar reads is what was checked.
         let _ = fault::write_all_async(At::UploadStageWrite, Who::Path(stage), &[0u8; 1024], |b| {
