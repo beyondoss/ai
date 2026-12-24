@@ -143,8 +143,14 @@ impl Spec {
     }
 
     /// Start it as the leader of a new process group, on `stdio`, in the cgroup whose `cgroup.procs`
-    /// is `procs`. Its pid; the caller reaps it.
-    pub fn spawn(self, stdio: [OwnedFd; 3], procs: Option<OwnedFd>) -> io::Result<u32> {
+    /// is `procs`, with the soft open file limit `nofile` where that is not this process's. Its pid; the
+    /// caller reaps it.
+    pub fn spawn(
+        self,
+        stdio: [OwnedFd; 3],
+        procs: Option<OwnedFd>,
+        nofile: Option<u64>,
+    ) -> io::Result<u32> {
         let [stdin, stdout, stderr] = stdio;
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
@@ -154,8 +160,8 @@ impl Spec {
             .stderr(Stdio::from(stderr))
             .process_group(0);
         set_env(&mut cmd, &self.env);
-        if procs.is_some() || self.reset_oom {
-            execd_cgroup::enter_on_spawn(&mut cmd, procs.map(File::from), self.reset_oom);
+        if procs.is_some() || self.reset_oom || nofile.is_some() {
+            execd_cgroup::enter_on_spawn(&mut cmd, procs.map(File::from), self.reset_oom, nofile);
         }
         cmd.spawn().map(|c| c.id())
     }

@@ -435,6 +435,8 @@ struct Server {
     signals: Option<OwnedFd>,
     /// The umask the keeper was started with: its jobs', not its own.
     umask: Mode,
+    /// The soft open file limit it was started with, where it raised its own: its jobs' ([`raise_nofile`]).
+    nofile: Option<u64>,
 }
 
 /// The epoll data of the listener; a connection's is its number, a pipe's `PIPE | job << 1 | stream`.
@@ -568,7 +570,13 @@ impl Server {
 
     /// Take the job `mark`'s pipes, to copy into a log of the spool directory `dir` that keeps `limit`
     /// bytes of them.
-    fn hold(&mut self, mark: &str, dir: OwnedFd, limit: u64, pipes: [OwnedFd; 2]) -> bool {
+    fn hold(
+        &mut self,
+        mark: &str,
+        dir: OwnedFd,
+        limit: u64,
+        pipes: [OwnedFd; 2],
+    ) -> io::Result<()> {
         for r in &pipes {
             let _ = rustix::fs::fcntl_setfl(r, OFlags::NONBLOCK);
         }
@@ -576,7 +584,7 @@ impl Server {
             Ok(log) => log,
             Err(e) => {
                 say!("execd keeper: cannot make a job's log mark={mark}: {e}");
-                return false;
+                return Err(e);
             }
         };
         self.next += 1;
@@ -614,8 +622,9 @@ impl Server {
         let armed = self.jobs.get(&id).is_some_and(|j| j.armed == [true; 2]);
         if !armed {
             self.forget(mark);
+            return Err(io::Error::other("a pipe cannot be watched"));
         }
-        armed
+        Ok(())
     }
 
     fn forget(&mut self, mark: &str) {
@@ -629,8 +638,9 @@ impl Server {
     fn start(&mut self, conn: u64, mark: &str, limit: u64, fds: Vec<OwnedFd>) -> (u8, i32) {
         let mut fds = fds.into_iter();
         let (Some(dir), Some(spec), Some(stdin)) = (fds.next(), fds.next(), fds.next()) else {
+            // Fewer than were sent: this process is at its descriptor limit.
             say!("execd keeper: a job's start lacks descriptors mark={mark}");
-            return (2, 0);
+            return (0, Errno::MFILE.raw_os_error());
         };
         let piped = Spec::from_file(spec).and_then(|spec| {
             let pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
@@ -647,11 +657,11 @@ impl Server {
             Ok(p) => p,
             Err(e) => {
                 say!("execd keeper: cannot make a job's pipes mark={mark}: {e}");
-                return (2, 0);
+                return no_room(&e);
             }
         };
-        if !self.hold(mark, dir, limit, [r_out, r_err]) {
-            return (2, 0);
+        if let Err(e) = self.hold(mark, dir, limit, [r_out, r_err]) {
+            return no_room(&e);
         }
         // Asked after the disk work: execd has refused a start this late, and nothing may run for it.
         if crate::kept::now() >= spec.by {
@@ -662,7 +672,7 @@ impl Server {
         fault::point_blocking(At::KeeperExec, Who::Mark(mark));
         rustix::process::umask(self.umask);
         let by = spec.by;
-        let pid = spec.spawn([stdin, w_out, w_err], fds.next());
+        let pid = spec.spawn([stdin, w_out, w_err], fds.next(), self.nofile);
         rustix::process::umask(Mode::from_raw_mode(0o077));
         match pid {
             // The spawn hung past the limit: execd has refused this start, so nothing would own the program.
@@ -780,7 +790,7 @@ impl Server {
                     return;
                 };
                 let taken = self.hold(mark, dir, limit, [r_out, r_err]);
-                self.reply(conn, b'A', if taken { b'0' } else { b'1' }, mark);
+                self.reply(conn, b'A', if taken.is_ok() { b'0' } else { b'1' }, mark);
             }
             b'X' => {
                 let (v, n) = self.start(conn, mark, limit, fds);
@@ -932,6 +942,38 @@ pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// The reply to `X` where the job's pipes or log could not be made: out of descriptors is said as such, so the
+/// caller hears that it may try again.
+fn no_room(e: &io::Error) -> (u8, i32) {
+    if crate::proc::out_of_fds(e) {
+        (0, e.raw_os_error().unwrap_or(0))
+    } else {
+        (2, 0)
+    }
+}
+
+/// Raise this process's soft open file limit to its hard one: it holds five descriptors for every running
+/// job (two pipes, the log, its directory and the spool's), and execd's own soft limit (1024, where whoever embeds it did not raise it) is 200 of them. What
+/// it was, where it was raised: a job is started with that one, never with this process's.
+fn raise_nofile() -> Option<u64> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let was = getrlimit(Resource::Nofile);
+    let soft = was
+        .current
+        .filter(|&soft| was.maximum.is_none_or(|hard| soft < hard))?;
+    let all = Rlimit {
+        current: was.maximum,
+        maximum: was.maximum,
+    };
+    match setrlimit(Resource::Nofile, all) {
+        Ok(()) => Some(soft),
+        Err(e) => {
+            say!("execd keeper: cannot raise the open file limit: {e}");
+            None
+        }
+    }
+}
+
 /// The keeper as a process of its own: detach from what execd handed it, then serve.
 fn keeper(durable: bool) -> io::Result<()> {
     let umask = rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -944,6 +986,7 @@ fn keeper(durable: bool) -> io::Result<()> {
     rustix::process::setsid()?;
     // Nothing of execd's working directory is held.
     rustix::process::chdir("/")?;
+    let nofile = raise_nofile();
     // With a ledger this process starts the jobs: their orphans are its to collect, and `SIGCHLD`
     // is read in its loop.
     let signals = if durable {
@@ -952,7 +995,7 @@ fn keeper(durable: bool) -> io::Result<()> {
     } else {
         None
     };
-    serve(base, first, durable, signals, umask)
+    serve(base, first, durable, signals, umask, nofile)
 }
 
 /// The keeper's loop over the spool base `base` and the connection `first` to the execd that started
@@ -963,6 +1006,7 @@ fn serve(
     durable: bool,
     signals: Option<OwnedFd>,
     umask: Mode,
+    nofile: Option<u64>,
 ) -> io::Result<()> {
     let name = format!("keeper-{}.sock", std::process::id());
     let listener = seqpacket()?;
@@ -987,6 +1031,7 @@ fn serve(
         next: LISTENER,
         signals,
         umask,
+        nofile,
     };
     if let Some(signals) = &s.signals {
         s.watch(signals.as_fd(), SIGNALS)?;
@@ -1306,7 +1351,8 @@ impl Keeper {
                         .stack_size(256 << 10)
                         .spawn(move || {
                             // No ledger (a ledger's keeper is a process): no job is started here.
-                            if let Err(e) = serve(base, theirs, durable, None, Mode::empty()) {
+                            if let Err(e) = serve(base, theirs, durable, None, Mode::empty(), None)
+                            {
                                 crate::log_warn!("the output keeper failed: {e}");
                             }
                         })

@@ -3425,6 +3425,9 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                     finish_output(ctx, &cell).await;
                 }
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                if proc::out_of_fds(&e) {
+                    return Refused::Full.resp();
+                }
                 return Refused::StartFailed(why.trim_end().to_string()).resp();
             }
         },
@@ -4012,6 +4015,8 @@ async fn finish_output(ctx: &Arc<Ctx>, cell: &JobCell) {
 fn spool_failure(e: &std::io::Error) -> Refused {
     if e.kind() == std::io::ErrorKind::StorageFull {
         Refused::DiskFull("the sandbox's disk is full: no room for the job's output")
+    } else if proc::out_of_fds(e) {
+        Refused::Full
     } else {
         Refused::StartFailed("cannot make the job's output spool".into())
     }
