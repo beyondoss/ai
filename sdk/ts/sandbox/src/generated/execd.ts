@@ -289,7 +289,7 @@ export interface paths {
         };
         /**
          * List a directory
-         * @description Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured (`ignore=false`: neither). Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.
+         * @description Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured (`ignore=false`: neither). Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A folder or entry below `path` that cannot be read is counted in `skipped_unreadable`; `path` itself is the error. A client that disconnects stops the list.
          */
         get: operations["listFiles"];
         put?: never;
@@ -775,6 +775,8 @@ export interface components {
              * @enum {string}
              */
             truncated_by?: "limit" | "scan";
+            /** @description Files and folders below `path` that could not be read and so may be missing from `entries` (no permission, or an I/O error); absent when none. One that vanished during the list is not counted, nor is what `depth` does not enter. */
+            skipped_unreadable?: number;
         };
         FileSearch: {
             /** @description Sorted by (path, line). Whatever was found before a cut is kept. */
@@ -783,7 +785,7 @@ export interface components {
                 path: string;
                 /** @description 1-based. */
                 line: number;
-                /** @description Clipped at 500 characters plus a `… [truncated]` suffix. */
+                /** @description A line over 500 characters is cut to 500 of them. The first 500 are followed by `… [truncated]`; a match line whose first match starts past character 250 of them gives the characters around that match instead, as `… TEXT … [truncated; columns A-B of N]` (no `…` after TEXT when it ends the line). */
                 text: string;
                 /** @description False for a context line. */
                 is_match: boolean;
@@ -795,6 +797,8 @@ export interface components {
              * @enum {string}
              */
             truncated_by?: "limit" | "scan";
+            /** @description Files and folders below `path` that could not be read and so were not searched (no permission, or an I/O error); absent when none. One that vanished during the search is not counted. */
+            skipped_unreadable?: number;
         };
         /** @description The RPC envelope. Unknown members are ignored (unlike `/v1`). */
         RpcRequest: {

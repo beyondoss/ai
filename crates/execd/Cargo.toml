@@ -670,6 +670,7 @@ crc32c = "0.6"
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }
 # The file routes' list and search, in process: the walk and the matcher `rg` is made of (`src/rest/fsops.rs`).
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 http-body-util = "0.1"

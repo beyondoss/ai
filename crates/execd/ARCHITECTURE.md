@@ -208,7 +208,9 @@ List and search honour `.gitignore`/`.ignore` files with or without a repository
 (with `ignore=false` they read no ignore file and walk `.git` too), and give
 entries in depth-first order sorted by name, as `ignore` does; search matches with `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Both walk with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them (the scan budget must count them) and opens ignore files in a way a FIFO blocks. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
-unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
+unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`). A search
+and a list count what they could not read below the root, directories and files (`skipped_unreadable`, absent when none;
+what is gone is not counted).
 
 **Download progress** (`files::Sink`, file and archive reads). The idle time is not per piece handed to hyper, which a slow client
 takes minutes over: it expires only when the connection's peer has taken nothing for all of it. `http::Transport` measures that as

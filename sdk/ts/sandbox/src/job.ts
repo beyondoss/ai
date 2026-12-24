@@ -183,7 +183,10 @@ export interface JobStdin {
   end(): Promise<void>;
   /** The bytes applied so far (asks the sandbox once, for a handle from `get` or `resume`). */
   position(): Promise<number>;
-  /** An explicit position, for a writer that tracks its own (wire `at`). */
+  /**
+   * An explicit position, for a writer that tracks its own (wire `at`). One write is at most 128 KiB: more is
+   * `InvalidRequestError` and nothing is sent.
+   */
   writeAt(
     at: number,
     data: Uint8Array | string,

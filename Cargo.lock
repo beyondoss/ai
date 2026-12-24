@@ -506,6 +506,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "getrandom 0.3.4",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "hegeltest",

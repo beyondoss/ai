@@ -18,9 +18,9 @@ const { exitCode, stdoutText } = await sb.exec("uname", ["-sr"]); // argv, not a
 await sb.files.write("/work/hello.txt", "hello\n"); // atomic, keeps the file's mode
 console.log(await sb.files.readText("/work/hello.txt"));
 
-const { hits } = await sb.files.search({
+const { matches } = await sb.files.search({
   pattern: "hel+o",
-  root: "/work",
+  path: "/work",
   before: 1,
   after: 1,
 });
@@ -32,7 +32,7 @@ const dev = await sb.jobs.start("npm", ["run", "dev"]); // survives this process
 
 **Proven, not claimed.** The package's tests run every call against a real `execd`, and it ships a conformance driver
 (`dist/driver.mjs`) for the shared scenarios of [`sdk/conformance`](../../conformance/README.md). Files are execd's `/v1`
-routes; only `mkdir` and `search` are commands. The types of every `/v1` request and answer are generated from execd's OpenAPI
+routes; only `mkdir` is a command. The types of every `/v1` request and answer are generated from execd's OpenAPI
 document (`mise run generate:ts-types`).
 
 ## Three layers, each usable alone
@@ -46,9 +46,9 @@ Transport  run, stream, jobs, files                    replace it with ssh, dock
 1. **Transport** is the whole interface a sandbox needs:
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
    `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal), and optionally
-   `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` and `search` is `not_offered`.
+   `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` is `not_offered`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
-   a `401`, retrying that request once. That is the only retry the package makes. It never follows a
+   a `401`, retrying that request once (never a streamed write). That is the only retry the package makes. It never follows a
    redirect: that would replay the command, and your headers, at another address.
 2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything
    but the transport, so a helper you write has the same powers.
@@ -69,11 +69,12 @@ await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
 
 `sb.exec()` returns `stdout` and `stderr` as `Uint8Array` (`stdoutText` and `stderrText` are the lossy UTF-8 views). On the wire
 both are standard base64, so a `tar`, a `gzip` or a `cat` of a binary comes back intact. The file and job helpers decode output
-as text in one place (`text()` in `src/bytes.ts`).
+as text in one place (`text()` in `src/bytes.ts`). A program the command leaves running is killed when the command ends;
+`background` names each (`{ pid, argv0 }`). Run a server as a job instead.
 
 ### Files
 
-Paths are absolute, or relative to execd's root. Each call but `search` is one request; a refusal is a typed error with
+Paths are absolute, or relative to execd's root. Each call is one request; a refusal is a typed error with
 execd's `code`.
 
 | call                                                        | notes                                                                                                                                                       |
@@ -83,10 +84,20 @@ execd's `code`.
 | `write(path, data, { ifUnchanged, createOnly })`            | atomic; makes parents; keeps owner and mode; writes through symlinks; answers the stat with its `etag`. A condition that fails is `PreconditionFailedError` |
 | `delete(path, { recursive })`                               | the path itself, never a link's target; a non-empty directory needs `recursive` (`directory_not_empty`); a path ending in `.` or `..` is refused            |
 | `mkdir(path)`                                               | `mkdir -p`, the one command: execd has no route for it                                                                                                      |
-| `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy }`                                        |
-| `search({ pattern, root, literal, ignoreCase, glob, ... })` | a command: `rg`, else GNU or busybox `grep`, whose regex and ignore rules differ; `{ hits, truncated, note }`                                               |
+| `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy, skippedUnreadable }`                     |
+| `search({ pattern, path, literal, ignoreCase, glob, ... })` | execd's one engine; skips ignored files unless `ignore: false`; `{ matches, truncated, truncatedBy, skippedUnreadable }`                                    |
 
 A read or list gives up after 120 s of silence; a write or upload after 600 s.
+
+`write` takes a string, bytes or a `ReadableStream<Uint8Array>`. A stream is sent as it is read, never held whole, and
+no length is needed. It can be sent once: the call takes it (it stays locked), closes it however the call ends and never
+retries, not even on a `401`; a token function is asked before each such write. If the stream fails, its own error is
+thrown and nothing is written. Any other error has `nothingWritten: true` when the body never left whole, so the file
+cannot have changed; `false` says nothing either way, and `code` does.
+
+```ts
+await sb.files.write("/work/model.bin", (await fetch(url)).body!);
+```
 
 ### Time limits
 
@@ -138,7 +149,7 @@ instead), and `stream` is `"pty"` for a terminal.
 | `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
 | `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
 | `job.remove()`                                                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
-| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin; a handle from `get` asks the sandbox where it is first                                                                                                               |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin, at most 128 KiB a write; a handle from `get` asks the sandbox where it is first                                                                                      |
 | `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                                       | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
 | `job.cursor` / `sb.jobs.resume(cursor)`                                                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
 | `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                                       | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
@@ -258,7 +269,8 @@ command with `env`. The transport asks once (`GET /v1/jobs`).
 ### Logs
 
 `sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
-`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. An entry of a type this version does not know, from a newer sandbox, is
+`{ type: "unknown", kind, raw }`, given in its place. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
 `until`, `tail`, `limit` (lines in all), `context`, `follow` and `allScopes`. Without `follow` it reads to the end.
 With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
 ends once that time has passed; leave the loop, or abort
@@ -344,7 +356,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 ## Bring your own transport
 
 `Transport` is the seam. A `Pick<Transport, "run" | "files">` is enough for `new Files(transport)`: without `files` only
-`mkdir` and `search` work. Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero
+`mkdir` works. Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero
 is a result.
 
 ## Write your own helper

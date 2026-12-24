@@ -251,6 +251,25 @@ describe("logs with follow", () => {
     60_000,
   );
 
+  it("hands over an entry of a type it does not know, and goes on past it", async () => {
+    const later = { type: "oom_killed", t: T, job: "web", run: 1 };
+    const log = lines(0, 6);
+    log[1] = later as unknown as LogEntry;
+    const s = await server(log, [{ end: true }]);
+    const want = [0, "unknown", 2, 3, 4, 5];
+    const followed = await take(s.sandbox.logs({ ...follow, tail: 100 }), 6);
+    expect(offsets(followed)).toEqual(want);
+    expect(followed[1]).toEqual({
+      type: "unknown",
+      kind: "oom_killed",
+      raw: later,
+    });
+    const read = await server(log);
+    expect(offsets(await all(read.sandbox.logs({ since: "1h" })))).toEqual(
+      want,
+    );
+  });
+
   it("a cut between a line and its cursor frame drops the line and reads it again", async () => {
     const log = lines(0, 6);
     const first = "{}\n"

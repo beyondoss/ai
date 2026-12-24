@@ -83,7 +83,6 @@ export const OPS = [
   "write_if_unchanged",
   "mkdir",
   "list",
-  "search",
   "upload",
   "download",
   "extract",
@@ -139,7 +138,6 @@ export class Driver {
             ? tokenFromCommand(this.cfg.tokenCmd)
             : this.cfg.bearer || undefined,
         }),
-        { files: { searchEngine: this.cfg.caps?.searchEngine } },
       ),
     );
     return this.connected;
@@ -505,33 +503,6 @@ export class Driver {
           flag(req, "include_hidden"),
           optCount(req, "limit") ?? 10_000,
         );
-      case "search": {
-        const glob = optStr(req, "glob");
-        const limit = optCount(req, "limit");
-        const before = optCount(req, "before");
-        const after = optCount(req, "after");
-        const r = await files.search({
-          pattern: str(req, "pattern"),
-          root: str(req, "root"),
-          literal: flag(req, "literal"),
-          ignoreCase: flag(req, "ignore_case"),
-          globExclude: flag(req, "glob_exclude"),
-          ...(glob !== undefined ? { glob } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(before !== undefined ? { before } : {}),
-          ...(after !== undefined ? { after } : {}),
-        });
-        return {
-          hits: r.hits.map((h) => ({
-            path: h.path,
-            line: h.line,
-            text: h.text,
-            is_match: h.isMatch,
-          })),
-          truncated: r.truncated,
-          note: r.note,
-        };
-      }
       case "upload": {
         const dest = str(req, "path");
         if (!Array.isArray(req.entries)) {

@@ -25,6 +25,11 @@ export class SandboxError extends Error {
   readonly detail: string;
   /** The HTTP status, for errors that came from a non-2xx answer. */
   status: number | undefined = undefined;
+  /**
+   * `true`: a streamed write's body never left whole, so the file cannot have changed. `false` says nothing either
+   * way: the `code` does.
+   */
+  nothingWritten = false;
   /** @internal What the answer said (see {@link withAnswer}). */
   wire: WireFields | undefined = undefined;
 
@@ -45,7 +50,15 @@ export class SandboxError extends Error {
 
   /** What to do next, when there is something to say. */
   get hint(): string | undefined {
-    return this.wire?.hint ?? inherited(this)?.hint ?? hintFor(this.code);
+    const said = this.wire?.hint ?? inherited(this)?.hint;
+    // The hint of `transport` and `timeout` is that the outcome is unknown; here it is not.
+    if (
+      said === undefined && this.nothingWritten
+      && (this.kind === "transport" || this.kind === "timeout")
+    ) {
+      return "Nothing was written: send it again with a new stream.";
+    }
+    return said ?? hintFor(this.code);
   }
 
   /**

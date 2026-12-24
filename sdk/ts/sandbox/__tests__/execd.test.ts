@@ -51,6 +51,39 @@ d("against a loopback execd", () => {
     expect(nf.exitCode).toBe(127);
   });
 
+  it("names the programs a command left running and execd killed", async () => {
+    const sb = await connect();
+    expect((await sb.exec("true")).background).toBeUndefined();
+    const r = await sb.exec("sh", ["-c", "sleep 30 >/dev/null 2>&1 &"]);
+    expect(r.background).toEqual([
+      { pid: expect.any(Number), argv0: "sleep" },
+    ]);
+  });
+
+  it("refuses a stdin write over 128 KiB by saying so, and sends nothing", async () => {
+    let sent = 0;
+    const sb = await Sandbox.connect({
+      url: execd!.url,
+      token: execd!.token,
+      fetch: (input, init) => {
+        if (String(input).includes("/stdin")) sent++;
+        return fetch(input, init);
+      },
+    });
+    const job = await sb.jobs.start("cat", [], { stdin: true });
+    const over = new Uint8Array(128 * 1024 + 1);
+    await expect(job.stdin.writeAt(0, over)).rejects.toMatchObject({
+      kind: "invalid_request",
+      message: expect.stringMatching(/at most 131072 bytes.*nothing was sent/),
+    });
+    expect(sent).toBe(0);
+    expect(await job.stdin.writeAt(0, over.subarray(1))).toMatchObject({
+      written: 131072,
+    });
+    await job.kill();
+    await job.remove();
+  });
+
   it("connect probes and fails with auth on a wrong or missing token", async () => {
     await expect(
       Sandbox.connect({ url: execd!.url, token: "wrong" }),

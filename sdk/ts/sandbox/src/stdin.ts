@@ -31,6 +31,9 @@ export interface Sent {
   detail: string;
 }
 
+/** The kernel's `WRITE_MAX` (`write.rs`), for the message only: the kernel is what refuses. */
+const WRITE_MAX = 128 * 1024;
+
 const randomDraw = (): number => Math.floor(Math.random() * 0x1_0000_0000);
 
 const sleep = (ms: number): Promise<void> =>
@@ -123,6 +126,11 @@ export async function writeStdin(
         case "done":
           return { written: a.written, closed: a.closed };
         case "fail":
+          if (a.fault === "too_large" && a.status === 0) {
+            detail =
+              `one write is at most ${WRITE_MAX} bytes (128 KiB) and this one is ${length}, so nothing was sent: `
+              + "write it in pieces of at most that, each starting where the one before ended";
+          }
           throw faultError(a.fault, a.status, a.held, detail, id);
       }
     }

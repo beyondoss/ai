@@ -1290,6 +1290,8 @@ struct Spent<'a> {
     /// `search_progress` reports, so it only grows.
     visited: u64,
     cut: bool,
+    /// Directories and entries that were there and could not be read (what is gone is not counted).
+    skipped: u64,
     out: &'a dyn Out,
 }
 
@@ -1306,6 +1308,11 @@ impl Spent<'_> {
         self.left -= 1;
         self.taken += 1;
         Ok(true)
+    }
+
+    /// Count `e` as something left unread, unless it says the thing is gone: nothing was missed there.
+    fn skip(&mut self, e: &io::Error) {
+        self.skipped += u64::from(e.kind() != io::ErrorKind::NotFound);
     }
 }
 
@@ -1403,17 +1410,27 @@ impl Listed {
         ignore: bool,
         spent: &mut Spent<'_>,
     ) -> Result<Option<Self>, Fail> {
-        let Ok(listing) = std::fs::read_dir(&path) else {
-            spent.take()?;
-            return Ok(None);
+        let listing = match std::fs::read_dir(&path) {
+            Ok(listing) => listing,
+            Err(e) => {
+                spent.skip(&e);
+                spent.take()?;
+                return Ok(None);
+            }
         };
         let mut names: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
         for e in listing {
             if !spent.take()? {
                 break;
             }
-            let Ok(e) = e else { continue };
-            let t = e.file_type().ok();
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    spent.skip(&e);
+                    continue;
+                }
+            };
+            let t = e.file_type().inspect_err(|e| spent.skip(e)).ok();
             if t.is_none() && !spent.take()? {
                 break;
             }
@@ -1475,6 +1492,13 @@ fn rel_text(root: &Path, p: &Path) -> String {
         .into_owned()
 }
 
+/// `skipped_unreadable`, absent when nothing was.
+fn mark_skipped(answer: &mut Value, skipped: u64) {
+    if skipped > 0 {
+        answer["skipped_unreadable"] = json!(skipped);
+    }
+}
+
 fn list(
     path: &Path,
     glob: Option<&str>,
@@ -1493,13 +1517,22 @@ fn list(
         taken: 0,
         visited: 0,
         cut: false,
+        skipped: 0,
         out: &*out,
     };
+    // Entries whose kind could not be asked; [`Spent::skipped`] has the directories.
+    let mut unreadable = 0u64;
     let mut visit = |p: &Path, _: u64| -> Result<bool, Fail> {
         fault::point_blocking(At::SearchVisit, Who::Execd);
-        // Kind and size are the target's; a link to nothing is not listed.
-        let Ok(m) = std::fs::metadata(p) else {
-            return Ok(false);
+        // Kind and size are the target's. A link to nothing is not listed, and one that cannot be asked is counted.
+        let m = match std::fs::metadata(p) {
+            Ok(m) => m,
+            Err(e) => {
+                if glob.is_none() || pat.admits(p, false) {
+                    unreadable += u64::from(e.kind() != io::ErrorKind::NotFound);
+                }
+                return Ok(false);
+            }
         };
         if glob.is_some() && (m.is_dir() || !pat.admits(p, false)) {
             return Ok(false);
@@ -1524,8 +1557,10 @@ fn list(
     } else {
         over_limit.then_some(Cut::Limit)
     };
+    let skipped = unreadable + spent.skipped;
     let mut answer = json!({"entries": entries});
     mark_cut(&mut answer, cause);
+    mark_skipped(&mut answer, skipped);
     reply_json(out, 200, Vec::new(), &answer)
 }
 
@@ -1540,12 +1575,39 @@ struct Search {
     ignore: bool,
 }
 
-/// `fs.rs` `clip`: the first [`MAX_LINE`] characters, then the suffix that says the line was cut.
-fn clip(line: &str) -> String {
-    match line.char_indices().nth(MAX_LINE) {
-        None => line.to_owned(),
-        Some((cut, _)) => format!("{}{TRUNCATED}", &line[..cut]),
+/// A line of at most [`MAX_LINE`] characters as it is. A longer one is its first `MAX_LINE` and the suffix that
+/// says so, unless its first match, at character `at`, starts past the middle of them: then `MAX_LINE`
+/// characters around the match (the last ones of the line when it is near the end), marked on each cut side,
+/// with the columns they are.
+fn clip(line: &str, at: Option<usize>) -> String {
+    let Some((head, _)) = line.char_indices().nth(MAX_LINE) else {
+        return line.to_owned();
+    };
+    let total = MAX_LINE + line[head..].chars().count();
+    let start = at
+        .map_or(0, |at| at.saturating_sub(MAX_LINE / 2))
+        .min(total - MAX_LINE);
+    if start == 0 {
+        return format!("{}{TRUNCATED}", &line[..head]);
     }
+    let window: String = line.chars().skip(start).take(MAX_LINE).collect();
+    let end = start + MAX_LINE;
+    let more = if end < total { " …" } else { "" };
+    format!(
+        "… {window}{more} [truncated; columns {}-{end} of {total}]",
+        start + 1
+    )
+}
+
+/// The character at which the first match of `matcher` in `line` starts, in the line's text as answered.
+fn match_at(matcher: &grep_regex::RegexMatcher, line: &[u8]) -> Option<usize> {
+    let end = line.iter().rposition(|b| !matches!(b, b'\n' | b'\r'))?;
+    let found = grep_matcher::Matcher::find(matcher, &line[..=end]).ok()??;
+    Some(
+        String::from_utf8_lossy(&line[..found.start()])
+            .chars()
+            .count(),
+    )
 }
 
 /// What one search may read (F5 "bounded scans"): the bytes the matcher is fed and the entries the walk
@@ -1628,10 +1690,13 @@ struct Found {
     hits: Vec<Value>,
     matched: usize,
     truncated: bool,
+    /// Files below the root that could not be read; [`Spent::skipped`] has the directories.
+    skipped: u64,
 }
 
 struct Collect<'a> {
     rel: &'a str,
+    matcher: &'a grep_regex::RegexMatcher,
     found: &'a mut Found,
     limit: usize,
     /// Set when the byte budget ended the stream inside this file: a last line without its newline is
@@ -1649,7 +1714,12 @@ impl Collect<'_> {
 
     fn push(&mut self, line: Option<u64>, bytes: &[u8], is_match: bool) {
         let text = String::from_utf8_lossy(bytes);
-        let text = clip(text.trim_end_matches(['\n', '\r']));
+        let text = text.trim_end_matches(['\n', '\r']);
+        // Only a match line that is cut is searched again for where: every other line costs nothing more.
+        let at = (is_match && text.len() > MAX_LINE)
+            .then(|| match_at(self.matcher, bytes))
+            .flatten();
+        let text = clip(text, at);
         self.found
             .hits
             .push(json!({"path": self.rel, "line": line.unwrap_or(0), "text": text, "is_match": is_match}));
@@ -1728,6 +1798,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             let cut = Cell::new(false);
             let sink = Collect {
                 rel,
+                matcher: &matcher,
                 found,
                 limit: s.limit,
                 before_at: None,
@@ -1749,9 +1820,12 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !out.alive() => {
                     Err(Fail::Out(e))
                 }
-                // A file that vanished or cannot be read below the root is skipped, as `rg` skips it; the root's
-                // own readability was checked above.
-                Err(_) if file != root => Ok(cut.get()),
+                // A file below the root that cannot be read is skipped and counted; one that is gone is only
+                // skipped. The root's own failure is the search's.
+                Err(e) if file != root => {
+                    found.skipped += u64::from(e.kind() != io::ErrorKind::NotFound);
+                    Ok(cut.get())
+                }
                 Err(e) => Err(Fail::Fs(fs_err(&e))),
             }
         };
@@ -1761,6 +1835,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             taken: 0,
             visited: 0,
             cut: false,
+            skipped: 0,
             out: &*out,
         };
         let mut visit = |path: &Path, _: u64| -> Result<bool, Fail> {
@@ -1773,12 +1848,14 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         };
         walk_paid(root, None, false, s.ignore, &mut spent, &mut visit)?;
         scan_cut |= spent.cut;
+        found.skipped += spent.skipped;
     } else {
         scan_cut |= one(root, shown, &mut found, out)?;
     }
     let cause = cut_cause(found.truncated, scan_cut);
     let mut answer = json!({"matches": found.hits});
     mark_cut(&mut answer, cause);
+    mark_skipped(&mut answer, found.skipped);
     reply_json(out, 200, Vec::new(), &answer)
 }
 
@@ -1804,6 +1881,7 @@ pub(crate) fn walk_both(
         taken: 0,
         visited: 0,
         cut: false,
+        skipped: 0,
         out: &Nobody,
     };
     let mut paid = Vec::new();
@@ -1927,9 +2005,31 @@ mod tests {
     }
 
     #[test]
-    fn clip_cuts_at_500_characters() {
+    fn clip_keeps_the_match_in_500_characters() {
         let long = "x".repeat(2000);
-        assert_eq!(clip(&long), format!("{}{TRUNCATED}", "x".repeat(500)));
-        assert_eq!(clip("short"), "short");
+        let head = format!("{}{TRUNCATED}", "x".repeat(500));
+        assert_eq!(clip(&long, None), head);
+        assert_eq!(clip(&long, Some(250)), head);
+        assert_eq!(clip("short", Some(3)), "short");
+        assert_eq!(clip(&"é".repeat(500), Some(499)), "é".repeat(500));
+        // In the middle: both sides cut. Characters, not bytes, are counted.
+        let mid = format!("{}needle{}", "é".repeat(600), "y".repeat(600));
+        assert_eq!(
+            clip(&mid, Some(600)),
+            format!(
+                "… {}needle{} … [truncated; columns 351-850 of 1206]",
+                "é".repeat(250),
+                "y".repeat(244)
+            )
+        );
+        // Near the end: the last 500, nothing cut after them.
+        let tail = format!("{}needle", "a".repeat(600));
+        assert_eq!(
+            clip(&tail, Some(600)),
+            format!(
+                "… {}needle [truncated; columns 107-606 of 606]",
+                "a".repeat(494)
+            )
+        );
     }
 }
