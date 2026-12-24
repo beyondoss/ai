@@ -279,6 +279,29 @@ fn die() -> ! {
     std::process::abort()
 }
 
+/// [`io`] for an effect a task makes: held, the thread serves others, and the request can be dropped here.
+#[cfg(debug_assertions)]
+pub(crate) async fn io_async<T, E: Injected, F>(
+    at: At,
+    who: Who<'_>,
+    effect: impl FnOnce() -> F,
+) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    if let channel::Reply::Fail(errno) = live::reach_async(at, who, None).await {
+        return Err(E::injected(errno));
+    }
+    effect().await
+}
+
+/// A release build's: the effect's own future.
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn io_async<F: Future>(_: At, _: Who<'_>, effect: impl FnOnce() -> F) -> F {
+    effect()
+}
+
 /// One `write`, which may take less than all of `buf`: a short one takes `n` bytes and says so.
 #[inline(always)]
 pub(crate) fn write<T, E: Injected>(

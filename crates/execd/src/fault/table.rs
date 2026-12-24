@@ -141,6 +141,8 @@ points! {
     ProcSpawn "proc.spawn" EFFECT Blocking "proc.rs: a command or job";
     ProcSpawnOneshot "proc.spawn_oneshot" EFFECT Blocking "proc.rs: a one-shot into its cgroup";
     ProcThread "proc.thread" EFFECT Blocking "proc.rs: a blocking scan's thread";
+    SpareThread "spare.thread" EFFECT Blocking "proc.rs: a thread kept for when none can be made";
+    ProcSignal "proc.signal" STEP Blocking "proc.rs: a signal is about to find what has left the group";
     RunasSpawn "runas.spawn" EFFECT Blocking "runas.rs: the check of the switch";
     RunasExec "runas.exec" EFFECT Blocking "runas.rs: the helper becomes the command";
     KeeperSpawn "keeper.spawn" EFFECT Blocking "pipes.rs: the output keeper's process";
@@ -178,7 +180,7 @@ points! {
     FilesRename "files.rename" EFFECT Blocking "rest/fsops.rs: the write becomes visible";
     FilesUnlink "files.unlink" EFFECT Blocking "rest/fsops.rs: an uncommitted temporary removed";
     FilesDelete "files.delete" EFFECT Blocking "rest/fsops.rs: a delete";
-    UploadApply "upload.apply" EFFECT Blocking "rest/archive/journal.rs: a run of the apply's steps";
+    UploadApply "upload.apply" EFFECT Async "rest/archive/journal.rs: a run of the apply's steps";
     UploadMkdir "upload.journal.mkdir" EFFECT Blocking "rest/archive/journal.rs: the journals' directory";
     UploadCreate "upload.journal.create" EFFECT Blocking "rest/archive/journal.rs: a record written aside";
     UploadWrite "upload.journal.write" WRITE Blocking "rest/archive/journal.rs: its bytes";

@@ -130,11 +130,13 @@ fn a_job_ending_mid_run_is_noticed_on_the_next_tool_results_turn_once() {
 fn ending_with_a_running_job_reminds_once_then_stops_it_and_records_which() {
     let tmp = tempfile::tempdir().unwrap();
     let pidfile = tmp.path().join("pid");
+    // The command returns once the process runs: the run's end may stop it before it has written anything.
     let (events, bodies, ok) = run_json(vec![
         bash_turn(
             "t1",
             &format!(
-                "setsid sh -c 'echo $$ > {}; exec sleep 85' > /dev/null 2>&1 & echo up",
+                "setsid sh -c 'echo $$ > {0}; exec sleep 85' > /dev/null 2>&1 & \
+                 while [ ! -s {0} ]; do sleep 0.01; done; echo up",
                 pidfile.display()
             ),
         ),

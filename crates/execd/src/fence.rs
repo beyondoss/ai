@@ -33,10 +33,11 @@ use std::time::Duration;
 
 use crate::watch::Wake;
 use nix::sys::inotify::WatchDescriptor;
+use tokio::sync::oneshot;
 
 use crate::fault::{self, At, Who};
 use crate::job_kernel::fence as kernel;
-use crate::proc::locked;
+use crate::proc::{self, Spare, locked};
 
 /// Where cgroupfs is mounted.
 const ROOT: &str = "/sys/fs/cgroup";
@@ -286,16 +287,27 @@ impl Base {
         }
     }
 
-    /// A cgroup for the one-shot command `mark`: a kept empty one, else a new one ([`create`]).
-    pub fn lease(&self, owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
-        let kept = locked(&self.pool).pop();
-        match kept {
-            Some(f) => {
-                locked(registry()).insert(mark.to_string(), f.clone());
-                Ok(f)
+    /// A kept empty cgroup for the one-shot command `mark`, if there is one; else it is made
+    /// ([`Base::create_aside`]).
+    pub fn kept(&self, mark: &str) -> Option<Arc<Fence>> {
+        let f = locked(&self.pool).pop()?;
+        locked(registry()).insert(mark.to_string(), f.clone());
+        Some(f)
+    }
+
+    /// [`Base::create`] on the cgroup thread ([`Spare::Cgroup`]): `mkdir` waits on the kernel's cgroup lock. A
+    /// caller that has left by the time it is made looked for it to release and found none: it is removed here.
+    /// `None`: none was made.
+    pub async fn create_aside(self: &Arc<Self>, owner: String, mark: String) -> Option<Arc<Fence>> {
+        let (tx, rx) = oneshot::channel();
+        let base = self.clone();
+        let work = fault::context::carried_fn(move || {
+            if tx.send(base.create(&owner, &mark).ok()).is_err() {
+                release_now(&mark);
             }
-            None => self.create(owner, mark),
-        }
+        });
+        proc::on_spare(Spare::Cgroup, Box::new(work));
+        rx.await.ok().flatten()
     }
 
     /// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
@@ -308,7 +320,7 @@ impl Base {
             pool.push(f);
         } else {
             drop(pool);
-            f.kill_and_remove(mark);
+            drop(f.retire(mark));
         }
     }
 }
@@ -450,8 +462,23 @@ impl Fence {
         }
     }
 
-    /// Kill what is in the cgroup and remove it. Never waits on the caller's thread: a one-shot's
-    /// lease is dropped on the runtime's only thread, where a wait would stop every request.
+    /// [`Fence::kill_and_remove`] on the cgroup thread, after what was queued there before: both calls wait on the
+    /// kernel's cgroup lock. The receiver answers when it is done.
+    fn retire(self: Arc<Self>, mark: &str) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mark = mark.to_string();
+        REMOVING.fetch_add(1, Ordering::SeqCst);
+        let work = fault::context::carried_fn(move || {
+            self.kill_and_remove(&mark);
+            REMOVING.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(());
+        });
+        proc::on_spare(Spare::Cgroup, Box::new(work));
+        rx
+    }
+
+    /// Kill what is in the cgroup and remove it. Not on a thread that serves: [`Fence::retire`], or before anything
+    /// is served. A busy one is waited for on a thread of its own, so the cgroup thread is not held by it.
     fn kill_and_remove(&self, mark: &str) {
         self.kill();
         // Gone at once, the usual case.
@@ -461,9 +488,6 @@ impl Fence {
         }
         // The kill is asynchronous: a directory with a dying member is busy for a moment.
         let (dir, owned) = (self.dir.clone(), mark.to_string());
-        if cfg!(feature = "mut_rmdir_on_caller") {
-            return wait_removed(&dir, &owned);
-        }
         REMOVING.fetch_add(1, Ordering::SeqCst);
         let spawned = fault::io(At::CgroupThread, Who::Mark(mark), || {
             std::thread::Builder::new()
@@ -653,8 +677,19 @@ impl Drop for Watch {
 }
 
 /// The job is over: kill what is left (nothing, for a job that ended), remove its cgroup and forget
-/// it. Idempotent: a cgroup that is gone is released.
-pub(crate) fn release(mark: &str) {
+/// it. Idempotent: a cgroup that is gone is released. It is forgotten and queued at this call; await it for the
+/// cgroup to have been killed and removed (or left to be waited for).
+pub(crate) fn release(mark: &str) -> impl Future<Output = ()> + use<> {
+    let done = locked(registry()).remove(mark).map(|f| f.retire(mark));
+    async {
+        if let Some(done) = done {
+            let _ = done.await;
+        }
+    }
+}
+
+/// [`release`] on this thread, which is the cgroup thread's own or recovery's, before anything is served.
+pub(crate) fn release_now(mark: &str) {
     let f = locked(registry()).remove(mark);
     if let Some(f) = f {
         f.kill_and_remove(mark);
@@ -664,7 +699,7 @@ pub(crate) fn release(mark: &str) {
 /// The cgroups of these jobs are released: a stop of execd.
 pub(crate) fn release_all<'a>(marks: impl Iterator<Item = &'a str>) {
     for m in marks {
-        release(m);
+        drop(release(m));
     }
 }
 
@@ -677,7 +712,7 @@ pub(crate) struct Guard<'a> {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         if !self.keep {
-            release(self.mark);
+            drop(release(self.mark));
         }
     }
 }

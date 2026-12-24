@@ -370,6 +370,17 @@ async fn spawn_oneshot(
     proc::spawn_oneshot(cmd, ctx.cgroups.join(None)?, stdin_piped, lease).await
 }
 
+/// The one-shot `mark`'s lease, and the cgroup it is born in, if one can be had.
+async fn lease_fence(ctx: &Arc<Ctx>, mark: &str) -> (Leased, Option<Arc<fence::Fence>>) {
+    let lease = Leased(ctx.clone(), mark.to_string());
+    if let Some(f) = ctx.cgroups.kept(mark) {
+        return (lease, Some(f));
+    }
+    let owner = fence::owner(ctx.opts.state_dir.as_deref());
+    let made = ctx.cgroups.create_aside(owner, mark.to_string()).await;
+    (lease, made)
+}
+
 /// A one-shot's cgroup lease, which goes with its spawn and comes back with the child: given back on
 /// every way out, and not before the child is born.
 struct Leased(Arc<Ctx>, String);
@@ -414,11 +425,7 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // Where none can be made (`crate::fence`, "Not fenced") only its group is found: no `EXECD_*`
     // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    let lease = Leased(ctx.clone(), mark.clone());
-    let leased = ctx
-        .cgroups
-        .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
-        .ok();
+    let (lease, leased) = lease_fence(ctx, &mark).await;
     let spawned = spawn_oneshot(ctx, &mut cmd, lease, leased.as_deref(), stdin.is_some()).await;
     let (mut proc, _fence) = match spawned {
         Ok(p) => p,
@@ -577,17 +584,20 @@ async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
     if alive.is_empty() {
         return Vec::new();
     }
-    let stopped = proc::off_runtime(move || {
-        alive
+    // Named before they are killed, in the one hop.
+    let theirs = mark.to_string();
+    let stopped = proc::off_runtime(proc::Spare::Kernel, move || {
+        let stopped = alive
             .into_iter()
             .map(|pid| Stopped {
                 pid,
                 argv0: argv0(pid),
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        proc::signal_job(pg, &theirs, nix::sys::signal::Signal::SIGKILL);
+        stopped
     })
     .await;
-    proc::signal_job(pg, mark, nix::sys::signal::Signal::SIGKILL);
     let t0 = Instant::now();
     while t0.elapsed() < STOP_WAIT {
         if proc::job_members_async(pg.id, mark).await.is_empty() {
@@ -758,13 +768,10 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     // Born in a cgroup of its own, as a one-shot is, so nothing the command starts outlives its
     // exchange by leaving its group. `command_for` pipes stdout and stderr, as `spawn_oneshot` asks.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    let lease = Leased(ctx.clone(), mark.clone());
-    let leased = if cfg!(feature = "mut_stream_unfenced") {
-        None
+    let (lease, leased) = if cfg!(feature = "mut_stream_unfenced") {
+        (Leased(ctx.clone(), mark.clone()), None)
     } else {
-        ctx.cgroups
-            .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
-            .ok()
+        lease_fence(&ctx, &mark).await
     };
     let spawned = spawn_oneshot(&ctx, &mut cmd, lease, leased.as_deref(), false).await;
     let (mut proc, _fence) = match spawned {
@@ -849,7 +856,7 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     // Whatever the end, nothing of the command outlives its exchange. A clean finish left the group
     // empty already, and a dropped slot kills only a group that still exists.
     if !matches!(end, StreamEnd::Finished) {
-        kill_command(proc.pg(), &mark);
+        kill_command(proc.pg(), &mark).await;
         let _ = proc.wait().await;
     }
     drop(slot);
@@ -868,11 +875,11 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
 
 /// `SIGKILL` everything the command started: its group, and its cgroup when it has one, which holds
 /// what left the group.
-fn kill_command(pg: proc::Pg, mark: &str) {
-    if let Some(f) = fence::of(mark) {
-        f.kill();
-    }
+async fn kill_command(pg: proc::Pg, mark: &str) {
     proc::kill_group(pg);
+    if let Some(f) = fence::of(mark) {
+        proc::off_runtime(proc::Spare::Kernel, move || f.kill()).await;
+    }
 }
 
 /// The deadline passed: kill the command, say so.
@@ -882,7 +889,7 @@ async fn timed_out(
     sink: &mut Sink,
     readers: &mut [tokio::task::JoinHandle<()>],
 ) -> StreamEnd {
-    kill_command(proc.pg(), mark);
+    kill_command(proc.pg(), mark).await;
     let _ = proc.wait().await;
     for r in readers.iter() {
         r.abort();

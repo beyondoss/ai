@@ -1,0 +1,1392 @@
+{
+  "version": 1,
+  "seed": 229,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "place": {
+          "path": "pipe",
+          "what": "fifo"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [
+        {
+          "done": 1
+        }
+      ],
+      "act": {
+        "place": {
+          "path": "deep",
+          "what": {
+            "tree": {
+              "depth": 20000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "after": [
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "write": {
+              "path": "d/f",
+              "value": "v1;",
+              "over": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "after": [
+        {
+          "done": 3
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r1",
+              "run": "r1",
+              "key": null,
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "after": [
+        {
+          "done": 4
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r2",
+              "run": "r2",
+              "key": null,
+              "pty": true,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "after": [
+        {
+          "done": 5
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r3",
+              "run": "r3",
+              "key": null,
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "after": [
+        {
+          "done": 6
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 6
+        }
+      }
+    },
+    {
+      "id": 8,
+      "after": [
+        {
+          "done": 7
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": {
+            "keep": {
+              "run": "r2",
+              "notify": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "reached": {
+            "point": "proc.thread",
+            "step": 8
+          }
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 2,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r4",
+              "run": "r4",
+              "key": "k-r4",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 4,
+          "scope": "a",
+          "op": {
+            "keep": {
+              "run": "r1",
+              "notify": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 5,
+          "scope": "a",
+          "op": {
+            "keep": {
+              "run": "r1",
+              "notify": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 4,
+          "scope": "a",
+          "op": {
+            "keep": {
+              "run": "r3",
+              "notify": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 13,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 5,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r1",
+              "remove": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "after": [
+        {
+          "done": 7
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 5,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "twin",
+              "run": "r5",
+              "key": "k-twin",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 15,
+      "after": [
+        {
+          "done": 7
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 6,
+          "scope": "b",
+          "op": {
+            "start": {
+              "job": "twin",
+              "run": "r6",
+              "key": "k-twin",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 16,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 14
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 7,
+          "scope": "a",
+          "op": "list"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "sent": 14
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 8,
+          "scope": "b",
+          "op": "list"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 8,
+          "point": "proc.thread",
+          "fault": "full_stays"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 9,
+          "point": "keeper.verdict",
+          "fault": "fail_stays"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "after": [
+        {
+          "sent": 9
+        }
+      ],
+      "act": {
+        "fault": "restart_execd"
+      }
+    },
+    {
+      "id": 21,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r4",
+              "run": "r4",
+              "key": "k-r4",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 22,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "twin",
+              "run": "r5",
+              "key": "k-twin",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 23,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "b",
+          "op": {
+            "start": {
+              "job": "twin-again",
+              "run": "r6",
+              "key": "k-twin",
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 4
+        }
+      }
+    },
+    {
+      "id": 25,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 5
+        }
+      }
+    },
+    {
+      "id": 26,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 9
+        }
+      }
+    },
+    {
+      "id": 27,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 14
+        }
+      }
+    },
+    {
+      "id": 28,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 15
+        }
+      }
+    },
+    {
+      "id": 29,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r1",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 30,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r2",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 31,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r3",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 32,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r4",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 33,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r5",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 34,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "b",
+          "op": {
+            "output": {
+              "run": "r6",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 35,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "read": {
+              "path": "d/f"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 36,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": "list"
+        }
+      }
+    },
+    {
+      "id": 37,
+      "after": [
+        {
+          "done": 7
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 8
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 24
+        },
+        {
+          "done": 25
+        },
+        {
+          "done": 26
+        },
+        {
+          "done": 27
+        },
+        {
+          "done": 28
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "b",
+          "op": "list"
+        }
+      }
+    }
+  ]
+}

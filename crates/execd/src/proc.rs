@@ -27,7 +27,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -82,6 +82,66 @@ struct Spawners {
 
 type Work = Box<dyn FnOnce() + Send>;
 
+/// The threads kept from the start of the server ([`start_spares`]) for what must not run on a thread that serves.
+/// Each runs its work in the order it came. Work on one never waits for work on another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spare {
+    /// Always: the making and removing of cgroups (`crate::fence`), which wait on the kernel's cgroup lock.
+    Cgroup,
+    /// Where no thread can be made: signals and `/proc` scans, which wait on the kernel alone. Apart from
+    /// [`Spare::Cgroup`], so a held removal keeps no stop from its signals.
+    Kernel,
+    /// Where no thread can be made: what may wait on a disk or on another process, for as long as they take.
+    Wait,
+}
+
+static SPARES: [OnceLock<mpsc::Sender<Work>>; 3] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+
+fn spare(which: Spare) -> io::Result<&'static mpsc::Sender<Work>> {
+    let cell = &SPARES[which as usize];
+    if let Some(tx) = cell.get() {
+        return Ok(tx);
+    }
+    let (tx, rx) = mpsc::channel::<Work>();
+    let name = match which {
+        Spare::Cgroup => "execd-cgroup",
+        Spare::Kernel => "execd-kernel",
+        Spare::Wait => "execd-wait",
+    };
+    fault::io(At::SpareThread, Who::Execd, || {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                for work in rx {
+                    // A panic drops the caller's channel, which tells it; the thread goes on.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                }
+            })
+    })?;
+    // A second server that raced to here leaves its thread with no sender, and it ends.
+    Ok(cell.get_or_init(|| tx))
+}
+
+/// Start the spares. A server that cannot have them does not start: at its process limit it would have only the
+/// threads that serve to run on. Idempotent.
+pub(crate) fn start_spares() -> io::Result<()> {
+    spare(Spare::Cgroup)?;
+    spare(Spare::Kernel)?;
+    spare(Spare::Wait).map(drop)
+}
+
+/// Queue `work` on a spare. It never runs here.
+pub(crate) fn on_spare(which: Spare, work: Work) {
+    match spare(which) {
+        // The thread holds its receiver for as long as the process runs.
+        Ok(tx) => drop(tx.send(work)),
+        // Only before [`start_spares`]. Dropped, the work's channel tells its caller.
+        Err(e) => crate::log_error!("no thread to run on: {e}"),
+    }
+}
+
 static SPAWNER_THREADS: (Mutex<Spawners>, std::sync::Condvar) = (
     Mutex::new(Spawners {
         queue: std::collections::VecDeque::new(),
@@ -95,7 +155,8 @@ static SPAWNER_THREADS: (Mutex<Spawners>, std::sync::Condvar) = (
 static OWED: AtomicBool = AtomicBool::new(false);
 
 /// Run `work` on a thread that makes spawns: one that waits, else a new one, [`SPAWNS_AT_ONCE`] at most.
-/// Where there is none and none can be made (the process limit), `work` runs here.
+/// Where there is none and none can be made (the process limit), a spare does ([`Spare::Wait`]: a spawn reads its
+/// program from disk).
 fn on_spawner(work: Work) {
     let (spawners, more) = &SPAWNER_THREADS;
     let mut s = locked(spawners);
@@ -118,7 +179,8 @@ fn on_spawner(work: Work) {
         if s.threads == 0 {
             let left = std::mem::take(&mut s.queue);
             drop(s);
-            left.into_iter().for_each(|work| work());
+            left.into_iter()
+                .for_each(|work| on_spare(Spare::Wait, work));
         }
     }
 }
@@ -635,35 +697,45 @@ pub(crate) async fn group_gone(pgid: i32, precise: bool) -> bool {
     if SUBREAPER.load(Ordering::Relaxed) && !precise {
         return false;
     }
-    off_runtime(move || live_members_scan(pgid).is_empty()).await
+    off_runtime(Spare::Kernel, move || live_members_scan(pgid).is_empty()).await
 }
 
-/// Run `f`, a blocking `/proc` scan, on a thread of its own so the runtime is not held up. Where
-/// the process cannot make a thread (its process limit is reached), `f` runs here instead: a few
-/// milliseconds of stalled runtime, where `tokio::task::spawn_blocking` would panic the request.
-/// `T::default()` if the scan itself panics.
+/// Run `f`, which blocks, on a thread of its own, never on a thread that serves. Where the process cannot make one
+/// (its process limit is reached), `f` waits its turn on the spare `which`: what `f` may wait on says which. A caller
+/// with a time limit keeps it by its own timeout. `T::default()` if `f` panics.
 pub(crate) async fn off_runtime<T: Default + Send + 'static>(
+    which: Spare,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    let slot = std::sync::Arc::new(Mutex::new(Some(crate::fault::context::carried_fn(f))));
     let (tx, rx) = oneshot::channel();
+    let slot = std::sync::Arc::new(Mutex::new(Some((crate::fault::context::carried_fn(f), tx))));
     let theirs = slot.clone();
     let spawned = fault::io(At::ProcThread, Who::Execd, || {
         std::thread::Builder::new()
             .name("execd-scan".into())
             .stack_size(256 << 10)
             .spawn(move || {
-                let f = locked(&theirs).take();
-                if let Some(f) = f {
+                let taken = locked(&theirs).take();
+                if let Some((f, tx)) = taken {
                     let _ = tx.send(f());
                 }
             })
     });
-    if spawned.is_ok() {
-        return rx.await.unwrap_or_default();
+    if spawned.is_err()
+        && let Some((f, tx)) = locked(&slot).take()
+    {
+        on_spare(
+            which,
+            Box::new(move || {
+                // Work that may hang is not begun for a caller that has left: behind a hung disk it would pile up.
+                // A signal is carried out whoever stays to hear.
+                if which != Spare::Wait || !tx.is_closed() {
+                    let _ = tx.send(f());
+                }
+            }),
+        );
     }
-    let f = locked(&slot).take();
-    f.map_or_else(T::default, |f| f())
+    rx.await.unwrap_or_default()
 }
 
 /// The variable every job's processes carry (a job's `mark`, unique to it), so that what leaves
@@ -703,7 +775,7 @@ fn members(pgid: i32, mark: &str, strays_only: bool) -> Vec<u32> {
 /// [`job_members`] without holding up the runtime for the `/proc` scan.
 pub(crate) async fn job_members_async(pgid: i32, mark: &str) -> Vec<u32> {
     let mark = mark.to_string();
-    off_runtime(move || job_members(pgid, &mark)).await
+    off_runtime(Spare::Kernel, move || job_members(pgid, &mark)).await
 }
 
 /// Whether a job has no live process, for a caller that is already off the runtime. A fenced job
@@ -763,7 +835,10 @@ pub(crate) async fn job_gone(pgid: i32, mark: &str, precise: bool) -> bool {
 /// runtime's threads (a file in a cgroupfs may be slow under pressure).
 async fn fenced_gone(f: &Arc<fence::Fence>, leader_exited: bool) -> bool {
     let f = f.clone();
-    off_runtime(move || job_kernel::fence::job_ended(true, leader_exited, f.empty())).await
+    off_runtime(Spare::Kernel, move || {
+        job_kernel::fence::job_ended(true, leader_exited, f.empty())
+    })
+    .await
 }
 
 /// Whether the leader `pid` is gone: no such process, or a zombie.
@@ -816,7 +891,7 @@ async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
         return true;
     }
     let mark = mark.to_string();
-    off_runtime(move || {
+    off_runtime(Spare::Kernel, move || {
         // `/proc` is read directory batch by batch, not at one instant, so a scan that runs while the
         // job forks can miss a process: the batch listed its parent, which has exited by the time it
         // is read, and the child was born after the listing. A daemon that double-forked is exactly
@@ -835,8 +910,35 @@ async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
 /// members outside the group, and a `SIGKILL` is followed by `cgroup.kill`, which leaves the cgroup
 /// empty whatever forked meanwhile (F2); an unfenced job's are what carries its mark.
 pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
-    let no_reaping = no_reaping();
-    signal_held_group(&no_reaping, pg, sig);
+    signal_held_group(&no_reaping(), pg, sig);
+    signal_beyond_group(pg, mark, sig);
+}
+
+/// [`signal_job`] for each, the finding of what is outside their groups not on a thread that serves. Each group hears it
+/// here, first: `kill(2)` waits on nothing, so neither a thread that cannot be made nor a spare that is held keeps a
+/// signal from a job's group.
+pub(crate) async fn signal_jobs(jobs: Vec<(Pg, String)>, sig: Signal) {
+    if jobs.is_empty() {
+        return;
+    }
+    {
+        let held = no_reaping();
+        for (pg, _) in &jobs {
+            signal_held_group(&held, *pg, sig);
+        }
+    }
+    off_runtime(Spare::Kernel, move || {
+        for (pg, mark) in &jobs {
+            signal_beyond_group(*pg, mark, sig);
+        }
+    })
+    .await;
+}
+
+/// The half of [`signal_job`] that reaches what has left the group.
+fn signal_beyond_group(pg: Pg, mark: &str, sig: Signal) {
+    fault::point_blocking(At::ProcSignal, Who::Mark(mark));
+    let reaping = no_reaping();
     let fence = fence::of(mark);
     let plan = job_kernel::fence::kill_plan(fence.is_some(), sig == Signal::SIGKILL);
     let others = match (&fence, plan.from_cgroup) {
@@ -871,6 +973,9 @@ pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), sig);
         }
     }
+    // Not held over `cgroup.kill`, which waits on the kernel's cgroup lock: the reaper takes this exclusively on a
+    // thread that serves.
+    drop(reaping);
     if let (Some(f), true) = (
         &fence,
         plan.cgroup_kill && !cfg!(feature = "mut_fence_kill_group_only"),

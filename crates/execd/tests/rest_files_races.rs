@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use support::Execd;
-use support::http::{Answer, request};
+use support::http::{Answer, request, send};
 use support::points::{Points, assert_died};
 use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -540,6 +540,35 @@ async fn an_archive_not_wholly_handed_to_tar_is_not_applied() {
         .await;
     assert_error(&a, 500, "internal_error");
     assert_eq!(names(&d), Vec::<String>::new());
+}
+
+/// An apply held at its point holds its own request only: the point is in a task, which gives up its thread. Red where
+/// the point holds the thread, the one that serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_apply_holds_no_other_request() {
+    let points = Points::new();
+    let e = Execd::start(&[], &[points.env()]);
+    let d = e.dir.path().join("D");
+    seed(&d);
+    points.hold("upload.apply");
+    let (addr, url, tar) = (rest(&e).addr, archive_url(&d), tar_replacing(b'R'));
+    let upload = tokio::spawn(async move {
+        let headers = [("Content-Type", "application/x-tar")];
+        send(addr, "PUT", &url, &headers, &tar).await
+    });
+    points.reached("upload.apply", 1).await;
+    // A hang is the failure, not a slow answer.
+    let up = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(addr, "GET", "/livez", &[], b""),
+    )
+    .await
+    .expect("livez waited behind an upload's apply");
+    assert_eq!(up.status, 200);
+    points.release("upload.apply");
+    let done = upload.await.unwrap();
+    let body = String::from_utf8_lossy(&done.body);
+    assert_eq!(done.status, 204, "{body}");
 }
 
 /// Execd dies in the middle of applying an archive: after the apply is journaled in the state directory and its
