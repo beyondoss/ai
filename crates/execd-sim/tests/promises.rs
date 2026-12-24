@@ -1224,3 +1224,29 @@ fn p3_a_reader_that_began_with_a_tail_is_owed_the_runs_started_after_it() {
     // All of it was written after the first answer: the first line may not be passed over.
     read(false).breaks(P3);
 }
+
+#[test]
+fn p3_a_job_lost_in_its_start_promises_no_output() {
+    // execd died with the start unanswered, or answered; the row that came back is on the disk at the cut.
+    let cut = |answered: bool, code: i32| {
+        let mut h = H::default();
+        let id = h.send(start("r1", Some("k")));
+        if answered {
+            h.answer(id, started("r1"));
+        }
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.events.push(Event::Fault(Fault::RestartExecd));
+        h.power_loss();
+        h.saw(Witness::DurableEnded {
+            runs: vec!["r1".into()],
+        });
+        h.output("r1", 0, 4, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    cut(false, -1).holds();
+    // Its start was answered: it was a job, and one with a status of its own is one too.
+    cut(true, -1).breaks(P3);
+    cut(false, 0).breaks(P3);
+}

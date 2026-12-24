@@ -282,6 +282,29 @@ impl<'h> Index<'h> {
         })
     }
 
+    /// Whether `run` came back lost from a death that found its start unanswered: execd died between the claim
+    /// and the group's save (K9, K11), the restart listed the job as lost and took its spool, and such a row
+    /// promises no output however long it has been on the disk.
+    fn lost_in_its_start(&self, run: &str) -> bool {
+        let starts = || {
+            self.calls
+                .iter()
+                .filter(move |c| matches!(c.op, Op::Start { run: r, .. } if r == run))
+        };
+        let listed_lost = self.calls.iter().any(|c| {
+            matches!(c.answer, Some((_, Answer::Rows(rows)))
+                if rows.iter().any(|r| r.run == run && r.ended == Some(LOST)))
+        });
+        // An answer to a start sent before a death was made before it, whenever it was read.
+        listed_lost
+            && self.deaths.iter().any(|d| {
+                starts().any(|c| c.sent < *d)
+                    && !starts().any(|c| {
+                        c.sent < *d && matches!(c.answer, Some((_, Answer::Started { .. })))
+                    })
+            })
+    }
+
     /// Whether a sync was made to fail in this run.
     fn sync_failed(&self) -> bool {
         self.h.events.iter().any(|e| {
@@ -840,7 +863,10 @@ fn served_right(
             && from > asked
             && chunks.iter().all(|k| k.data.is_empty())
             && ix.row_was_on_disk(run, c.sent)
-            && !(ix.lost_unsaved(run, at) || ix.output_dropped(run) || ix.sync_failed())
+            && !(ix.lost_unsaved(run, at)
+                || ix.lost_in_its_start(run)
+                || ix.output_dropped(run)
+                || ix.sync_failed())
         {
             v.accuse(
                 Promise::P3,
