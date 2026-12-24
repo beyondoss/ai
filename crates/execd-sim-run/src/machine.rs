@@ -389,11 +389,17 @@ pub fn environ(pid: u32, name: &str) -> Option<String> {
     })
 }
 
-/// Not a zombie.
+/// A thread of it still runs. The leader alone says too little: it is a zombie while the others are still
+/// exiting, and one of them may still be in a write.
 pub fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-        s.rsplit_once(')')
+    let runs = |stat: String| {
+        stat.rsplit_once(')')
             .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+    };
+    fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|threads| {
+        threads
+            .flatten()
+            .any(|t| fs::read_to_string(t.path().join("stat")).is_ok_and(runs))
     })
 }
 

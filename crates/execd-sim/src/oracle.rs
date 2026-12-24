@@ -1175,13 +1175,21 @@ fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
             chain.root.answer.map_or(usize::MAX, |a| a.0),
         );
         // Every run of the scope the reader is owed, the ones no answer spoke of among them.
+        // A run had started after the first answer only if every start of it was sent after it: a retry of
+        // an older run's start is not a new run.
+        let new = |run: &str| {
+            ix.calls
+                .iter()
+                .filter(|s| matches!(s.op, Op::Start { .. }) && s.op.run() == Some(run))
+                .all(|s| s.sent > root_at)
+        };
         let runs: BTreeSet<&str> = ix
             .calls
             .iter()
             .filter(|c| c.scope == leaf.scope && matches!(c.op, Op::Start { .. }))
             .filter(|c| matches!(c.answer, Some((_, Answer::Started { .. }))))
-            .filter(|c| back || began.is_none() || c.sent > root_at)
             .filter_map(|c| c.op.run())
+            .filter(|run| back || began.is_none() || new(run))
             .collect();
         // A run that finished is owed its exit.
         for run in &runs {

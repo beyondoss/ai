@@ -1171,3 +1171,56 @@ fn p3_a_reader_that_keeps_its_place_is_owed_every_line_and_exit() {
     read(&[], true).breaks(P3);
     read(&["2"], false).breaks(P3);
 }
+
+#[test]
+fn p3_a_reader_that_began_with_a_tail_is_owed_the_runs_started_after_it() {
+    let logs = |tail, from| Op::Logs {
+        tail,
+        query: None,
+        from,
+        limit: None,
+        before: None,
+        follow_ms: None,
+    };
+    let answer = |run: &str, older: bool| Answer::Lines {
+        lines: (!run.is_empty())
+            .then(|| Line {
+                run: run.into(),
+                stderr: false,
+                text: "2".into(),
+                after_exit: false,
+            })
+            .into_iter()
+            .collect(),
+        gaps: Vec::new(),
+        exited: Vec::new(),
+        more: false,
+        older,
+    };
+    // The tail answers with `r`'s second line, then an empty read ends the chain.
+    let read = |older_run: bool| {
+        let mut h = H::default();
+        if older_run {
+            h.start("r1", Some("k"));
+            h.wrote("r1", "1\n2\n");
+        }
+        let first = h.send(logs(Some(1), None));
+        h.answer(first, answer(if older_run { "r1" } else { "" }, older_run));
+        // A retry of the old run's start, or the start of a new one.
+        h.start("r1", Some("k"));
+        if !older_run {
+            h.wrote("r1", "1\n2\n");
+        }
+        // Still running.
+        h.settle(&[("r1", &[7])], &[("r1", None)]);
+        let second = h.send(logs(None, Some(first)));
+        h.answer(second, answer(if older_run { "" } else { "r1" }, false));
+        let last = h.send(logs(None, Some(second)));
+        h.answer(last, answer("", false));
+        h
+    };
+    // Its first line was there before the reader asked for one line: left out on purpose.
+    read(true).holds();
+    // All of it was written after the first answer: the first line may not be passed over.
+    read(false).breaks(P3);
+}

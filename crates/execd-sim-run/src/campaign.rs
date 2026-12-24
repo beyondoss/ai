@@ -605,6 +605,10 @@ const UNREACHED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "only as execd stops on request, which no operation asks of it",
+        &["stop.saved"],
+    ),
+    (
         "needs EXECD_RUN_AS, which no plan sets",
         &["keeper.chown", "runas.exec", "runas.spawn"],
     ),

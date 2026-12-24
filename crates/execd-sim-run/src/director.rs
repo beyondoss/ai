@@ -53,6 +53,8 @@ const DRAINS: usize = 100;
 /// The lines a page of the director's own asks for.
 const PAGE_LINES: u32 = 7;
 const DRAIN: Duration = Duration::from_secs(3);
+/// The most that is waited for what is still changing: then it is what is left.
+const LEFT_MOST: Duration = Duration::from_secs(60);
 /// What a request a plan sent may add to a wait: requests queued on one another take turns.
 const PER_CALL: Duration = Duration::from_millis(20);
 /// The points that are the disk's: what is held there, a stop's signals and a signal do not wait for.
@@ -71,10 +73,12 @@ fn disk(point: &str) -> bool {
     DISK.iter().any(|p| point.starts_with(p))
 }
 
-/// The step points execd makes on a thread that serves requests. Where such a point also holds its thread
-/// (`Blocking`), a hold at it is the director's own block of that thread: what waits in that thread's queue
-/// is answered by nobody, and no code of execd's waits there.
-const SERVING_STEPS: [&str; 8] = [
+/// The points execd passes on a thread that serves requests where it has no call that can wait: its steps
+/// there, and the read that takes only what the page cache holds (`log.nowait`, `RWF_NOWAIT`). Where such a
+/// point also holds its thread (`Blocking`), a hold at it is the director's own block of that thread: what
+/// waits in that thread's queue is answered by nobody, and no code of execd's waits there.
+const NEVER_WAIT: [&str; 9] = [
+    "log.nowait",
     "start.reserved",
     "start.spawned",
     "start.saved",
@@ -86,7 +90,7 @@ const SERVING_STEPS: [&str; 8] = [
 ];
 
 fn blocks_a_server(point: &str) -> bool {
-    SERVING_STEPS.contains(&point)
+    NEVER_WAIT.contains(&point)
         && TABLE
             .iter()
             .any(|r| r.name == point && r.form == Form::Blocking)
@@ -2036,10 +2040,19 @@ impl Director<'_> {
                 }
             }
         }
-        let started = Instant::now();
+        // What execd is still giving up is not left behind: the wait is for as long as it changes. A crowd's
+        // hundreds of abandoned uploads take it longer than any fixed wait on a small machine.
+        let (started, mut changed) = (Instant::now(), Instant::now());
+        let mut last = Vec::new();
         let found = loop {
             let found = self.held_over();
-            if found.is_empty() || started.elapsed() > self.patience(DRAIN) {
+            if found != last {
+                (last, changed) = (found.clone(), Instant::now());
+            }
+            if found.is_empty()
+                || changed.elapsed() > self.patience(DRAIN)
+                || started.elapsed() > LEFT_MOST
+            {
                 break found;
             }
             self.turn(Duration::from_millis(20)).await?;
@@ -2186,6 +2199,7 @@ mod tests {
     #[test]
     fn only_a_held_serving_step_leaves_p7_unjudged() {
         assert!(blocks_a_server("end.output_finished"));
+        assert!(blocks_a_server("log.nowait"));
         for effect in ["cgroup.rmdir", "ledger.append", "log.append", "fsync"] {
             assert!(!blocks_a_server(effect), "{effect}");
         }
