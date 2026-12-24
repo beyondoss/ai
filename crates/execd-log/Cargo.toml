@@ -15,7 +15,7 @@ path = "src/lib.rs"
 workspace = true
 
 # Its one dependency is `vstd`, for the `verus!` macro: a normal build erases every proof and spec, and only
-# `cargo verus` (`mise run verify:kernels`) checks them. No product code calls it yet. The version is the one the
+# `cargo verus` (`mise run verify:kernels`) checks them. execd's `src/log` calls it. The version is the one the
 # pinned release ships (`.github/scripts/verus.env`).
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"
