@@ -386,6 +386,38 @@ async fn a_restart_that_cannot_look_adopts_the_job() {
     .await;
 }
 
+/// A job that ends while it cannot be looked for is ended soon after it can be, not at the next slow look (5 s).
+#[tokio::test]
+async fn a_look_that_failed_is_soon_made_again() {
+    let stray = Stray::new();
+    let state_dir = tempfile::tempdir().unwrap();
+    let ledger = state_dir.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    start(addr(&first), "j", &format!("{} exit 3", stray.line())).await;
+    stray.started().await;
+    saved(&ledger, "\"code\":3").await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+
+    let points = Points::new();
+    points.fail("proc.list", EMFILE);
+    let second = Execd::start(&settings, &[points.env()]);
+    // Recovery's own look, then the supervisor's.
+    points.reached("proc.list", 2).await;
+    // Not a child of this execd: nothing tells it of the end.
+    kill(&stray.pid);
+    // Its last `sleep 0.05` carries the job's mark too, and outlives it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    points.clear();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state_is(addr(&second), "j", "ended"),
+    )
+    .await
+    .expect("it waited for the slow look");
+}
+
 /// K11: execd dies between a spawn and its save, and the next one sweeps what carries the mark. A look
 /// that fails is not a sweep that found nothing: it looks again, and says so if it never can.
 #[tokio::test]

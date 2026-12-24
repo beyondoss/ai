@@ -1025,16 +1025,37 @@ async fn scan_endings() {
         }
     }
     let mut unstaffed = Unstaffed(true);
-    while let Some(more) = off_runtime(Spare::Kernel, answer_endings).await {
-        if !more {
-            unstaffed.0 = false;
-            return;
+    let mut rest = LOOK_EVERY;
+    while let Some(next) = off_runtime(Spare::Kernel, answer_endings).await {
+        match next {
+            Pass::Idle => {
+                unstaffed.0 = false;
+                return;
+            }
+            Pass::More => rest = LOOK_EVERY,
+            Pass::Unread => {
+                tokio::time::sleep(rest).await;
+                rest = (rest * 2).min(LOOK_REST_MAX);
+            }
         }
     }
 }
 
-/// Answer those waiting now. Whether more have asked since: if not, the queue is closed.
-fn answer_endings() -> Option<bool> {
+/// The longest rest between two passes that could not read `/proc`: how late an end is seen once it can be read.
+const LOOK_REST_MAX: Duration = Duration::from_millis(500);
+
+/// What a pass leaves.
+enum Pass {
+    /// No one waits, and the queue is closed.
+    Idle,
+    /// More have asked since.
+    More,
+    /// `/proc` could not be read: who asked still waits.
+    Unread,
+}
+
+/// Answer those waiting now.
+fn answer_endings() -> Option<Pass> {
     let mut asked = locked(&ENDING)
         .as_mut()
         .map(std::mem::take)
@@ -1048,7 +1069,13 @@ fn answer_endings() -> Option<bool> {
     for last in [false, true] {
         // Who has left is not scanned for.
         asked.retain(|a| !a.tx.is_closed());
-        let live = with_live("/proc", &asked);
+        let Some(live) = with_live("/proc", &asked) else {
+            // Not known to be gone, nor to be alive: an answer now would have the job wait for the slow tick.
+            if let Some(queue) = locked(&ENDING).as_mut() {
+                queue.append(&mut asked);
+            }
+            return Some(Pass::Unread);
+        };
         let mut empty = Vec::new();
         for (ending, live) in asked.into_iter().zip(live) {
             if live || last {
@@ -1064,16 +1091,16 @@ fn answer_endings() -> Option<bool> {
         }
     }
     let mut queue = locked(&ENDING);
-    let more = queue.as_ref().is_some_and(|q| !q.is_empty());
-    if !more {
-        *queue = None;
+    if queue.as_ref().is_some_and(|q| !q.is_empty()) {
+        return Some(Pass::More);
     }
-    Some(more)
+    *queue = None;
+    Some(Pass::Idle)
 }
 
 /// One pass over `/proc`: which of `asked` has a live process, in its group or carrying its mark
-/// ([`wire::is_member`], as [`scan`] has it for one job).
-fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
+/// ([`wire::is_member`], as [`scan`] has it for one job). `None`: not all of `/proc` could be read.
+fn with_live(proc: &str, asked: &[Ending]) -> Option<Vec<bool>> {
     let mut live = vec![false; asked.len()];
     // Every asker of a job, and every job under a number a later one was given.
     let mut by_group: HashMap<i32, Vec<usize>> = HashMap::new();
@@ -1082,10 +1109,9 @@ fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
         by_group.entry(a.pgid).or_default().push(i);
         by_mark.entry(a.mark.as_bytes()).or_default().push(i);
     }
-    // What could not be read is not known to be gone.
     let unread = |why: &io::Error| {
         crate::log_error!("cannot read the process table, so no job is ended by it: {why}");
-        vec![true; asked.len()]
+        None
     };
     let dir = match fault::io(At::ProcList, Who::Execd, || std::fs::read_dir(proc)) {
         Ok(dir) => dir,
@@ -1128,7 +1154,7 @@ fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
     if let Some(why) = &scratch.starved {
         return unread(why);
     }
-    live
+    Some(live)
 }
 
 /// `sig` to the job's group, and to every other process of the job: every process of the job hears
@@ -1922,7 +1948,7 @@ mod pass_tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert_eq!(live, [true, true, false]);
+        assert_eq!(live.unwrap(), [true, true, false]);
     }
 
     /// Two who ask about one live job (its supervisor and a stop, or a caller that asked again) are both told.
@@ -1946,7 +1972,8 @@ mod pass_tests {
         );
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!((by_group, by_mark), (vec![true; 2], vec![true; 2]));
+        assert_eq!(by_group.unwrap(), [true; 2]);
+        assert_eq!(by_mark.unwrap(), [true; 2]);
     }
 
     /// A process table that cannot be read ends no job.
@@ -1957,7 +1984,7 @@ mod pass_tests {
             mark: "pass-unread".to_string(),
             tx: tokio::sync::oneshot::channel().0,
         };
-        assert_eq!(with_live("/proc/no-such", &[asked]), [true]);
+        assert_eq!(with_live("/proc/no-such", &[asked]), None);
     }
 }
 
