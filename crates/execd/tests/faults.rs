@@ -1196,6 +1196,46 @@ async fn a_stop_reaches_its_job_while_the_ledger_write_hangs() {
     points.release("ledger.append");
 }
 
+/// No thread can be made and the ledger's disk hangs a write: the write is not on the serving thread, so stops
+/// still signal and execd still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_ledger_write_holds_nobody_when_no_thread_can_be_made() {
+    let state = tempfile::tempdir().unwrap();
+    let points = Points::new();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let groups = stop_victims(&e).await;
+    points.fail("proc.thread", nix::libc::EAGAIN);
+    points.hold("ledger.append");
+    stops_reach_their_jobs(&e, &groups).await;
+    assert_eq!(livez(&e).await, 200);
+    points.release("ledger.append");
+}
+
+/// The ledger's writer thread cannot start: a start says it is not saved and a keyed one is refused. Nothing is
+/// written on the thread that serves instead. Red under `mut_ledger_write_inline`.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_ledger_writer_a_write_fails_and_says_so() {
+    let state = tempfile::tempdir().unwrap();
+    let points = Points::new();
+    points.fail("ledger.writer", nix::libc::EAGAIN);
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let a = start_job(&e, "j", "exec sleep 30").await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.json()["saved"], json!(false), "{}", a.json());
+    let mut keyed = sh("exec sleep 30");
+    keyed["job"] =
+        json!({ "op": "start", "scope": SCOPE, "id": "k", "hold": false, "idempotency_key": "k" });
+    assert_eq!(call(&e, keyed).await.status, 500);
+    assert_eq!(livez(&e).await, 200);
+    wipe(&e).await;
+}
+
 /// A `keep` the ledger does not take says so: a restart before the retry loses its callback. Red under
 /// `mut_keep_hides_unsaved`.
 #[tokio::test(flavor = "multi_thread")]

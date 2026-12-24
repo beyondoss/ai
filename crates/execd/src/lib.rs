@@ -656,7 +656,25 @@ impl Ctx {
         self.disk_slots.acquire().await.ok()
     }
 
-    /// Write the jobs ledger for a change of a job's life, off the runtime thread and holding one of
+    /// Run `write` on the ledger's writer thread and wait for what it returns. The write is made whether or not the
+    /// caller still waits, and holds `turn` until it is done. `None`: it was not made, or it panicked.
+    pub(crate) async fn on_ledger_writer<T: Send + 'static>(
+        self: &Arc<Self>,
+        turn: Option<tokio::sync::OwnedSemaphorePermit>,
+        write: impl FnOnce(&jobs::Jobs) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let write = fault::context::carried_fn(move || {
+            let wrote = write(&me.jobs);
+            drop(turn);
+            let _ = tx.send(wrote);
+        });
+        self.jobs.ledger().queue(Box::new(write));
+        rx.await.ok()
+    }
+
+    /// Write the jobs ledger for a change of a job's life, on the ledger's writer thread and holding one of
     /// the [`DISK_WRITERS`] turns. The caller awaits it before it
     /// answers, so the answer still promises what it promised when the write was inline: when a
     /// `start` answers, the ledger has the job; when a `remove` answers, it does not. What it costs is
@@ -677,24 +695,20 @@ impl Ctx {
         if cfg!(feature = "mut_ledger_write_inline") {
             return self.jobs.save();
         }
-        let turn = self.disk_turn().await;
-        let me = self.clone();
-        let written = proc::off_runtime(move || me.jobs.save()).await;
-        drop(turn);
-        written
+        let turn = self.disk_slots.clone().acquire_owned().await.ok();
+        self.on_ledger_writer(turn, jobs::Jobs::save)
+            .await
+            .unwrap_or(false)
     }
 
     /// [`Self::save_jobs`] for a keyed start's claim (K10): written, synced, renamed and its directory
-    /// synced on a disk-writer thread, and how that came out returned, so the start still refuses when
+    /// synced on the ledger's writer thread, and how that came out returned, so the start still refuses when
     /// the claim is not on disk. A claim nobody wrote is a refusal, never a spawn.
     pub(crate) async fn claim_jobs(self: &Arc<Self>) -> job_kernel::Persist {
-        let turn = self.disk_turn().await;
-        let me = self.clone();
-        let wrote = proc::off_runtime(move || Some(me.jobs.claim()))
+        let turn = self.disk_slots.clone().acquire_owned().await.ok();
+        self.on_ledger_writer(turn, jobs::Jobs::claim)
             .await
-            .unwrap_or(job_kernel::Persist::Failed);
-        drop(turn);
-        wrote
+            .unwrap_or(job_kernel::Persist::Failed)
     }
 }
 

@@ -1,0 +1,769 @@
+{
+  "version": 1,
+  "seed": 210,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "place": {
+          "path": "owned",
+          "what": {
+            "owned": {
+              "owner": 65534,
+              "group": 65534,
+              "mode": 384
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [
+        {
+          "done": 1
+        }
+      ],
+      "act": {
+        "place": {
+          "path": "l",
+          "what": {
+            "link": {
+              "to": "d"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "after": [
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "write": {
+              "path": "d/f",
+              "value": "v1;",
+              "over": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "after": [
+        {
+          "done": 3
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r1",
+              "run": "r1",
+              "key": null,
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "after": [
+        {
+          "done": 4
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r2",
+              "run": "r2",
+              "key": null,
+              "pty": true,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "after": [
+        {
+          "done": 5
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r3",
+              "run": "r3",
+              "key": null,
+              "pty": false,
+              "overflow": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "after": [
+        {
+          "done": 6
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 6
+        }
+      }
+    },
+    {
+      "id": 8,
+      "after": [
+        {
+          "done": 7
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": "retire"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "after": [
+        {
+          "done": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r1",
+              "remove": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "reached": {
+            "point": "proc.thread",
+            "step": 9
+          }
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 2,
+          "scope": "a",
+          "op": {
+            "remove": {
+              "run": "r1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "sent": 10
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r2",
+              "remove": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "sent": 9
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 4,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r1",
+              "remove": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 13,
+      "after": [
+        {
+          "done": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r1",
+              "remove": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "after": [
+        {
+          "done": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": {
+            "stop": {
+              "run": "r1",
+              "remove": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 15,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "sent": 9
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": "commit"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "after": [
+        {
+          "done": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 5,
+          "scope": "a",
+          "op": {
+            "stat": {
+              "path": "l/f"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 17,
+      "after": [
+        {
+          "done": 8
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 5,
+          "scope": "a",
+          "op": {
+            "seen": {
+              "run": "r1",
+              "offset": 7
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 18,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 9,
+          "point": "proc.thread",
+          "fault": "fail_stays"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 10,
+          "point": "ledger.append",
+          "fault": "hold"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "after": [
+        {
+          "reached": {
+            "point": "ledger.append",
+            "step": 10
+          }
+        },
+        {
+          "sent": 9
+        },
+        {
+          "sent": 11
+        },
+        {
+          "sent": 12
+        },
+        {
+          "sent": 13
+        },
+        {
+          "sent": 14
+        },
+        {
+          "sent": 15
+        },
+        {
+          "sent": 16
+        },
+        {
+          "sent": 17
+        }
+      ],
+      "act": {
+        "release": {
+          "step": 10,
+          "point": "ledger.append"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 4
+        }
+      }
+    },
+    {
+      "id": 22,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 5
+        }
+      }
+    },
+    {
+      "id": 23,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 21
+        },
+        {
+          "done": 22
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r1",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 21
+        },
+        {
+          "done": 22
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r2",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 25,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 21
+        },
+        {
+          "done": 22
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "output": {
+              "run": "r3",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 26,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 21
+        },
+        {
+          "done": 22
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "read": {
+              "path": "d/f"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 27,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 20
+        },
+        {
+          "done": 9
+        },
+        {
+          "done": 10
+        },
+        {
+          "done": 11
+        },
+        {
+          "done": 12
+        },
+        {
+          "done": 13
+        },
+        {
+          "done": 14
+        },
+        {
+          "done": 15
+        },
+        {
+          "done": 16
+        },
+        {
+          "done": 17
+        },
+        {
+          "done": 21
+        },
+        {
+          "done": 22
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": "list"
+        }
+      }
+    }
+  ]
+}

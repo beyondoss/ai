@@ -90,7 +90,7 @@ points! {
     UploadRetired "upload.retired" STEP Blocking "rest/archive/journal.rs: an upload is over";
     RemoveTake "remove.take" STEP Async "jobs.rs: a removal is about to take its jobs out of the table";
     RemoveSave "remove.save" STEP Async "jobs.rs: jobs are taken out of the table, their row not yet saved";
-    RetentionSaved "retention.saved" STEP Blocking "jobs.rs: the retention's ledger write is done, its unlinks not";
+    RetentionSaved "retention.saved" STEP Async "jobs.rs: the retention's ledger write is done, its unlinks not";
     LedgerFolding "ledger.folding" STEP Blocking "ledger.rs: a fold has renamed the table, not the log";
     LedgerSynced "ledger.synced" STEP Blocking "ledger.rs: the ledger's changes so far are on the disk";
     PathQueued "path.queued" STEP Async "rest/pathlock.rs: a change to files has asked for its path's lock";
@@ -121,6 +121,7 @@ points! {
     Fsync "fsync" EFFECT Blocking "every fsync";
     LedgerMkdir "ledger.mkdir" EFFECT Blocking "ledger.rs: the state directory";
     LedgerThread "ledger.thread" EFFECT Blocking "ledger.rs: the sync thread";
+    LedgerWriter "ledger.writer" EFFECT Blocking "ledger.rs: the writer thread";
     LedgerSync "ledger.sync" PASS Blocking "ledger.rs: one pass of the sync thread";
     LedgerClaim "ledger.claim" EFFECT Blocking "ledger.rs: a keyed start's claim";
     LedgerCreate "ledger.create" EFFECT Blocking "ledger.rs: a file written aside";

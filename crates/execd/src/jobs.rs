@@ -1058,21 +1058,16 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
     }
     if sweep.acted() {
         jobs.bump();
-        // One pass off the runtime thread, holding one of the `DISK_WRITERS` turns
+        // One pass off the runtime thread (the write on the ledger's writer), holding one of the `DISK_WRITERS` turns
         // (`Ctx::disk_turn`): the ledger first (the durable marker — this
         // entry's output is gone and its offsets are these — then the files it no longer names),
         // and every unlink here. The order is the whole point: a crash between the two leaves a
         // ledger that names no file, which the next start's `retain` finishes, never a file no
         // ledger names (`a_crash_after_the_ledger_write_leaves_no_spool_behind`).
         let turn = ctx.disk_turn().await;
-        let save = {
-            let ctx = ctx.clone();
-            move || {
-                ctx.jobs.save_whole();
-                fault::point_blocking(At::RetentionSaved, Who::Execd);
-            }
-        };
-        proc::off_runtime(save).await;
+        // No turn of its own for the write: the sweep holds one.
+        ctx.on_ledger_writer(None, Jobs::save_whole).await;
+        fault::point(At::RetentionSaved, Who::Execd).await;
         if !output::delete_all(outputs).await {
             crate::log_warn!("a retention sweep panicked while deleting a job's output");
         }
