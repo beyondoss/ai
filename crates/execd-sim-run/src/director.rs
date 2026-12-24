@@ -1398,6 +1398,9 @@ impl Director<'_> {
                 self.reached.contains(&(point.clone(), *step))
                     || self.states.get(step) == Some(&State::Over)
             }
+            After::Struck { point, step } => {
+                self.sent.contains(step) && !self.waiting(*step, point)
+            }
         });
         if !waited {
             return false;
@@ -1770,28 +1773,47 @@ impl Director<'_> {
             })
     }
 
+    /// Whether a fault of `step` at `point` is still to be applied.
+    fn waiting(&self, step: u32, point: &str) -> bool {
+        self.armed
+            .values()
+            .any(|(of, p, _)| *of == step && p.as_str() == point)
+    }
+
     /// A step whose point is never reached does not wait for it: the plan goes on. True if one was
     /// waiting.
     fn give_up_points(&mut self) -> bool {
-        let waited: Vec<(String, u32)> = self
+        let waited: Vec<(String, u32, bool)> = self
             .plan
             .steps
             .iter()
             .filter(|s| self.states.get(&s.id) == Some(&State::Waiting))
             .flat_map(|s| &s.after)
             .filter_map(|a| match a {
-                After::Reached { point, step } if self.sent.contains(step) => {
-                    Some((point.clone(), *step))
+                After::Reached { point, step }
+                    if self.sent.contains(step)
+                        && !self.reached.contains(&(point.clone(), *step)) =>
+                {
+                    Some((point.clone(), *step, false))
+                }
+                After::Struck { point, step }
+                    if self.sent.contains(step) && self.waiting(*step, point) =>
+                {
+                    Some((point.clone(), *step, true))
                 }
                 _ => None,
             })
-            .filter(|w| !self.reached.contains(w))
             .collect();
-        for (point, step) in &waited {
-            self.notes.unreached.push((*step, point.clone()));
-        }
         let any = !waited.is_empty();
-        self.reached.extend(waited);
+        for (point, step, struck) in waited {
+            self.notes.unreached.push((step, point.clone()));
+            if struck {
+                // Nor is it applied later, to whatever else comes by: a hold nothing would let go.
+                self.armed
+                    .retain(|_, (of, p, _)| *of != step || *p != point);
+            }
+            self.reached.insert((point, step));
+        }
         any
     }
 

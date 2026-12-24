@@ -47,10 +47,12 @@ thread that serves requests, so P7 was not timed meanwhile) and `malformed`
 
 - A history's operation id is the plan's step id.
 - A step starts when everything it waits for has happened. A wait for a point (`Reached`) is also
-  over once its call is over.
+  over once its call is over. A wait for a fault to be applied (`Struck`) is not: with nothing heard
+  meanwhile it is given up, and the fault with it.
 - An `Inject` and a `Job` hold from before their call is sent, wherever they are written. Faults are
   released at calm.
-- A job runs until a `Finish`, a stop or calm. `Finish` is over once the command has exited, and does
+- A job runs until a `Finish`, a stop or calm. One writing past its share into a disk that stays
+  broken ends only after calm, so its plan has no `Finish` for it. `Finish` is over once the command has exited, and does
   nothing for one that never ran. A job that gets an `Input` or a `CloseInput` has its input open.
 - `KillExecd`, `PowerLoss` and a `Die` leave execd down until a `RestartExecd`.
 - The retire lease it asks for is shorter than a `PauseExecd` and than the settle bound.

@@ -183,6 +183,7 @@ impl Plan {
                         After::Reached { step: s, .. } => {
                             over.contains(s) || (started.contains(s) && !blocked(*s, false))
                         }
+                        After::Struck { step: s, .. } => started.contains(s) && !blocked(*s, false),
                     });
                     if ready {
                         started.insert(step.id);

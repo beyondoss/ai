@@ -71,6 +71,13 @@ pub enum Then {
 impl Then {
     pub const ALL: [Self; 2] = [Self::Restart, Self::PowerLoss];
 
+    pub(crate) fn fault(self) -> Fault {
+        match self {
+            Self::Restart => Fault::KillExecd,
+            Self::PowerLoss => Fault::PowerLoss,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Restart => "restart",
@@ -177,12 +184,35 @@ pub fn missing<'c>(combos: &'c [Combo], ran: &BTreeSet<String>) -> Vec<&'c Combo
 const TESTED: u32 = 1;
 const BYSTANDER: u32 = 2;
 
+/// The point at which `combo` keeps the command from ever ending while the fault stays: its keeper
+/// makes a command that writes past its share wait for the disk to take its output.
+fn refused(combo: &Combo) -> Option<&str> {
+    match &combo.strike {
+        Strike::At {
+            point,
+            fault: PointFault::FailStays | PointFault::FullStays,
+        } if combo.op == OpKind::StartOverflow
+            && ["log.append", "log.header"].contains(&point.as_str()) =>
+        {
+            Some(point)
+        }
+        _ => None,
+    }
+}
+
 /// The plan that strikes `combo` once.
 pub fn plan(combo: &Combo) -> Plan {
     let mut b = Build::default();
     let op = b.op(combo.op);
     if combo.strike == Strike::Outside(Outside::SlowReader) {
         b.client(TESTED, ClientFault::ReadsSlowly);
+    }
+    // An attach reads from what execd holds (`log.nowait`) only where something has read the output before.
+    if combo.op == OpKind::Attach
+        && matches!(&combo.strike, Strike::At { point, .. } if point == "log.nowait")
+        && let Some(run) = op.run()
+    {
+        b.read_output(run);
     }
     let call = b.call(TESTED, Vec::new(), op);
     if combo.op == OpKind::StartOverflow {
@@ -199,12 +229,12 @@ pub fn plan(combo: &Combo) -> Plan {
         Strike::At { point, fault } => {
             // An attach comes to the end's own points only once its job ends. A plan that ended the job only
             // after the release, or the restart, waited for a point that never came: end it first.
-            if combo.op == OpKind::Attach
+            let ended = combo.op == OpKind::Attach
                 && matches!(fault, PointFault::Hold | PointFault::Die)
                 && !["attach.", "read.", "peer.", "log.l", "log.o", "log.r"]
                     .iter()
-                    .any(|p| point.starts_with(p))
-            {
+                    .any(|p| point.starts_with(p));
+            if ended {
                 b.finish_once_sent(call);
             }
             b.inject(call, point, *fault);
@@ -212,12 +242,23 @@ pub fn plan(combo: &Combo) -> Plan {
                 b.end_in_turn(call, point);
             } else if *fault == PointFault::Hold {
                 // Something that shares nothing with it must still be answered.
-                let after = vec![After::Reached {
-                    point: point.clone(),
-                    step: call,
-                }];
-                let other = b.call(BYSTANDER, after, crate::history::Op::List);
-                b.release(call, point, &[other]);
+                // An attach can be answered before the point, and a keeper is told its smaller
+                // share after its start is: the call over says nothing about the hold.
+                let late = ended || (combo.op == OpKind::StartOverflow && point == "log.limit");
+                let (point, step) = (point.clone(), call);
+                let at = if late {
+                    After::Struck {
+                        point: point.clone(),
+                        step,
+                    }
+                } else {
+                    After::Reached {
+                        point: point.clone(),
+                        step,
+                    }
+                };
+                let other = b.call(BYSTANDER, vec![at.clone()], crate::history::Op::List);
+                b.release_at(call, &point, at, &[other]);
             }
         }
         Strike::Outside(o) => match o {
@@ -235,10 +276,18 @@ pub fn plan(combo: &Combo) -> Plan {
             ),
         },
     }
+    let refused = refused(combo);
+    if refused.is_some() {
+        b.never_ends_before_calm(call);
+    }
     if let Some(then) = combo.then {
-        // A terminal writes when its command does, not when a request asks.
-        let writes = matches!(&combo.strike, Strike::At { point, .. } if point == "log.append");
-        b.after_the_call(call, then, writes);
+        if let Some(point) = refused {
+            b.while_refused(call, point, then);
+        } else {
+            // A terminal writes when its command does, not when a request asks.
+            let writes = matches!(&combo.strike, Strike::At { point, .. } if point == "log.append");
+            b.after_the_call(call, then, writes);
+        }
     }
     b.finish(0)
 }
