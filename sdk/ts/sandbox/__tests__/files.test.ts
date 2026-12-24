@@ -259,6 +259,8 @@ d("files over /v1", () => {
       dirs: 1,
       links: 1,
       bytes: 3_000_005,
+      skippedLinks: [],
+      skippedLinkCount: 0,
     });
     expect(readFileSync(`${dir}/to/sub/a`, "utf8")).toBe("new a");
     expect(readFileSync(`${dir}/to/keep`, "utf8")).toBe("kept");

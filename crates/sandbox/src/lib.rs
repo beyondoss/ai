@@ -15,7 +15,7 @@ mod testing;
 mod tls;
 mod token;
 
-pub use bulk::{BulkError, Sources, Transfer};
+pub use bulk::{BulkError, SkippedLink, Sources, Transfer};
 pub use error::{ErrorKind, SandboxError};
 pub use exec::{CommandRunner as Exec, ExecOutput, ExecResult};
 pub use exec_endpoint::HttpExecRunner as HttpExec;

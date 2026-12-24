@@ -84,14 +84,27 @@ if [ "$n" -ne $(($2 + $3)) ]; then
   exit 1
 fi"#;
 
+/// A link a download did not make: its target is absolute or leads out of the folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedLink {
+    /// Where it would have been, relative to the folder.
+    pub path: String,
+    /// What it points at, as the archive says it.
+    pub target: String,
+}
+
 /// What a copy moved: members that are regular files, directories (not the root), links, and the
 /// bytes of file content.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Transfer {
     pub files: u64,
     pub dirs: u64,
     pub links: u64,
     pub bytes: u64,
+    /// The first 1,000 links a download left out; `links` does not count them.
+    pub skipped_links: Vec<SkippedLink>,
+    /// How many links a download left out.
+    pub skipped_link_count: u64,
 }
 
 /// Why a copy failed, in the terms of FILES-OVER-EXEC.md section 3.1.

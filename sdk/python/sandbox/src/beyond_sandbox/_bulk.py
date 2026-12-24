@@ -26,7 +26,7 @@ from .errors import (
     SandboxError,
     classify_stderr,
 )
-from .models import ExecResult, Transfer
+from .models import ExecResult, SkippedLink, Transfer
 
 #: Raw tar bytes per upload request: 16 MiB is 21.3 MB of base64, under the 64 MiB an ``execd``
 #: accepts and equal to the one-shot response cap. A call holds about two chunks.
@@ -37,6 +37,12 @@ BULK_TIMEOUT_MS = 600_000
 BULK_STDERR_BYTES = 64 * 1024
 _STAGE_TIMEOUT_MS = 120_000
 _READ_BLOCK = 64 * 1024
+#: The skipped links a download lists, and the ones it remembers so that a hard link to one is
+#: skipped too.
+_SKIPPED_LISTED = 1000
+_SKIPPED_REMEMBERED = 10_000
+#: The bytes of a skipped link's path or target that are kept: Linux makes nothing longer.
+_PATH_MAX = 4096
 
 
 def local_error(path: object, e: OSError) -> SandboxError:
@@ -59,9 +65,18 @@ def _remote_path(what: str, p: str, *, not_root: bool) -> None:
 class _Counts:
     def __init__(self) -> None:
         self.files = self.dirs = self.links = self.bytes = 0
+        self.skipped_links: list[SkippedLink] = []
+        self.skipped_link_count = 0
 
     def transfer(self) -> Transfer:
-        return Transfer(self.files, self.dirs, self.links, self.bytes)
+        return Transfer(
+            self.files,
+            self.dirs,
+            self.links,
+            self.bytes,
+            tuple(self.skipped_links),
+            self.skipped_link_count,
+        )
 
 
 def _pieces(name: bytes, path: bytes, counts: _Counts) -> Iterator[bytes]:
@@ -252,6 +267,7 @@ class Extractor:
         #: (depth, path, mode, mtime) of directories to finish at the end.
         self._dirs: list[tuple[int, str, int, int]] = []
         self._files: set[str] = set()
+        self._skipped: set[str] = set()
         self.counts = _Counts()
 
     # -- helpers
@@ -280,6 +296,46 @@ class Extractor:
             return True
         os.unlink(path)
         return False
+
+    def _leads_out(self, target: bytes, at: list[str]) -> bool:
+        """Whether a link leads out of the root, read from where it stands (``at``).
+
+        A ``..`` is followed only out of a directory that is there as itself: such a directory is
+        never replaced, while any other name may be, or become, a link whose own target is what
+        ``..`` would then leave. Every link written passes this, so going through one stays inside.
+        """
+        if target[:1] == b"/":
+            return True
+        root = os.fsencode(self.root)
+        here = [os.fsencode(c) for c in at]
+        for c in target.split(b"/"):
+            if c in (b"", b"."):
+                continue
+            if c != b"..":
+                here.append(c)
+                continue
+            if not here:
+                return True
+            try:
+                st = os.lstat(os.path.join(root, *here))
+            except OSError:
+                return True
+            if not stat_mod.S_ISDIR(st.st_mode):
+                return True
+            here.pop()
+        return False
+
+    def _skip(self, comps: list[str], target: bytes) -> None:
+        """Report a link that is not made. What stands where it would have been is left as it is."""
+        path = "/".join(comps)
+        if len(self._skipped) < _SKIPPED_REMEMBERED:
+            self._skipped.add(path)
+        if len(self.counts.skipped_links) < _SKIPPED_LISTED:
+            cut = path.encode()[:_PATH_MAX].decode("utf-8", "replace")
+            self.counts.skipped_links.append(
+                SkippedLink(cut, target[:_PATH_MAX].decode("utf-8", "replace"))
+            )
+        self.counts.skipped_link_count += 1
 
     # -- the sink
     def begin(self, e: _tar.Entry) -> None:
@@ -317,17 +373,34 @@ class Extractor:
             self._cur = (path, e.mode, e.mtime)
         elif kind == b"2":
             path = self._parents(e.name, comps)
+            if self._leads_out(e.link, comps[:-1]):
+                self._skip(comps, e.link)
+                return
             if self._clear(path):
                 raise classify_stderr(f"{path}: Is a directory (os error 21)")
             os.symlink(os.fsdecode(e.link), path)
             self.counts.links += 1
         elif kind == b"1":
-            try:
-                target = _components(e.link)
-            except ValueError as why:
-                raise _unsafe(e.name, f"its link target is unsafe: {why}") from None
-            if not target or "/".join(target) not in self._files:
-                raise _unsafe(e.name, "a hard link must name a file this archive already wrote")
+            # A hard link names its target from the root.
+            out = self._leads_out(e.link, [])
+            if not out:
+                try:
+                    target = _components(e.link)
+                except ValueError as why:
+                    raise _unsafe(e.name, f"its link target is unsafe: {why}") from None
+                key = "/".join(target)
+                if key not in self._files:
+                    # A link to a skipped link has nothing to name. Once too many were skipped to
+                    # remember them all, neither does any link to what was not written.
+                    out = key in self._skipped or len(self._skipped) == _SKIPPED_REMEMBERED
+                    if not out:
+                        raise _unsafe(
+                            e.name, "a hard link must name a file this archive already wrote"
+                        )
+            if out:
+                self._parents(e.name, comps)
+                self._skip(comps, e.link)
+                return
             path = self._parents(e.name, comps)
             if self._clear(path):
                 raise classify_stderr(f"{path}: Is a directory (os error 21)")

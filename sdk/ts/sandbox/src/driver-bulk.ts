@@ -178,6 +178,15 @@ export function forceRemove(dir: string) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+/** A copy's counts as the driver protocol spells them. */
+export const transferJson = (
+  { skippedLinks, skippedLinkCount, ...counts }: Transfer,
+): Json => ({
+  ...counts,
+  skipped_links: skippedLinks,
+  skipped_link_count: skippedLinkCount,
+});
+
 /**
  * Run a local extraction with the sentinel layout: the target is `<tmp>/local`, `<tmp>/outside`
  * is where a `${OUTSIDE}` link points, and anything else that appears in `<tmp>` is a write
@@ -218,7 +227,7 @@ export async function withSandboxDir(
       );
     }
     if (failure !== undefined) throw failure;
-    return { ...result!, entries: describe(local) };
+    return { ...transferJson(result!), entries: describe(local) };
   } finally {
     forceRemove(tmp);
   }

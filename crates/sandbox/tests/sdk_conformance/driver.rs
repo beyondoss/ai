@@ -1162,7 +1162,13 @@ impl Driver {
 // ---- bulk copy (FILES-OVER-EXEC.md 5.8) ---------------------------------------------------------
 
 fn transfer_json(t: beyond_sandbox::Transfer) -> Value {
-    json!({"files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes})
+    let skipped: Vec<Value> = t
+        .skipped_links
+        .iter()
+        .map(|l| json!({"path": l.path, "target": l.target}))
+        .collect();
+    json!({"files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes,
+        "skipped_links": skipped, "skipped_link_count": t.skipped_link_count})
 }
 
 impl Driver {

@@ -284,12 +284,10 @@ def f(name: str, data: bytes = b"x", mode: int = 0o644) -> tuple[str, bytes, byt
         ([("../escape-dir", b"5", b"", "", 0o755)], r"\.\."),
         ([f("a/..")], r"\.\."),
         ([f("/tmp/abs.txt")], "absolute"),
-        ([("up", b"2", b"", "..", 0o777), f("up/escape.txt")], "not a directory"),
-        ([("up", b"2", b"", "..", 0o777), ("up/sub", b"5", b"", "", 0o755)], "not a directory"),
-        ([("h", b"1", b"", "../../../etc/passwd", 0o644)], "link target is unsafe"),
-        ([("h", b"1", b"", "/etc/passwd", 0o644)], "absolute"),
+        ([("up", b"2", b"", ".", 0o777), f("up/escape.txt")], "not a directory"),
+        ([("up", b"2", b"", ".", 0o777), ("up/sub", b"5", b"", "", 0o755)], "not a directory"),
         ([("h", b"1", b"", "never", 0o644)], "already wrote"),
-        ([("s", b"2", b"", "/etc/passwd", 0o777), ("h", b"1", b"", "s", 0o644)], "already wrote"),
+        ([f("a"), ("s", b"2", b"", "a", 0o777), ("h", b"1", b"", "s", 0o644)], "already wrote"),
     ],
 )
 def test_hostile_members_are_refused(
@@ -319,10 +317,34 @@ def test_nothing_is_written_through_a_link_already_there(tmp_path: Path) -> None
     assert (local / "l2").read_bytes() == b"now a file" and list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "links,skipped",
+    [
+        ([("l", b"2", "/usr/bin/python3")], [("l", "/usr/bin/python3")]),
+        ([("d/l", b"2", "../../x")], [("d/l", "../../x")]),
+        # `a` is the folder itself, so `a/..` is outside it though it reads as inside.
+        ([("a", b"2", "."), ("b", b"2", "a/..")], [("b", "a/..")]),
+        # Not there yet, so it could still become a link.
+        ([("b", b"2", "later/..")], [("b", "later/..")]),
+        ([("s", b"2", "/etc"), ("h", b"1", "s")], [("s", "/etc"), ("h", "s")]),
+        ([("h", b"1", "../../../etc/passwd")], [("h", "../../../etc/passwd")]),
+    ],
+)
+def test_a_link_that_leads_out_is_skipped_and_reported(
+    tmp_path: Path, links: list[tuple[str, bytes, str]], skipped: list[tuple[str, str]]
+) -> None:
+    local = tmp_path / "local"
+    t = _bulk.extract(raw_tar([(n, k, b"", to, 0o777) for n, k, to in links]), local)
+    assert [(s.path, s.target) for s in t.skipped_links] == skipped
+    assert t.skipped_link_count == len(skipped)
+    assert not any(os.path.lexists(local / name) for name, _ in skipped)
+    assert [p.name for p in tmp_path.iterdir()] == ["local"], "nothing outside the target"
+
+
 def test_links_hard_links_and_modes(tmp_path: Path) -> None:
     raw = raw_tar(
         [
-            ("abs", b"2", b"", "/etc/passwd", 0o777),
+            ("to-a", b"2", b"", "a", 0o777),
             f("a", b"data"),
             ("./b", b"1", b"", "./a", 0o644),
             ("./", b"5", b"", "", 0o700),
@@ -334,7 +356,7 @@ def test_links_hard_links_and_modes(tmp_path: Path) -> None:
     tmp_path = tmp_path / "t"
     tmp_path.mkdir(mode=0o755)
     t = _bulk.extract(raw, tmp_path)
-    assert os.readlink(tmp_path / "abs") == "/etc/passwd"
+    assert os.readlink(tmp_path / "to-a") == "a"
     assert (tmp_path / "a").stat().st_ino == (tmp_path / "b").stat().st_ino
     assert stat.S_IMODE((tmp_path / "x/y/z.txt").stat().st_mode) == 0o755
     assert stat.S_IMODE((tmp_path / "d").stat().st_mode) == 0o555

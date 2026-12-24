@@ -37,13 +37,42 @@ import type { Transport } from "./transport.js";
 /** The pieces an upload's tar is sent in. */
 const CHUNK_BYTES = 1024 * 1024;
 
-/** What a copy moved: files, directories (not the root), links, and bytes of file content. */
+/** A link a download did not make: its target is absolute or leads out of the folder. */
+export interface SkippedLink {
+  /** Where it would have been, relative to the folder. */
+  path: string;
+  /** What it points at, as the archive says it. */
+  target: string;
+}
+
+/**
+ * What a copy moved: files, directories (not the root), links, and bytes of file content. A download also says which
+ * links it left out: `skippedLinks` lists the first 1,000 and `skippedLinkCount` counts them all. `links` does not
+ * count them.
+ */
 export interface Transfer {
   files: number;
   dirs: number;
   links: number;
   bytes: number;
+  skippedLinks: SkippedLink[];
+  skippedLinkCount: number;
 }
+
+const nothing = (): Transfer => ({
+  files: 0,
+  dirs: 0,
+  links: 0,
+  bytes: 0,
+  skippedLinks: [],
+  skippedLinkCount: 0,
+});
+
+/** The skipped links a download lists, and the ones it remembers so that a hard link to one is skipped too. */
+const SKIPPED_LISTED = 1000;
+const SKIPPED_REMEMBERED = 10_000;
+/** The bytes of a skipped link's path or target that are kept: Linux makes nothing longer. */
+const PATH_MAX = 4096;
 
 /** A local filesystem failure in the spec's vocabulary, from the OS error code. */
 export function localError(path: string, e: unknown): SandboxError {
@@ -248,9 +277,9 @@ export async function upload(
   sources: string | string[],
   remoteDir: string,
 ): Promise<Transfer> {
-  let counts: Transfer = { files: 0, dirs: 0, links: 0, bytes: 0 };
+  let counts = nothing();
   await fileRoutes(transport).uploadArchive(remoteDir, () => {
-    counts = { files: 0, dirs: 0, links: 0, bytes: 0 };
+    counts = nothing();
     return build(sources, CHUNK_BYTES, counts);
   });
   return counts;
@@ -347,12 +376,13 @@ interface Open {
 
 /** Extracts an untrusted archive under a directory by the rules of section 5.8. */
 export class Extractor implements TarSink {
-  readonly counts: Transfer = { files: 0, dirs: 0, links: 0, bytes: 0 };
+  readonly counts = nothing();
   private current: Open | undefined;
   private dirs: Array<
     { depth: number; path: Buffer; mode: number; mtime: number }
   > = [];
   private files = new Set<string>();
+  private skipped = new Set<string>();
 
   private readonly root: string;
 
@@ -409,31 +439,40 @@ export class Extractor implements TarSink {
   }
 
   /**
-   * Refuse a link that leads out of the root, read from where it stands. A `..` is followed only out of a
-   * directory that is there as itself: such a directory is never replaced, while any other name may be, or become,
-   * a link whose own target is what `..` would then leave. Every link written passes this, so going through one
-   * stays inside.
+   * Why a link leads out of the root, read from where it stands (`at`); `false` when it stays inside. A `..` is
+   * followed only out of a directory that is there as itself: such a directory is never replaced, while any other name
+   * may be, or become, a link whose own target is what `..` would then leave. Every link written passes this, so going
+   * through one stays inside.
    */
-  private contain(
-    name: Uint8Array,
-    target: Uint8Array,
-    comps: Uint8Array[],
-  ): void {
-    const refuse = (why: string) =>
-      unsafeMember(name, `its link target ${shown(target)} ${why}`);
-    if (target[0] === 0x2f) throw refuse("is absolute");
-    const at = comps.slice(0, -1);
+  private leadsOut(target: Uint8Array, at: Uint8Array[]): boolean {
+    if (target[0] === 0x2f) return true;
+    const here = [...at];
     for (const c of split(target)) {
       if (!isParent(c)) {
-        at.push(c);
+        here.push(c);
       } else if (
-        at.length > 0 && isRealDirectory(below(Buffer.from(this.root), at))
+        here.length > 0
+        && isRealDirectory(below(Buffer.from(this.root), here))
       ) {
-        at.pop();
+        here.pop();
       } else {
-        throw refuse("leads out of the folder");
+        return true;
       }
     }
+    return false;
+  }
+
+  /** Report a link that is not made. Whatever stands where it would have been is left as it is. */
+  private skip(comps: Uint8Array[], target: Uint8Array): void {
+    const cut = (b: Uint8Array) => text(b.subarray(0, PATH_MAX));
+    if (this.skipped.size < SKIPPED_REMEMBERED) this.skipped.add(keyOf(comps));
+    if (this.counts.skippedLinks.length < SKIPPED_LISTED) {
+      this.counts.skippedLinks.push({
+        path: comps.map(cut).join("/").slice(0, PATH_MAX),
+        target: cut(target),
+      });
+    }
+    this.counts.skippedLinkCount++;
   }
 
   private isDirectory(path: Buffer): SandboxError {
@@ -488,7 +527,10 @@ export class Extractor implements TarSink {
       }
       case T_SYMLINK: {
         const path = this.parents(e.name, comps);
-        this.contain(e.name, e.link, comps);
+        if (this.leadsOut(e.link, comps.slice(0, -1))) {
+          this.skip(comps, e.link);
+          break;
+        }
         if (this.clear(path)) throw this.isDirectory(path);
         try {
           fs.symlinkSync(Buffer.from(e.link), path);
@@ -499,20 +541,36 @@ export class Extractor implements TarSink {
         break;
       }
       case T_HARD: {
-        const target = components(e.link);
-        if (typeof target === "string") {
-          throw unsafeMember(e.name, `its link target is unsafe: ${target}`);
+        // A hard link names its target from the root.
+        let out = this.leadsOut(e.link, []);
+        let tkey = "";
+        if (!out) {
+          const target = components(e.link);
+          if (typeof target === "string") {
+            throw unsafeMember(e.name, `its link target is unsafe: ${target}`);
+          }
+          tkey = keyOf(target);
+          if (!this.files.has(tkey)) {
+            // A link to a skipped link has nothing to name. Once too many were skipped to remember them all, so
+            // does any link to what was not written.
+            out = this.skipped.has(tkey)
+              || this.skipped.size === SKIPPED_REMEMBERED;
+            if (!out) {
+              throw unsafeMember(
+                e.name,
+                "a hard link must name a file this archive already wrote",
+              );
+            }
+          }
         }
-        const tkey = keyOf(target);
-        if (target.length === 0 || !this.files.has(tkey)) {
-          throw unsafeMember(
-            e.name,
-            "a hard link must name a file this archive already wrote",
-          );
+        if (out) {
+          this.parents(e.name, comps);
+          this.skip(comps, e.link);
+          break;
         }
         const path = this.parents(e.name, comps);
         if (this.clear(path)) throw this.isDirectory(path);
-        const src = below(Buffer.from(this.root), target);
+        const src = below(Buffer.from(this.root), split(e.link));
         let ok = false;
         try {
           ok = fs.lstatSync(src).isFile();

@@ -163,21 +163,29 @@ def up(sid, path, entries, expect=None, **kw):
     return s
 
 
-def down(sid, path, entries=None, expect=None, **kw):
+def extracted(entries, skipped=None, links=None):
+    """What a download or extraction answers. `skipped` is the (path, target) of every link left
+    out; `None` leaves the list unchecked."""
+    ok = {"entries": {"$unordered": entries}}
+    if skipped is not None:
+        ok["skipped_links"] = {"$unordered": [{"path": p, "target": t} for p, t in skipped]}
+        ok["skipped_link_count"] = len(skipped)
+    if links is not None:
+        ok["links"] = links
+    return {"ok": ok}
+
+
+def down(sid, path, entries=None, expect=None, skipped=None, links=None, **kw):
     s = {"id": sid, "op": "download", "path": path}
     s.update(kw)
-    if expect is None:
-        expect = {"ok": {"entries": {"$unordered": entries}}}
-    s["expect"] = expect
+    s["expect"] = expect if expect is not None else extracted(entries, skipped, links)
     return s
 
 
-def extract(sid, tar, entries=None, expect=None, **kw):
+def extract(sid, tar, entries=None, expect=None, skipped=None, links=None, **kw):
     s = {"id": sid, "op": "extract", "tar_b64": B64(tar)}
     s.update(kw)
-    if expect is None:
-        expect = {"ok": {"entries": {"$unordered": entries}}}
-    s["expect"] = expect
+    s["expect"] = expect if expect is not None else extracted(entries, skipped, links)
     return s
 
 
@@ -229,17 +237,16 @@ shapes = [
     ln("rel-file", "run.sh"),
     ln("rel-dir", "private"),
     ln("dangling", "no/such/thing"),
-    ln("abs", "/etc/hostname"),
-    ln("up", "../.."),
+    ln("private/back", "../run.sh"),
     ln("odd link\nname", "-target with spaces"),
     ln("long-link", "t" * 130),
 ]
 sc("round-trip.modes-links-and-empty-dirs",
    "Empty directories, permission bits (including a read-only directory that still holds files), "
-   "mtimes, and symbolic links of every shape (relative, to a directory, dangling, absolute, upward, "
-   "very long) come back exactly; links are stored by their target text and never followed.",
+   "mtimes, and symbolic links that stay inside (relative, to a directory, dangling, upward, very "
+   "long) come back exactly; links are stored by their target text and never followed.",
    [up("up", R + "/dst", shapes),
-    down("down", R + "/dst", tree(shapes)),
+    down("down", R + "/dst", tree(shapes), skipped=[]),
     {"id": "remote-mode", "op": "exec", "command": "sh",
      "args": ["-c", 'stat -c %a "$1/run.sh" "$1/private" "$1/locked" "$1/ro.txt"', "sh", R + "/dst"],
      "expect": {"ok": {"exit_code": 0, "stdout_utf8": "755\n700\n555\n444\n"}}},
@@ -248,6 +255,18 @@ sc("round-trip.modes-links-and-empty-dirs",
     # A read-only directory cannot be removed by the harness's cleanup.
     {"id": "unlock", "op": "exec", "command": "chmod", "args": ["-R", "u+rwx", R + "/dst"],
      "expect": {"ok": {"exit_code": 0}}}])
+
+outward = [f("kept.txt", b"kept"), ln("abs", "/etc/hostname"), ln("up", "../.."),
+           ln("d/out", "../../x")]
+sc("round-trip.links-that-lead-out",
+   "A link that is absolute or leads out of the folder is uploaded as it is, by its target text; a "
+   "download does not make it, succeeds, and lists it.",
+   [up("up", R + "/dst", outward + [d("d")]),
+    {"id": "remote-links", "op": "exec", "command": "sh",
+     "args": ["-c", 'cd "$1" && for l in abs up d/out; do readlink "$l"; done', "sh", R + "/dst"],
+     "expect": {"ok": {"stdout_utf8": "/etc/hostname\n../..\n../../x\n"}}},
+    down("down", R + "/dst", tree([f("kept.txt", b"kept"), d("d")]),
+         skipped=[("abs", "/etc/hostname"), ("up", "../.."), ("d/out", "../../x")], links=0)])
 
 PAT = hashlib.sha256(b"bulk").digest() + b"\x00\xff\n" + bytes(range(7))
 BIG = 50 * 1024 * 1024 + 17
@@ -363,22 +382,38 @@ sc("download.empty-dir",
    setup=[{"id": "mk", "op": "mkdir", "path": R + "/empty"}])
 
 sc("download.links-are-not-followed",
-   "Symbolic links in the sandbox come down as links (to a file, to a directory, dangling, absolute, "
-   "pointing out), never as the content they point at, and hard links come down as files.",
+   "Symbolic links in the sandbox come down as links (to a file, to a directory, upward, dangling), "
+   "never as the content they point at; hard links come down as files; one that is absolute or "
+   "leads out is listed and not made.",
    [down("down", R + "/src", [
        {"path": "a", "type": "file", "size": 1},
        {"path": "hard", "type": "file", "size": 1, "sha256": hashlib.sha256(b"a").hexdigest()},
-       {"path": "abs", "type": "symlink", "target": "/etc/passwd"},
-       {"path": "up", "type": "symlink", "target": ".."},
        {"path": "dangling", "type": "symlink", "target": "nowhere"},
        {"path": "dir", "type": "dir"},
+       {"path": "dir/back", "type": "symlink", "target": "../a"},
        {"path": "dirlink", "type": "symlink", "target": "dir"},
-   ])],
+   ], skipped=[("abs", "/etc/passwd"), ("up", "..")])],
    setup=[{"id": "mk", "op": "mkdir", "path": R + "/src/dir"},
           {"id": "w", "op": "write", "path": R + "/src/a", "data_b64": B64(b"a")},
           {"id": "ln", "op": "exec", "command": "sh", "args": ["-c",
-           'cd "$1" && ln a hard && ln -s /etc/passwd abs && ln -s .. up && ln -s nowhere dangling && ln -s dir dirlink',
+           'cd "$1" && ln a hard && ln -s /etc/passwd abs && ln -s .. up && ln -s nowhere dangling '
+           '&& ln -s dir dirlink && ln -s ../a dir/back',
            "sh", R + "/src"], "expect": {"ok": {"exit_code": 0}}}])
+
+sc("download.a-python-virtualenv",
+   "A project with a virtualenv, whose interpreter is a link to the system's, downloads; the one "
+   "link that leads out is listed.",
+   [down("down", R + "/src", [
+       {"path": "app.py", "type": "file", "size": 1},
+       {"path": ".venv", "type": "dir"},
+       {"path": ".venv/bin", "type": "dir"},
+       {"path": ".venv/bin/python3", "type": "symlink", "target": "python"},
+   ], skipped=[(".venv/bin/python", "/usr/bin/python3")], links=1)],
+   setup=[{"id": "mk", "op": "mkdir", "path": R + "/src/.venv/bin"},
+          {"id": "w", "op": "write", "path": R + "/src/app.py", "data_b64": B64(b"x")},
+          {"id": "ln", "op": "exec", "command": "sh", "args": ["-c",
+           'cd "$1" && ln -s /usr/bin/python3 python && ln -s python python3',
+           "sh", R + "/src/.venv/bin"], "expect": {"ok": {"exit_code": 0}}}])
 
 sc("download.unreadable-file",
    "A file the sandbox user may not read fails the download with permission_denied; the error is "
@@ -430,10 +465,11 @@ sc("extract.refuses-writing-through-a-link",
    "Nothing is written through a symbolic link: not one the archive made earlier, not one that was "
    "already in the target; a link in the way of a directory member is replaced by the directory.",
    [extract("by-the-archive",
-            raw_tar([("up", "2", b"", "..", 0o777), file_m("up/escape.txt", b"pwned")]),
+            raw_tar([("d/", "5", b"", "", 0o755), ("in", "2", b"", "d", 0o777),
+                     file_m("in/f.txt", b"pwned")]),
             expect=unsafe("not a directory")),
     extract("by-the-archive-dir",
-            raw_tar([("up", "2", b"", "..", 0o777), ("up/sub/", "5", b"", "", 0o755)]),
+            raw_tar([("in", "2", b"", ".", 0o777), ("in/sub/", "5", b"", "", 0o755)]),
             expect=unsafe("not a directory")),
     extract("already-there",
             raw_tar([file_m("link/f.txt", b"pwned")]),
@@ -448,26 +484,72 @@ sc("extract.refuses-writing-through-a-link",
             [{"path": "link", "type": "file", "size": 10}],
             prefill=[ln("link", "${OUTSIDE}/target")])])
 
+def sym(name, target):
+    return (name, "2", b"", target, 0o777)
+
+
+def hard(name, target):
+    return (name, "1", b"", target, 0o644)
+
+
+DIR_D = ("d/", "5", b"", "", 0o755)
+D = {"path": "d", "type": "dir"}
+
 sc("extract.links-in-the-archive",
-   "A symlink member is created as it says, whatever it points at, because it is never followed; a "
-   "hard link is made only to a regular file the archive wrote, and never to anything else.",
-   [extract("symlink-out",
-            raw_tar([("abs", "2", b"", "/etc/passwd", 0o777), ("up", "2", b"", "../../..", 0o777)]),
-            [{"path": "abs", "type": "symlink", "target": "/etc/passwd"},
-             {"path": "up", "type": "symlink", "target": "../../.."}]),
+   "A symlink member that stays inside is created as it says and never followed; a hard link is "
+   "made only to a regular file the archive wrote, and never to anything else.",
+   [extract("symlinks-inside",
+            raw_tar([DIR_D, file_m("d/f", b"data"), sym("d/up", "../d/f"), sym("d/top", ".."),
+                     sym("dangling", "d/none")]),
+            [D, {"path": "d/f", "type": "file", "size": 4},
+             {"path": "d/up", "type": "symlink", "target": "../d/f"},
+             {"path": "d/top", "type": "symlink", "target": ".."},
+             {"path": "dangling", "type": "symlink", "target": "d/none"}],
+            skipped=[], links=3),
     extract("hard-ok",
-            raw_tar([file_m("a", b"data"), ("b", "1", b"", "a", 0o644), ("./c", "1", b"", "./a", 0o644)]),
+            raw_tar([file_m("a", b"data"), hard("b", "a"), hard("./c", "./a")]),
             [{"path": "a", "type": "file", "size": 4}, {"path": "b", "type": "file", "size": 4},
              {"path": "c", "type": "file", "size": 4}]),
-    extract("hard-to-outside",
-            raw_tar([("h", "1", b"", "../../../etc/passwd", 0o644)]), expect=unsafe("link target")),
-    extract("hard-to-absolute",
-            raw_tar([("h", "1", b"", "/etc/passwd", 0o644)]), expect=unsafe("absolute")),
     extract("hard-to-unseen",
-            raw_tar([("h", "1", b"", "never-written", 0o644)]), expect=unsafe("already wrote")),
+            raw_tar([hard("h", "never-written")]), expect=unsafe("already wrote")),
     extract("hard-to-symlink",
-            raw_tar([("s", "2", b"", "/etc/passwd", 0o777), ("h", "1", b"", "s", 0o644)]),
-            expect=unsafe("already wrote"))])
+            raw_tar([file_m("a"), sym("s", "a"), hard("h", "s")]), expect=unsafe("already wrote"))])
+
+GOOD = [{"path": "good.txt", "type": "file", "size": 4}]
+good = file_m("good.txt", b"fine")
+
+sc("extract.skips-links-that-lead-out",
+   "A symbolic or hard link whose target is absolute or leads out of the folder is not made: the "
+   "rest is extracted, and the answer lists it.",
+   [extract("absolute", raw_tar([sym("abs", "/etc/passwd"), good]), GOOD,
+            skipped=[("abs", "/etc/passwd")], links=0),
+    extract("dotdot",
+            raw_tar([sym("up", "../x"), DIR_D, sym("d/l", "../../x"), sym("d/m", "a/../../.."), good]),
+            GOOD + [D], skipped=[("up", "../x"), ("d/l", "../../x"), ("d/m", "a/../../..")], links=0),
+    # `a` is the folder itself, so `a/..` is outside it though it reads as inside.
+    extract("chain", raw_tar([sym("a", "."), sym("b", "a/.."), good]),
+            GOOD + [{"path": "a", "type": "symlink", "target": "."}],
+            skipped=[("b", "a/..")], links=1),
+    # Not there yet, so it could still become a link.
+    extract("through-a-folder-not-there-yet",
+            raw_tar([sym("b", "later/.."), ("later/", "5", b"", "", 0o755)]),
+            [{"path": "later", "type": "dir"}], skipped=[("b", "later/..")], links=0),
+    extract("hard-out", raw_tar([hard("h", "../../../etc/passwd"), good]), GOOD,
+            skipped=[("h", "../../../etc/passwd")], links=0),
+    extract("hard-absolute", raw_tar([hard("h", "/etc/passwd"), good]), GOOD,
+            skipped=[("h", "/etc/passwd")], links=0),
+    extract("hard-to-a-skipped-link",
+            raw_tar([sym("s", "/etc/passwd"), hard("h", "s"), hard("i", "h"), good]), GOOD,
+            skipped=[("s", "/etc/passwd"), ("h", "s"), ("i", "h")], links=0),
+    extract("below-a-skipped-name",
+            raw_tar([sym("s", ".."), file_m("s/f.txt", b"safe")]),
+            [{"path": "s", "type": "dir"}, {"path": "s/f.txt", "type": "file", "size": 4}],
+            skipped=[("s", "..")], links=0),
+    extract("what-stands-is-left",
+            raw_tar([sym("mine", "/etc/passwd"), sym("kept", ".."), good]),
+            GOOD + [{"path": "mine", "type": "file", "size": 6}, {"path": "kept", "type": "dir"}],
+            skipped=[("mine", "/etc/passwd"), ("kept", "..")], links=0,
+            prefill=[f("mine", b"mine!!"), d("kept")])])
 
 sc("extract.refuses-what-it-cannot-make",
    "A device or FIFO member is io (unsupported member type); a header with a bad checksum, and an "

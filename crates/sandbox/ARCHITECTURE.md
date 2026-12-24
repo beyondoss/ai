@@ -100,7 +100,8 @@ stream built only on `Exec` (spec: `sdk/conformance/FILES-OVER-EXEC.md` 5.8). Th
   reads them with `tar::Archive` and feeds `extract::Extractor`, with stderr kept to 64 KiB). An unsafe
   member closes the stream. The extractor lstat-walks every parent, creates files `O_EXCL`, replaces (never follows) a link
   in the way, applies directory modes and mtimes last, and refuses names with `..`, absolute names, hard links to anything
-  the archive did not write, and unsupported member types. An mtime `SystemTime` cannot represent is an archive error.
+  the archive did not write, and unsupported member types. A symbolic or hard link whose target is absolute or leads out
+  of the folder is not made but listed in `Transfer::skipped_links` (first 1,000; `skipped_link_count` counts all). An mtime `SystemTime` cannot represent is an archive error.
   The download's stdout callback blocks on a bounded pipe to the extract thread; on a multi-thread runtime that wait
   uses `block_in_place` so other tasks keep running.
 - **Errors** are `BulkError`: `InvalidRequest` (nothing sent), `Archive` (`protocol`: unsafe or malformed), `Command`

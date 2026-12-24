@@ -280,18 +280,39 @@ describe("extraction rules", () => {
     expect(err?.detail).toMatch(why);
   };
 
-  it("refuses a link that leads out, naming it and its target", () => {
-    refused(
-      rawTar([link("l", "/etc/passwd")]),
-      /l: .*\/etc\/passwd is absolute/,
-    );
-    refused(rawTar([link("l", "../x")]), /l: .*\.\.\/x leads out/);
-    refused(rawTar([dir("d/"), link("d/l", "../../x")]), /leads out/);
-    refused(rawTar([dir("d/"), link("d/l", "a/../../..")]), /leads out/);
+  it("skips and reports a link that leads out", () => {
+    const skips = (members: Parameters<typeof rawTar>[0], want: object[]) => {
+      const { err, res, local } = run(rawTar(members));
+      expect(err).toBeUndefined();
+      expect(res?.skippedLinks).toEqual(want);
+      expect(res?.skippedLinkCount).toBe(want.length);
+      for (const { path } of want as Array<{ path: string }>) {
+        expect(() => lstatSync(join(local, path))).toThrow(/ENOENT/);
+      }
+    };
+    skips([link("l", "/etc/passwd")], [{ path: "l", target: "/etc/passwd" }]);
+    skips([dir("d/"), link("d/l", "../../x")], [{
+      path: "d/l",
+      target: "../../x",
+    }]);
     // `a` is the folder itself, so `a/..` is outside it though it reads as inside.
-    refused(rawTar([link("a", "."), link("b", "a/..")]), /b: .*leads out/);
+    skips([link("a", "."), link("b", "a/..")], [{ path: "b", target: "a/.." }]);
     // Not there yet, so it could still become a link.
-    refused(rawTar([link("b", "later/..")]), /leads out/);
+    skips([link("b", "later/..")], [{ path: "b", target: "later/.." }]);
+    skips([link("s", "/etc"), ["h", "1", "", "s", 0o644]], [
+      { path: "s", target: "/etc" },
+      { path: "h", target: "s" },
+    ]);
+  });
+
+  it("lists a bounded number of skipped links and counts them all", () => {
+    const { err, res } = run(rawTar(
+      Array.from({ length: 1001 }, (_, i) => link(`l${i}`, "/x")),
+    ));
+    expect(err).toBeUndefined();
+    expect(res?.skippedLinks).toHaveLength(1000);
+    expect(res?.skippedLinkCount).toBe(1001);
+    expect(res?.links).toBe(0);
   });
 
   it("keeps a link that stays inside", () => {
@@ -376,11 +397,6 @@ describe("extraction rules", () => {
       ]]),
     );
     expect(readFileSync(join(h.local, "c"), "utf8")).toBe("data");
-    refused(
-      rawTar([["h", "1", "", "../../../etc/passwd", 0o644]]),
-      /link target/,
-    );
-    refused(rawTar([["h", "1", "", "/etc/passwd", 0o644]]), /absolute/);
     refused(rawTar([["h", "1", "", "never", 0o644]]), /already wrote/);
     refused(
       rawTar([file("a"), link("s", "a"), [

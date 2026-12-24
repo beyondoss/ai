@@ -100,6 +100,7 @@ from .models import (
     Stdout,
     Survivor,
     TimedOut,
+    SkippedLink,
     Transfer,
 )
 from .sandbox import AsyncFrames, AsyncSandbox, Frames, Sandbox
@@ -211,6 +212,7 @@ __all__ = [
     "TimedOut",
     "TimeoutError",
     "TooLargeError",
+    "SkippedLink",
     "Transfer",
     "Transport",
     "TransportError",
