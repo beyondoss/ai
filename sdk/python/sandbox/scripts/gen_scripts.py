@@ -78,6 +78,7 @@ def build() -> dict[str, str]:
         "DOWNLOAD": spec_script("DOWNLOAD_SCRIPT"),
         "STAGE": spec_script("STAGE_SCRIPT"),
         "DIRS": spec_script("DIRS_SCRIPT"),
+        "DELETE": spec_script("DELETE_SCRIPT"),
     }
 
 

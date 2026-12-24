@@ -18,3 +18,5 @@ export const DOWNLOAD_SCRIPT = "if [ ! -e \"$1\" ]; then\n  echo \"No such file 
 export const STAGE_SCRIPT = "f=\"$1\"\nif [ \"$2\" -eq 0 ]; then\n  mkdir -p -- \"$(dirname -- \"$f\")\" || exit 1\n  set -C\n  : > \"$f\" || exit 1\n  set +C\nfi\nn=$(wc -c < \"$f\") || exit 1\nif [ \"$n\" -ne \"$2\" ]; then\n  echo \"stage is $n bytes, expected $2\" >&2\n  exit 1\nfi\ncat >> \"$f\" || exit 1\nn=$(wc -c < \"$f\")\nif [ \"$n\" -ne $(($2 + $3)) ]; then\n  echo \"short write: $n of $(($2 + $3)) bytes in the stage\" >&2\n  exit 1\nfi";
 
 export const DIRS_SCRIPT = "for p; do [ -d \"$p\" ] && printf '%s\\0' \"$p\"; done";
+
+export const DELETE_SCRIPT = "p=\"$1\"\ncase \"$p\" in -*) p=\"./$p\" ;; esac\ns=$p\nwhile [ \"$s\" != / ] && [ \"${s%/}\" != \"$s\" ]; do s=\"${s%/}\"; done\nif [ ! -L \"$s\" ] && [ ! -e \"$s\" ]; then\n  LC_ALL=C ls -d -- \"$s\" >/dev/null\n  exit 1\nfi\nif [ -d \"$s\" ] && [ ! -L \"$s\" ]; then\n  if [ \"$2\" = r ]; then exec rm -rf -- \"$s\"; fi\n  LC_ALL=C exec rmdir -- \"$s\"\nfi\nif [ \"$s\" != \"$p\" ]; then\n  echo \"Not a directory (os error 20)\" >&2\n  exit 1\nfi\nLC_ALL=C exec rm -f -- \"$s\"";

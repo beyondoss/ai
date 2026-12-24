@@ -39,13 +39,16 @@ from .transport import JobOpened
 
 T = TypeVar("T")
 
+#: The limit of each command a helper runs for itself (FILES-OVER-EXEC.md section 2). A caller's own command has none.
+HELPER_TIMEOUT_MS = 120_000
+
 
 @dataclass(frozen=True, slots=True)
 class Run:
     command: str
     args: Sequence[str] = ()
     stdin: bytes | None = None
-    timeout_ms: int = 120_000
+    timeout_ms: int = HELPER_TIMEOUT_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,15 @@ class OpenLogs:
 
     params: list[tuple[str, str]]
     follow: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LogsQuery:
+    """One ``/v1/logs/{route}``, answered as an :class:`OpenLogs` is."""
+
+    route: str
+    params: list[tuple[str, str]]
+    body: bytes | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +165,7 @@ class _PipeAcc:
         return ExecResult(self.code if self.code is not None else -1, b"", bytes(self.stderr))
 
 
-Effect = Union[Run, Emit, Call, Open, OpenLogs, NextLine, Release, Sleep, Pipe]
+Effect = Union[Run, Emit, Call, Open, OpenLogs, LogsQuery, NextLine, Release, Sleep, Pipe]
 Op = Generator[Effect, Any, T]
 
 #: Marks the end of a driven op's items; carries its result.
@@ -234,6 +246,13 @@ def drive_iter(op: Op[T], transport: Any) -> Generator[Any, None, None]:
                         conn.close()
                         conn = None
                     conn = transport.logs_open(effect.params, effect.follow)
+                    lines = iter(conn.lines)
+                    answer = conn
+                elif isinstance(effect, LogsQuery):
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    conn = transport.logs_query(effect.route, effect.params, effect.body)
                     lines = iter(conn.lines)
                     answer = conn
                 elif isinstance(effect, NextLine):
@@ -328,6 +347,13 @@ async def adrive_emit(
                         await conn.close()
                         conn = None
                     conn = await transport.logs_open(effect.params, effect.follow)
+                    lines = conn.lines.__aiter__()
+                    answer = conn
+                elif isinstance(effect, LogsQuery):
+                    if conn is not None:
+                        await conn.close()
+                        conn = None
+                    conn = await transport.logs_query(effect.route, effect.params, effect.body)
                     lines = conn.lines.__aiter__()
                     answer = conn
                 elif isinstance(effect, NextLine):

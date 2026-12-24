@@ -39,7 +39,7 @@ backend next to the Rust, MCP and TypeScript clients.
 | layer       | what                                                                                       | import                                     |
 | ----------- | ------------------------------------------------------------------------------------------ | ------------------------------------------ |
 | 1 Transport | raw exec: `run`, `stream`, and jobs                                                        | `HttpTransport`, `AsyncHttpTransport`      |
-| 2 Helpers   | `Files` (stat, read, read_text, write, write_if_unchanged, mkdir, list, search) and `Jobs` | `Files`, `Jobs`, `AsyncFiles`, `AsyncJobs` |
+| 2 Helpers   | `Files` (stat, read, read_text, write, write_if_unchanged, delete, mkdir, list, search) and `Jobs` | `Files`, `Jobs`, `AsyncFiles`, `AsyncJobs` |
 | 3 Surface   | `Sandbox` gathers them and always keeps raw exec in reach                                  | `Sandbox`, `AsyncSandbox`                  |
 
 A helper is built on a transport's public `run` and nothing else, so everything in layer 2 works over
@@ -49,6 +49,20 @@ Every failure is a `SandboxError` whose `kind` is the spec's error name (`not_fo
 `permission_denied`, `conflict`, `auth`, `timeout`, `too_large`, `not_offered`, ...); each kind is
 also a class (`NotFoundError`, `ConflictError`, `AuthError`, `NotOfferedError`, ...). A command that
 exits non-zero is a result, not an error.
+
+Every error also has a `code` (the sandbox's own, such as `name_taken` or `directory_not_empty`, else the
+`kind`), a `hint` when there is something to say, and `retryable`: true only when the sandbox did nothing
+(429, 503) or the connection was never made. `retry_after_s` is the `Retry-After` it sent.
+
+## Time limits
+
+A command has no time limit unless you set one (`timeout_ms`), in `exec`, `stream` and jobs alike. A command
+that reaches its limit is a result (exit code 124), not an error; if no answer comes at all, the
+`TimeoutError` names the limit. A dead connection is noticed without one. Each command a file helper runs has a
+limit of its own, 120 s.
+
+`files.delete(path, recursive=False)` removes a file, link or directory: a directory with entries needs
+`recursive` (else `ConflictError`, code `directory_not_empty`), and a missing path is `NotFoundError`.
 
 ## Why argv, not a shell string
 
@@ -92,7 +106,7 @@ offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` r
 
 | call                                                                                                         | what it does                                                                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, stdin, pty, hold, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold=True` ties the job to this connection until `keep()` (see Held jobs) |
+| `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, name, retain_bytes, stdin, pty, hold, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold=True` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output(offset=, text=, gaps=)`                                                                          | the output from `offset` (default: the handle's position, or `"seen"`)                                                                                                            |
 | `job.collect(offset=, remove=)`                                                                              | `output()` to the end plus the end: a `Collected(end, output, stdout, stderr, dropped)`                                                                                           |
 | `job.wait(timeout=, remove=)`                                                                                | the end `JobEnd(exit_code, signal, status, ended_at)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills                        |
@@ -216,6 +230,7 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 - `JobInfo` is the handle surface's (`state`, `end`, `started_at`); the wire's shape is `JobInfoWire`. The stream's last event
   is `JobEndFrame`; `JobEnd` is how a job ended (`exit_code`, `signal` as a name, `status`, `ended_at`).
 - `TimeoutError` is now also the builtin `TimeoutError`.
+- `exec` and `stream` have no default time limit: a custom transport gets `timeout_ms=None` when the caller set none.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
 - A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.
 - A custom `job_call` is passed `heartbeat_seconds` only when set. `job_stream` is replaced by `job_open(job, silence_ms, *, command, args, cwd, env, heartbeat_seconds)`: one request, answered with its status (a `JobOpened`: `status`, `retry_after_s`, `detail`, `lines`, `close`), never retried and never an exception for a refusal. The kernel decides what the status means. `AsyncJobTransport.job_open` is the awaited twin (`AsyncJobOpened`).
@@ -260,6 +275,22 @@ for e in logs:
 save(logs.cursor)
 ```
 
+`name` on a job names it, so `logs()` can ask for it; a running job holds its name (a second is
+`ConflictError`, code `name_taken`), and `info().run` counts the runs of it. `retain_bytes` is how much of the
+job's output the sandbox keeps (at least 8 MiB).
+
+`sb.log_fields(**filters)` says what fields those lines have, with their most common values, and
+`sb.log_counts(start, end, calculations=, breakdowns=, granularity_seconds=, query=)` counts them over time.
+When an answer says `more`, pass its `cursor` back.
+
+```python
+now = datetime.now(timezone.utc)
+counts = sb.log_counts(now - timedelta(hours=1), now, calculations=[LogCalculation("count")], breakdowns=["level"])
+```
+
+Job names, `retain_bytes`, `log_fields` and `log_counts` need an `execd` that has them; one that ignores names is
+`NotOfferedError` and the job is stopped, but one that ignores `retain_bytes` cannot be told apart.
+
 ## Authentication
 
 `token` is a string, or a function that returns one. The function is called on first use and once
@@ -282,9 +313,9 @@ import subprocess
 from beyond_sandbox import ExecResult, Files
 
 class LocalTransport:
-    def run(self, command, args=(), *, cwd=None, timeout_ms=120_000, stdin=None):
-        p = subprocess.run([command, *args], cwd=cwd, input=stdin or b"",
-                           capture_output=True, timeout=timeout_ms / 1000)
+    def run(self, command, args=(), *, cwd=None, timeout_ms=None, stdin=None):
+        p = subprocess.run([command, *args], cwd=cwd, input=stdin or b"", capture_output=True,
+                           timeout=None if timeout_ms is None else timeout_ms / 1000)
         return ExecResult(p.returncode, p.stdout, p.stderr)
 
 files = Files(LocalTransport())

@@ -7,6 +7,7 @@ import {
   StdinClosedError,
   StdinGapError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import type { SandboxError } from "./errors.js";
@@ -44,7 +45,11 @@ function faultError(
   detail: string,
   id: string,
 ): SandboxError {
-  return withStatus(faultClass(fault, status, held, detail, id), status);
+  const error = withStatus(
+    faultClass(fault, status, held, detail, id),
+    status,
+  );
+  return status === 0 ? error : withAnswer(error, status, detail);
 }
 
 /** The error class of each of the kernel's write faults. One to one. */

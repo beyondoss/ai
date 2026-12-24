@@ -35,7 +35,7 @@ from .errors import (
     TransportError,
 )
 from .models import ExecResult, Frame
-from .transport import DEFAULT_TIMEOUT_MS
+from .transport import LOGS_TIMEOUT_MS, keep_alive
 
 
 async def _nothing() -> None:
@@ -75,7 +75,7 @@ class AsyncTransport(Protocol):
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
     ) -> ExecResult: ...
 
@@ -117,10 +117,12 @@ class _Response:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         parsed: _http.ResponseReader,
-        deadline: float,
+        deadline: float | None,
         url: str,
+        overdue: str = "",
     ) -> None:
         self._r, self._w, self._p, self._deadline, self._url = reader, writer, parsed, deadline, url
+        self._overdue = overdue
 
     @property
     def status(self) -> int:
@@ -130,16 +132,21 @@ class _Response:
     def headers(self) -> dict[str, str]:
         return self._p.headers
 
+    def _late(self) -> TimeoutError:
+        return TimeoutError(f"exec endpoint {self._url} timed out: {self._overdue}")
+
     async def fill(self, silence: float | None) -> None:
-        left = self._deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError(f"exec endpoint {self._url} timed out")
-        wait = left if silence is None else min(left, silence)
+        wait = silence
+        if self._deadline is not None:
+            left = self._deadline - time.monotonic()
+            if left <= 0:
+                raise self._late()
+            wait = left if silence is None else min(left, silence)
         try:
             self._p.feed(await asyncio.wait_for(self._r.read(65536), wait))
         except asyncio.TimeoutError:
-            if time.monotonic() >= self._deadline:
-                raise TimeoutError(f"exec endpoint {self._url} timed out") from None
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise self._late() from None
             raise TransportError(
                 f"no frame for {silence:.0f} s: the endpoint stopped sending heartbeats, so the "
                 "connection is presumed dead"
@@ -157,14 +164,20 @@ class _Response:
             await self.close()
             raise _wire.too_large(self._url, cap)
         body = bytearray()
+        # As the sync client: heartbeat spaces are not counted, and once one came silence is a dead connection.
+        begun = beating = False
         while True:
             self._p.take_into(body)
+            if not begun and body:
+                rest = body.lstrip(b" \t\r\n")
+                beating = beating or len(rest) < len(body)
+                body, begun = bytearray(rest), bool(rest)
             if len(body) > cap:
                 await self.close()
                 raise _wire.too_large(self._url, cap)
             if self._p.done:
                 return bytes(body)
-            await self.fill(None)
+            await self.fill(_wire.SILENCE_S if beating and self._deadline is None else None)
 
     async def next_chunk(self, silence: float) -> bytes:
         while True:
@@ -319,7 +332,7 @@ class AsyncHttpTransport:
     async def _open(
         self,
         body: bytes,
-        timeout_ms: int,
+        timeout_ms: int | None,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
@@ -334,13 +347,19 @@ class AsyncHttpTransport:
     async def _open_raw(
         self,
         body: bytes | None,
-        timeout_ms: int,
+        timeout_ms: int | None,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
         target: _http.Target | None = None,
     ) -> _Response | _Refusal:
-        deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
+        deadline = None
+        overdue = ""
+        if timeout_ms is not None:
+            deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
+            overdue = (
+                f"no answer within timeout_ms {timeout_ms} ms plus {_wire.GRACE_S:.0f} s grace"
+            )
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
@@ -353,22 +372,27 @@ class AsyncHttpTransport:
                 asyncio.open_connection(
                     t.host, t.port, ssl=ctx, server_hostname=t.host if t.tls else None
                 ),
-                max(deadline - time.monotonic(), 0.001),
+                # Connecting is quick: without a command's deadline it still has one of its own.
+                _wire.SILENCE_S if deadline is None else max(deadline - time.monotonic(), 0.001),
             )
         except asyncio.TimeoutError:
-            raise TimeoutError(f"exec endpoint {self.url} timed out") from None
+            raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:
             raise ConnectError(f"exec endpoint {self.url} unreachable: {e}") from None
         parsed = _http.ResponseReader()
-        resp = _Response(reader, writer, parsed, deadline, self.url)
+        resp = _Response(reader, writer, parsed, deadline, self.url, overdue)
+        keep_alive(writer.get_extra_info("socket"))
         try:
             writer.write(request)
-            await asyncio.wait_for(writer.drain(), max(deadline - time.monotonic(), 0.001))
+            await asyncio.wait_for(
+                writer.drain(),
+                None if deadline is None else max(deadline - time.monotonic(), 0.001),
+            )
             while not parsed.head_done:
                 await resp.fill(None)
         except asyncio.TimeoutError:
             await resp.close()
-            raise TimeoutError(f"exec endpoint {self.url} timed out") from None
+            raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:
             await resp.close()
             raise TransportError(f"exec endpoint {self.url} unreachable: {e}") from None
@@ -391,7 +415,7 @@ class AsyncHttpTransport:
     async def _post(
         self,
         body: bytes,
-        timeout_ms: int,
+        timeout_ms: int | None,
         cap: int | None = None,
         heartbeat_seconds: int | None = None,
     ) -> bytes:
@@ -407,7 +431,7 @@ class AsyncHttpTransport:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -428,9 +452,8 @@ class AsyncHttpTransport:
         cwd: str | None = None,
         timeout_ms: int | None = None,
     ) -> AsyncFrameStream:
-        ms = _wire.STREAM_DEADLINE_MS if timeout_ms is None else timeout_ms
-        body = _wire.request_body(command, args, cwd=cwd, timeout_ms=ms, stream=True)
-        resp = await self._open(body, ms)
+        body = _wire.request_body(command, args, cwd=cwd, timeout_ms=timeout_ms, stream=True)
+        resp = await self._open(body, timeout_ms)
         if not _http.is_ndjson(resp.headers):
             await resp.close()
             raise _wire.not_a_stream(self.url)
@@ -468,7 +491,7 @@ class AsyncHttpTransport:
         if env:
             await self._prove_env()
         kept_start = job.get("op") == "start" and not job.get("hold")
-        ms = 30_000 if kept_start else _wire.STREAM_DEADLINE_MS
+        ms = 30_000 if kept_start else None  # a held start or an attach has no limit
         body = _wire.request_body(
             command, args, cwd=cwd, timeout_ms=ms, stream=not kept_start, job=job, env=env
         )
@@ -497,7 +520,7 @@ class AsyncHttpTransport:
         """One ``GET /v1/logs`` with these parameters: what the endpoint answered, never retried. With
         ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
         body."""
-        ms = _wire.STREAM_DEADLINE_MS if follow else DEFAULT_TIMEOUT_MS
+        ms = None if follow else LOGS_TIMEOUT_MS
         target = _http.parse_url(_wire.logs_url(self.url, params))
         got = await self._open_raw(None, ms, target=target)
         if isinstance(got, _Refusal):
@@ -512,6 +535,20 @@ class AsyncHttpTransport:
             await got.close()
             raise _wire.not_a_stream(self.url)
         return AsyncJobOpened(got.status, lines=_Lines(got, _wire.SILENCE_S), close=got.close)
+
+    async def logs_query(
+        self, route: str, params: list[tuple[str, str]], body: bytes | None
+    ) -> AsyncJobOpened:
+        """As :meth:`~beyond_sandbox.transport.HttpTransport.logs_query`."""
+        url = _wire.logs_url(self.url, params, f"v1/logs/{route}")
+        got = await self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url))
+        if isinstance(got, _Refusal):
+            return AsyncJobOpened(got.status, got.retry_after_s, lines=_one_line(got.body))
+        try:
+            answer = await got.read_capped(_wire.LOGS_MAX_RESPONSE)
+        finally:
+            await got.close()
+        return AsyncJobOpened(got.status, lines=_one_line(answer))
 
     _env_proved = False
 

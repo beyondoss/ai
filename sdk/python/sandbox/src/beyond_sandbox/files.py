@@ -107,6 +107,12 @@ class Files:
         """
         drive(_fs.write_if_unchanged(path, _bytes(data), expected_mtime), self._t)
 
+    def delete(self, path: str, *, recursive: bool = False) -> None:
+        """Delete a file, symlink (never its target) or directory. A directory that has entries needs
+        ``recursive``, else ``ConflictError`` (code ``directory_not_empty``); a path that does not exist is
+        ``NotFoundError``."""
+        drive(_fs.delete(path, recursive), self._t)
+
     def mkdir(self, path: str) -> None:
         """``mkdir -p``: idempotent."""
         drive(_fs.mkdir(path), self._t)
@@ -169,6 +175,10 @@ class AsyncFiles:
         self, path: str, data: bytes | str, expected_mtime: float | None
     ) -> None:
         await adrive(_fs.write_if_unchanged(path, _bytes(data), expected_mtime), self._t)
+
+    async def delete(self, path: str, *, recursive: bool = False) -> None:
+        """As :meth:`Files.delete`."""
+        await adrive(_fs.delete(path, recursive), self._t)
 
     async def mkdir(self, path: str) -> None:
         await adrive(_fs.mkdir(path), self._t)

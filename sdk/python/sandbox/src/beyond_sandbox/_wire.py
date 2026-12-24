@@ -20,6 +20,7 @@ from .errors import (
     SandboxError,
     TooLargeError,
     TransportError,
+    with_answer,
 )
 from .models import (
     ExecResult,
@@ -54,8 +55,6 @@ SILENCE_S = 30.0
 HEARTBEAT_HEADER = "Keepalive-Ping-Interval"
 HEARTBEAT_MIN_S = 1
 HEARTBEAT_MAX_S = 240
-#: The ``timeout_ms`` of a stream with no deadline of its own: the most every endpoint can hold.
-STREAM_DEADLINE_MS = 2**31 - 1
 #: The longest NDJSON line accepted: a full 64 KiB frame is about 87 KiB of base64.
 MAX_FRAME_LINE = 1024 * 1024
 #: Room for the JSON around two base64 strings.
@@ -90,7 +89,7 @@ def request_body(
     args: Sequence[str],
     *,
     cwd: str | None,
-    timeout_ms: int,
+    timeout_ms: int | None,
     stdin: bytes | None = None,
     stream: bool = False,
     job: dict[str, Any] | None = None,
@@ -99,7 +98,8 @@ def request_body(
     body: dict[str, Any] = {"command": command, "args": list(args)}
     if cwd is not None:
         body["cwd"] = cwd
-    body["timeout_ms"] = timeout_ms
+    if timeout_ms is not None:  # none: the command has no limit
+        body["timeout_ms"] = timeout_ms
     if stdin is not None:
         body["stdin"] = base64.b64encode(stdin).decode("ascii")
     if stream:
@@ -126,8 +126,7 @@ def status_error(url: str, status: int, body: bytes, retry_after: int = 0) -> Sa
         err = TooLargeError(detail, status=status)
     else:
         err = EndpointError(detail, status=status)
-    err.retry_after_s = retry_after
-    return err
+    return with_answer(err, status, text, retry_after)
 
 
 def retry_after_s(headers: dict[str, str]) -> int:
@@ -144,10 +143,10 @@ def too_large(url: str, cap: int) -> TooLargeError:
     )
 
 
-def logs_url(url: str, params: Sequence[tuple[str, str]]) -> str:
-    """``GET v1/logs`` beside the exec URL, keeping the URL's own query."""
+def logs_url(url: str, params: Sequence[tuple[str, str]], route: str = "v1/logs") -> str:
+    """``v1/logs`` (or a ``route`` under it) beside the exec URL, keeping the URL's own query."""
     own = parse_qsl(urlsplit(url).query, keep_blank_values=True)
-    at = urlsplit(urljoin(url, "v1/logs"))
+    at = urlsplit(urljoin(url, route))
     return urlunsplit(at._replace(query=urlencode([*own, *params])))
 
 
@@ -225,6 +224,12 @@ def parse_envelope(url: str, body: bytes, cap: int) -> ExecResult:
     cap is on the decoded bytes of both together."""
     obj = parse_json(url, body)
     code = obj.get("exit_code") if isinstance(obj, dict) else None
+    # A long command's 200 is sent before its end, so a refusal of the answer arrives as its body.
+    if code is None and isinstance(obj, dict) and "error" in obj:
+        said = json.dumps(obj)
+        if "cap" in said:
+            raise with_answer(too_large(url, cap), 422, said)
+        raise EndpointError(f"exec endpoint {url}: {said}", status=200)
     if not isinstance(code, int) or isinstance(code, bool):
         raise ProtocolError(
             f"exec endpoint {url} returned unparseable JSON (no exit_code): {excerpt(body)}"
@@ -322,9 +327,21 @@ def check_pty(pty: Pty) -> dict[str, int]:
 
 
 def job_start_op(
-    scope: str, job: str, hold: bool, label: str, stdin_open: bool, pty: Pty | None, key: str
+    scope: str,
+    job: str,
+    hold: bool,
+    label: str,
+    stdin_open: bool,
+    pty: Pty | None,
+    key: str,
+    name: str | None = None,
+    retain_bytes: int | None = None,
 ) -> dict[str, Any]:
     extra: dict[str, Any] = {} if pty is None else {"pty": check_pty(pty)}
+    if name is not None:
+        extra["name"] = name
+    if retain_bytes is not None:
+        extra["retain_bytes"] = retain_bytes
     return job_op(
         "start",
         scope,
@@ -350,6 +367,9 @@ class JobLine:
     pgid: int = 0
     #: A ``started`` frame's terminal, as the endpoint echoed it.
     pty: Pty | None = None
+    #: A ``started`` frame's job name and which run of it.
+    name: str | None = None
+    run: int | None = None
     #: Why the frame is ``bad``.
     note: str = ""
     #: A final frame's end time (epoch seconds), when the endpoint's frame carries one.
@@ -424,6 +444,8 @@ def _line_of(obj: dict[str, Any], sent_key: str = "") -> JobLine:
             ),
             pgid=int(started),
             pty=pty,
+            name=obj["name"] if isinstance(obj.get("name"), str) else None,
+            run=_int(obj, "run"),
         )
     for key in ("stdout", "stderr"):
         if isinstance(obj.get(key), str):
@@ -580,6 +602,8 @@ def parse_list(v: Any) -> list[JobInfoWire]:
                 output_end=_int(j, "outputEnd") or 0,
                 signal=_signal(j, st[0]),
                 pty=parse_pty_info(j.get("pty")),
+                name=j["name"] if isinstance(j.get("name"), str) else None,
+                run=_int(j, "run"),
             )
         )
     return out

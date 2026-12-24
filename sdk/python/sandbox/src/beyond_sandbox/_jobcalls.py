@@ -71,6 +71,8 @@ class JobCalls:
         timeout: float | None = None,
         pty: Pty | None = None,
         idempotency_key: str | None = None,
+        name: str | None = None,
+        retain_bytes: int | None = None,
     ) -> JobStart:
         """Start a job the sandbox keeps from the start; returns its process group and mark. ``env`` is the
         command's own environment; ``stdin_open`` keeps its stdin open for :meth:`write_stdin`
@@ -83,7 +85,11 @@ class JobCalls:
         (``idempotency_key``, 1 to 128 characters of ``[0-9A-Za-z._:-]``; omitted, one is generated for this
         call): sent again, it answers the same job and runs nothing, and the key of another command is
         :class:`~beyond_sandbox.KeyConflictError` (``409``). An endpoint that ignores keys is a
-        ``NotOfferedError``. Pass your own to make a re-run of a whole program return its job."""
+        ``NotOfferedError``. Pass your own to make a re-run of a whole program return its job.
+
+        ``name`` (the same characters as an id) names the job for ``logs()``; a running job holds it, so a
+        second is a ``ConflictError``, and an endpoint that does not echo it is a ``NotOfferedError`` and
+        the job is stopped. ``retain_bytes`` is how much of its output the sandbox keeps."""
         op = _jobs.start(
             scope,
             job,
@@ -97,6 +103,8 @@ class JobCalls:
             timeout,
             pty,
             idempotency_key,
+            name,
+            retain_bytes,
         )
         return drive(op, self._t)
 
@@ -116,6 +124,8 @@ class JobCalls:
         timeout: float | None = None,
         pty: Pty | None = None,
         idempotency_key: str | None = None,
+        name: str | None = None,
+        retain_bytes: int | None = None,
     ) -> Generator[JobFrame, None, None]:
         """Start a job held by the returned stream (wire ``hold: true``): events, the first a
         :class:`JobStarted`, ending with a :class:`JobEndFrame`. If you stop before the end and did not
@@ -136,6 +146,8 @@ class JobCalls:
             timeout,
             pty,
             idempotency_key,
+            name,
+            retain_bytes,
         )
         yield from iter_items(op, self._t)
 
@@ -296,6 +308,8 @@ class AsyncJobCalls:
         timeout: float | None = None,
         pty: Pty | None = None,
         idempotency_key: str | None = None,
+        name: str | None = None,
+        retain_bytes: int | None = None,
     ) -> JobStart:
         op = _jobs.start(
             scope,
@@ -310,6 +324,8 @@ class AsyncJobCalls:
             timeout,
             pty,
             idempotency_key,
+            name,
+            retain_bytes,
         )
         return await adrive(op, self._t)
 
@@ -329,6 +345,8 @@ class AsyncJobCalls:
         timeout: float | None = None,
         pty: Pty | None = None,
         idempotency_key: str | None = None,
+        name: str | None = None,
+        retain_bytes: int | None = None,
     ) -> AsyncGenerator[JobFrame, None]:
         """As :meth:`JobCalls.start_held`."""
         op = _jobs.start_held(
@@ -345,6 +363,8 @@ class AsyncJobCalls:
             timeout,
             pty,
             idempotency_key,
+            name,
+            retain_bytes,
         )
         async for item in aiter_items(op, self._t):
             yield item

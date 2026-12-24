@@ -73,6 +73,8 @@ def info_of(w: JobInfoWire) -> JobInfo:
         seen=w.seen,
         output_end=w.output_end,
         output_start=w.output_start,
+        name=w.name,
+        run=w.run,
     )
 
 

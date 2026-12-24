@@ -8,7 +8,10 @@
 export interface RunOptions {
   /** Working directory in the sandbox. Helpers send none. */
   cwd?: string;
-  /** The endpoint's deadline for the command, in milliseconds. Default 120000. */
+  /**
+   * The endpoint's deadline for the command, in milliseconds. Default none, as the endpoint's own: the command runs
+   * as long as it runs.
+   */
   timeoutMs?: number;
   /** Bytes fed to the command's stdin, then closed. */
   stdin?: Uint8Array;
@@ -83,6 +86,10 @@ export interface JobInfoWire {
   /** Epoch seconds when it ended; 0 while it runs. */
   ended: number;
   label: string;
+  /** The name the job's output goes by in the logs; absent for a job started without one. */
+  name?: string;
+  /** Which start under its name this is, as in the logs; present with `name`. */
+  run?: number;
   /** Present on a terminal job only. */
   pty?: PtyInfo;
   /** Which incarnation of `id` this is (see {@link JobStarted.mark}). */
@@ -100,6 +107,9 @@ export interface JobStarted {
   pgid: number;
   /** Names this incarnation: a later job that reuses the id has another mark. */
   mark: string;
+  /** The name it was started under, and which run of it. */
+  name?: string;
+  run?: number;
 }
 
 /** Options of a held job (`startHeld`, `follow`). */
@@ -161,6 +171,8 @@ export type JobFrame =
     mark: string;
     stdin?: boolean;
     pty?: PtySize;
+    name?: string;
+    run?: number;
   }
   /** The first frame of an attach: the job's mark and the offset the stream starts at. */
   | { type: "attached"; mark: string; from: number }
@@ -232,6 +244,18 @@ export interface JobSpec {
   args?: string[];
   cwd?: string;
   label?: string;
+  /**
+   * The name the job's output goes by in the logs, where each start under it is a new run: 1 to 64 characters of
+   * `[0-9a-z_-]`, held by one running job of the scope at a time (`name_taken`). An endpoint that does not echo it
+   * is {@link NotOfferedError}.
+   */
+  name?: string;
+  /**
+   * The bytes of output the job keeps: from 8 MiB (the default) to the sandbox's budget for ended jobs
+   * (`invalid_retain_bytes`), and only if it fits beside the running jobs (`retain_over_budget`). Not a
+   * reservation. An endpoint older than this option ignores it without saying so.
+   */
+  retainBytes?: number;
   /** The command's own environment (see {@link RunOptions.env}). */
   env?: Record<string, string>;
   /** Keep the job's stdin open for `writeStdin`; default: empty (EOF at once). */
@@ -453,5 +477,15 @@ export interface Transport {
   openLogs?(
     query: URLSearchParams,
     options: { follow: boolean; signal?: AbortSignal },
+  ): Promise<JobOpened>;
+
+  /**
+   * One `GET /v1/logs/fields` or `POST /v1/logs/aggregations` with this query, answered as {@link Transport.openLogs}
+   * is without `follow`. A transport without it gives no log counts or fields.
+   */
+  queryLogs?(
+    route: "fields" | "aggregations",
+    query: URLSearchParams,
+    options: { body?: string; signal?: AbortSignal },
   ): Promise<JobOpened>;
 }
