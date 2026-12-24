@@ -73,8 +73,14 @@ pub(crate) struct Reader {
     /// When this answer began, and how long a search may read.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
+    /// [`turn::SEARCH_CAP`].
+    pub(super) cap: std::time::Duration,
     /// The mark of the cursor this answer began from.
     pub(super) asked: Key,
+    /// The log bytes this answer read, and those of them read to get back to where the runs it resumed by the
+    /// mark were ([`reread_paid`]).
+    pub(super) read: u64,
+    pub(super) again: u64,
     /// This read, among those sharing what is loaded: from its first load until it holds nothing.
     pub(super) live: Option<turn::Live>,
     /// A search's turn, while it reads.
@@ -140,7 +146,10 @@ impl Reader {
             skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
+            cap: turn::SEARCH_CAP,
             asked: ZERO,
+            read: 0,
+            again: 0,
             turn: None,
             live: None,
             held_since: Instant::now(),
@@ -445,7 +454,16 @@ impl Reader {
                     if locked(&cell).unseen {
                         super::super::output::catch_up(&self.ctx, &cell).await;
                     }
-                    match self.srcs[i].fill(&self.want, piece).await {
+                    let src = &mut self.srcs[i];
+                    let again = src.back_by_mark();
+                    let taken = src.taken;
+                    let filled = src.fill(&self.want, piece).await;
+                    let taken = src.taken - taken;
+                    self.read += taken;
+                    if again {
+                        self.again += taken;
+                    }
+                    match filled {
                         Ok(true) => {}
                         Ok(false) => self.srcs[i].dry = true,
                         Err(why) => {

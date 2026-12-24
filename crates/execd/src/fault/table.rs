@@ -142,6 +142,7 @@ points! {
     KeeperThread "keeper.thread" EFFECT Blocking "pipes.rs: the keeper's loop on a thread";
     KeeperSocket "keeper.socket" EFFECT Blocking "pipes.rs: its socket made or removed";
     KeeperVerdict "keeper.verdict" EFFECT Blocking "pipes.rs: a job's verdict left";
+    KeeperExec "keeper.exec" STEP Blocking "pipes.rs: the keeper is about to spawn a job's program";
     KeeperChown "keeper.chown" EFFECT Blocking "pipes.rs: a job's pipes given to its user";
     TermSpawn "term.spawn" EFFECT Blocking "term.rs: the terminal's session process";
     TermExec "term.exec" EFFECT Blocking "term.rs: the session becomes the program";

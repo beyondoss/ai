@@ -120,6 +120,8 @@ pub(super) struct Src {
     pub(super) span: Span,
     /// The read is `since` a time and nothing of the run is read: find where to begin first.
     pub(super) seek: Option<u64>,
+    /// The log bytes read for this run.
+    pub(super) taken: u64,
     /// A page back: its end. Past it only the context still owed to one of its matches is read.
     pub(super) page: Option<Key>,
     /// A page back: where each stream's lines become the first answer's cursor's ([`page_holds`]).
@@ -219,6 +221,7 @@ impl Src {
             after: None,
             span: Span::default(),
             seek: None,
+            taken: 0,
             page: None,
             resumed: [None; 2],
             verdict: [None, None],
@@ -257,6 +260,12 @@ impl Src {
             pos: l.start,
             rank: LINE,
         }
+    }
+
+    /// A finished run that the cursor left to its mark, and that is not read yet: only reading it says where it
+    /// goes on from. (A run still writing is never left out, so it is resumed this way once at most.)
+    pub(super) fn back_by_mark(&self) -> bool {
+        self.over && self.after.is_some() && self.seek.is_some()
     }
 
     /// The next entry of this job, or what must be read to know it.
@@ -666,6 +675,7 @@ impl Src {
             let max = usize_of(stop - self.at).min(piece);
             let (out, window) = self.read_on(out, self.at, max, stop).await?;
             progressed = true;
+            self.taken += window.data.len() as u64;
             // What was there is gone, from here or a hole further on.
             if window.from > self.at {
                 // All of it, of a job still writing: where the output goes on is not published yet.
