@@ -127,7 +127,8 @@ async fn a_job_that_leaves_its_group_and_clears_its_environment_is_still_killed(
 
     let k = job(
         &e,
-        json!({ "op": "kill", "ids": ["a"], "grace_ms": 200 }),
+        // `wait_ended`: a kill answers once the processes are gone, a step before the job's end is recorded.
+        json!({ "op": "kill", "ids": ["a"], "grace_ms": 200, "wait_ended": true }),
         None,
     )
     .await;
@@ -442,4 +443,48 @@ async fn a_cgroup_a_refused_rmdir_left_goes_at_the_next_start() {
     assert!(left.exists());
     let _second = root(&settings);
     until("the next start to remove it", || !left.exists()).await;
+}
+
+/// A start cut off before its save leaves a cgroup no ledger names, and the kernel refuses its kill: what runs
+/// there is killed all the same.
+#[tokio::test]
+async fn a_cgroup_nobody_names_is_emptied_though_its_kill_is_refused() {
+    let _reap = Reap(vec!["/bin/sleep 781"]);
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        state.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o777),
+    )
+    .unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let points = Points::new();
+    points.hold("start.spawned");
+    // A held point takes a serving thread.
+    let first = Execd::start_as_root(&settings, &[points.env(), ("EXECD_WORKER_THREADS", "2")]);
+    let addr = SocketAddr::V4(first.addr);
+    let started = tokio::spawn(async move {
+        let body = json!({ "command": "sh", "args": ["-c", "exec /bin/sleep 781"],
+            "job": { "op": "start", "scope": SCOPE, "id": "cut", "hold": false } });
+        let _ = post(addr, &[], &body).await;
+    });
+    until("the program runs, its group not saved", || {
+        points.held("start.spawned") == 1 && !running("/bin/sleep 781").is_empty()
+    })
+    .await;
+    sudo(&["kill", "-KILL", &first.pid().to_string()]);
+    drop(first);
+    started.abort();
+
+    points.fail("cgroup.kill", 5);
+    let second = Execd::start_as_root(&settings, &[points.env()]);
+    until("the program nobody names is killed", || {
+        running("/bin/sleep 781").is_empty()
+    })
+    .await;
+    assert!(
+        points.count("cgroup.kill") > 0,
+        "the kill was never refused"
+    );
+    drop(second);
 }

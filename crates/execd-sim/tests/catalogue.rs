@@ -223,7 +223,7 @@ fn frozen() -> H {
     h.start("r1", None);
     h.events.push(Event::Injected {
         id: 1,
-        point: "journal.append".into(),
+        point: "log.append".into(),
         fault: PointFault::Hold,
     });
     h.probe(None);
@@ -620,8 +620,8 @@ const EXPOSED: &[(&str, Found, Needs)] = &[
         at(p, OpKind::Stop, "stop.termed", &[PointFault::Leave])
             && does(p, JobFault::IgnoresSigterm)
     }),
-    ("R2", Found::Sweep("start@journal.append:hold"), |p| {
-        at(p, OpKind::Start, "journal.append", &[PointFault::Hold]) && asks(p, |o| *o == Op::List)
+    ("R2", Found::Sweep("start@log.append:hold"), |p| {
+        at(p, OpKind::Start, "log.append", &[PointFault::Hold]) && asks(p, |o| *o == Op::List)
     }),
     (
         "R3",
@@ -641,13 +641,11 @@ const EXPOSED: &[(&str, Found, Needs)] = &[
     ("R7b", Found::Sweep("stop_remove@remove.cgroup:fail"), |p| {
         at(p, OpKind::StopRemove, "remove.cgroup", &[PointFault::Fail])
     }),
-    (
-        "R8",
-        Found::Sweep("start@journal.append:fail+restart"),
-        |p| at(p, OpKind::Start, "journal.append", DISK) && restarts(p),
-    ),
-    ("R9a", Found::Sweep("output@spool.read:fail"), |p| {
-        at(p, OpKind::Output, "spool.read", &[PointFault::Fail])
+    ("R8", Found::Sweep("start@log.append:fail+restart"), |p| {
+        at(p, OpKind::Start, "log.append", DISK) && restarts(p)
+    }),
+    ("R9a", Found::Sweep("output@log.read:fail"), |p| {
+        at(p, OpKind::Output, "log.read", &[PointFault::Fail])
     }),
     (
         "R9b",

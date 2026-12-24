@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::tail::Wake;
+use crate::watch::Wake;
 use nix::sys::inotify::WatchDescriptor;
 
 use crate::fault::{self, At, Who};
@@ -416,10 +416,37 @@ impl Fence {
             Ok(()) => {}
             // A cgroup that is gone holds nothing.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => crate::log_error!(
-                "cannot kill what runs in a job's cgroup dir={} error={e}",
-                self.dir.display()
-            ),
+            Err(e) => {
+                crate::log_error!(
+                    "cannot kill what runs in a job's cgroup dir={} error={e}",
+                    self.dir.display()
+                );
+                self.kill_each();
+            }
+        }
+    }
+
+    /// Where the kernel refuses the cgroup's own kill: each member by its pid, and again for what forked
+    /// meanwhile. An orphaned cgroup is nobody's to kill by any other road.
+    fn kill_each(&self) {
+        for _ in 0..KILL_PASSES {
+            let members = self.members();
+            if members.is_empty() {
+                return;
+            }
+            // 0 is a process outside our pid namespace: `kill(0)` would signal our own group. It stays a
+            // member, so the cgroup is not taken for empty.
+            for pid in members
+                .into_iter()
+                .filter_map(|p| i32::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
+                // Already gone is as good.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
         }
     }
 
@@ -456,6 +483,10 @@ impl Fence {
         }
     }
 }
+
+/// How often [`Fence::kill_each`] reads the members again: a bound on a program that forks as fast as it is
+/// killed.
+const KILL_PASSES: u32 = 16;
 
 /// Removals still waiting on their own threads.
 static REMOVING: AtomicUsize = AtomicUsize::new(0);
@@ -586,12 +617,12 @@ pub(crate) async fn removed() {
 /// one `inotify` instance, not by a scan. Dropping it removes the watch.
 pub(crate) struct Watch {
     fence: Arc<Fence>,
-    hub: Arc<crate::tail::Hub>,
+    hub: Arc<crate::watch::Hub>,
     wd: Option<WatchDescriptor>,
 }
 
 impl Watch {
-    pub fn new(hub: &Arc<crate::tail::Hub>, fence: Arc<Fence>) -> Self {
+    pub fn new(hub: &Arc<crate::watch::Hub>, fence: Arc<Fence>) -> Self {
         let wd = hub
             .watch(&fence.dir.join("cgroup.events"), &fence.changed)
             .ok();

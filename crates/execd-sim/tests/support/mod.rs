@@ -183,6 +183,7 @@ pub fn start(run: &str, key: Option<&str>) -> Op {
         run: run.into(),
         key: key.map(Into::into),
         pty: false,
+        overflow: false,
     }
 }
 pub fn started(run: &str) -> Answer {

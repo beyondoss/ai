@@ -459,14 +459,14 @@ async fn a_start_held_on_the_disk_leaves_the_other_thread_serving() {
     let addr = SocketAddr::V4(e.addr);
 
     points.slow("start.reserved", Duration::from_millis(200));
-    points.hold("journal.unlink");
+    points.hold("spool.create");
     let start = tokio::spawn(async move {
         let body = json!({ "command": "true", "job": { "op": "start", "scope": "s", "id": "j" } });
         support::http::post(addr, &[], &body).await.status
     });
-    points.reached("journal.unlink", 1).await;
+    points.reached("spool.create", 1).await;
     serves(addr, "nothing but a start on a hung disk").await;
 
-    points.release("journal.unlink");
+    points.release("spool.create");
     assert_eq!(start.await.unwrap(), 200);
 }

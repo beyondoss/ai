@@ -40,12 +40,15 @@ pub struct Go {
     pub ignores_term: bool,
     pub forks: bool,
     pub floods: bool,
+    pub overflows: bool,
 }
 
 /// The code of a command that finishes by itself: not 0, so that a lost status shows.
 pub const CODE: i32 = 3;
 /// What a flooding job writes: 24 blocks of 8 KiB.
 const FLOOD_BLOCKS: usize = 24;
+/// What a job that overflows writes, enough for four segments of its log: 128 blocks of 8 KiB.
+const OVERFLOW_BLOCKS: usize = 128;
 
 /// The next line. One reader for a connection: a second would lose what the first had buffered.
 fn line(stream: &mut impl std::io::BufRead) -> Option<String> {
@@ -251,13 +254,25 @@ pub fn main(sock: &Path, daemon: bool, spawn: bool) -> std::io::Result<i32> {
             job.say(false, 1000);
         }
     }
+    if go.overflows {
+        for _ in 0..OVERFLOW_BLOCKS {
+            job.say(false, 1000);
+        }
+    }
     if go.input {
         let job = job.clone();
         std::thread::spawn(move || read_input(&job));
     }
-    // "finish", or the end of the connection: the director is gone.
-    if line(&mut control).is_none() {
-        return Ok(0);
+    // "say" any number of times, then "finish"; or the end of the connection: the director is gone.
+    loop {
+        match line(&mut control) {
+            None => return Ok(0),
+            Some(l) if l.trim().trim_matches('"') == "say" => {
+                job.say(false, 0);
+                job.say(true, 0);
+            }
+            Some(_) => break,
+        }
     }
     job.say(false, 0);
     job.say(true, 0);

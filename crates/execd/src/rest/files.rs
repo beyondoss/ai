@@ -95,6 +95,10 @@ fn api(e: FsErr) -> (ApiError, Option<u64>) {
             ),
             None,
         ),
+        FsErr::ReadOnly => (
+            ApiError::new(403, "permission_denied", "read-only file system"),
+            None,
+        ),
         FsErr::DirectoryNotEmpty => (
             ApiError::new(
                 409,

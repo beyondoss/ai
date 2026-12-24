@@ -12,8 +12,8 @@
 //! - **one job's** (`Job`'s mutex): [`State`], one job's state, changed only by [`step`], which
 //!   returns the [`Act`] the shell performs under the same lock.
 //!
-//! Output is bytes in a ring owned by the shell; the kernel owns the offset arithmetic that must
-//! hold whatever the ring does: `execd_ring::window` (where a read starts; the ring kernel's, R1) and [`follow`] (what a stream
+//! Output is bytes in a log owned by the shell; the kernel owns the offset arithmetic that must
+//! hold whatever the log does: `window` (where a read starts; the log kernel's, R1) and [`follow`] (what a stream
 //! sends next). What the job's processes do, and what a pump reads, is the shell's: it passes the
 //! facts it observed in the event (`empty`).
 //!
@@ -60,6 +60,7 @@ pub mod persist;
 pub mod retire;
 pub mod running;
 pub mod tail;
+pub mod turn;
 
 verus! {
 
@@ -746,7 +747,7 @@ pub enum Ev {
     },
     /// The table let the job go.
     Taken,
-    /// A pump has bytes for the ring.
+    /// A pump has bytes for the log.
     Push,
     /// `signal` names the job.
     Signal,
@@ -795,7 +796,7 @@ pub enum Unsent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     Nothing,
-    /// Put the pump's bytes in the ring.
+    /// Put the pump's bytes in the log.
     Store,
     /// The job is removed: the pump stops.
     Discard,
@@ -1454,6 +1455,16 @@ pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option
     }
 }
 
+/// R6: what a job's parent left in its spool is believed only in the boot that saved the row (`same_boot`). The
+/// status file is not synced: a power loss can keep it and take the output written before it.
+pub fn left_in_boot(same_boot: bool, left: Option<(i32, Option<i32>)>) -> (r: Option<(i32, Option<i32>)>)
+    ensures
+        same_boot ==> r == left,
+        !same_boot ==> r is None,
+{
+    if same_boot { left } else { None }
+}
+
 /// R3b: whether a saved job's processes can still be running: only if the machine is the boot that saved
 /// them (`same_boot`) and the OS finds them (`os_alive`). A different boot (a sandbox woken from a memory-loss
 /// sleep boots again) kills every process, and its group numbers are free to be anyone's, so the OS's answer
@@ -1818,7 +1829,7 @@ pub proof fn lemma_admit_peer_complete(cred: PeerCred, e: Expected)
 }
 
 /// The keeper protocol's version, which the keeper's `Ready` says and execd knows.
-pub const KEEPER_VERSION: u8 = 1;
+pub const KEEPER_VERSION: u8 = 2;
 
 /// What answered execd's connect to a terminal's keeper: whom it was (`peer`) and, if it was admitted
 /// and spoke, its `Ready` (protocol version and size).
@@ -2057,132 +2068,6 @@ pub fn shutdown_of(kind: Kind, recorded: bool, stop: Stop) -> (r: Shutdown)
 // ---------------------------------------------------------------------------------------------
 // Resuming a job's output after a restart of execd.
 // ---------------------------------------------------------------------------------------------
-
-/// Largest offset the resume arithmetic accepts: the sum of the two streams' offsets and a
-/// journal's bytes must fit in a `u64` (16 EiB of output).
-pub const OFFSET_MAX: u64 = 0x7fff_ffff_ffff_ffff;
-
-/// Where a restarted execd reads a job's two spool files from, and where its ring ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Resume {
-    /// The next byte of `out` to read.
-    pub out: u64,
-    /// The next byte of `err` to read.
-    pub err: u64,
-    /// The ring offset of the next byte: how many bytes execd had consumed.
-    pub end: u64,
-}
-
-/// X1, X2, X3: where a restarted execd resumes. The ledger names the job's spool, and in it the
-/// journal: the cursors (`out`, `err`) at the journal's start, and `jo` and `je` bytes of each
-/// stream that execd had consumed and journalled after them, in the order it ring-ed them.
-///
-/// - X1: each stream resumes exactly after the last byte consumed: its cursor plus its journalled
-///   bytes. A byte consumed before the crash is not read again, one not yet consumed is.
-/// - X2: the ring's end is the bytes consumed, so a client's offset means the same byte before and
-///   after: `end == out + err`.
-/// - X3 ([`replay_skip`]): a journalled byte already in a chunk file is not put in the ring twice.
-pub fn resume(out: u64, err: u64, jo: u64, je: u64) -> (r: Resume)
-    requires
-        out as int + err as int + jo as int + je as int <= OFFSET_MAX as int,
-    ensures
-        r.out == out + jo,
-        r.err == err + je,
-        r.end as int == r.out as int + r.err as int,
-{
-    let o = if cfg!(feature = "mut_resume_cursor_lags") { out } else { out + jo };
-    let e = err + je;
-    let end = if cfg!(feature = "mut_resume_end_drops_journal") { out + err } else { o + e };
-    Resume { out: o, err: e, end }
-}
-
-/// X5, X5-live: where the recovered ring ends before the journal is replayed. `chunk_end`: where the chunk files
-/// end; `from`, `total`: the journal's first ring offset and the bytes it holds. A crash between a chunk's write
-/// and the journal's record leaves chunks holding bytes the journal does not: those bytes were never told to a
-/// client, and are still in the spool files, which give back only what the journal holds. So the chunks from the
-/// journal's first byte on are cut, the journal rebuilds them as far as it goes, and the files are read from
-/// there.
-///
-/// - X5: the ring never goes on from past the journal's end (X2 holds after the replay).
-/// - X5-live: chunks the journal covers are all kept.
-pub fn chunks_kept(chunk_end: u64, from: u64, total: u64) -> (end: u64)
-    requires
-        from as int + total as int <= OFFSET_MAX as int,
-    ensures
-        end <= from + total,
-        chunk_end <= from + total ==> end == chunk_end,
-        chunk_end > from + total ==> end == from,
-{
-    if cfg!(feature = "mut_chunks_past_journal_kept") {
-        return chunk_end;
-    }
-    if chunk_end > from + total {
-        from
-    } else {
-        chunk_end
-    }
-}
-
-/// The step a restart that starts a ring over moves to: the ring's chunk (`execd::ring::FRAME_MAX`).
-pub const COLD_STEP: u64 = 65536;
-
-/// X4, X4-live: where the ring begins when a restart cannot continue the previous one (no journal, or one that
-/// disagrees with the chunks). `out_at`, `err_at`: the first byte each file still holds; `out_len`, `err_len`:
-/// their lengths; `skew`: how far the previous ring's offsets were ahead of its file cursors (0 unless it was
-/// itself started here). The previous ring cannot have told an offset past `skew + out_len + err_len`, as its
-/// end was the bytes consumed plus `skew`.
-///
-/// - X4: the new ring begins on a chunk boundary strictly past that, so no offset goes back and every reader of
-///   the previous ring is told a gap; except when the files replay the previous ring exactly (nothing punched,
-///   one stream only, no skew), which keeps offset 0 and every offset with it.
-/// - X4-live: at most one chunk past it.
-pub fn cold_base(out_at: u64, err_at: u64, out_len: u64, err_len: u64, skew: u64) -> (base: u64)
-    requires
-        out_len as int + err_len as int + skew as int <= OFFSET_MAX as int,
-    ensures
-        (skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0)) ==> base == 0,
-        !(skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0)) ==> {
-            &&& base % COLD_STEP == 0
-            &&& skew + out_len + err_len < base
-            &&& base <= skew + out_len + err_len + COLD_STEP
-        },
-{
-    if cfg!(feature = "mut_cold_restart_at_zero") {
-        return 0;
-    }
-    if skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0) {
-        return 0;
-    }
-    let told = if cfg!(feature = "mut_cold_restart_forgets_skew") {
-        out_len + err_len
-    } else {
-        skew + out_len + err_len
-    };
-    told - told % COLD_STEP + COLD_STEP
-}
-
-/// X3: of a journal record of `len` bytes at ring offset `at`, how many leading bytes are already in
-/// the chunk files, which hold the ring below `chunk_end`. Those are skipped; the rest are replayed
-/// into the ring, so every offset below `chunk_end` is served by a chunk and every offset at or
-/// above it by the journal, each once.
-pub fn replay_skip(chunk_end: u64, at: u64, len: u64) -> (skip: u64)
-    requires
-        at as int + len as int <= u64::MAX as int,
-    ensures
-        skip <= len,
-        chunk_end > at ==> skip as int == (if chunk_end - at < len { (chunk_end - at) as int } else { len as int }),
-        chunk_end <= at ==> skip == 0,
-{
-    if cfg!(feature = "mut_resume_replays_chunked") {
-        0
-    } else if chunk_end <= at {
-        0
-    } else if chunk_end - at < len {
-        chunk_end - at
-    } else {
-        len
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // Positional stdin (the `write` op): `written` counts the stream's bytes applied so far.
@@ -2645,7 +2530,7 @@ pub enum Attach {
 }
 
 /// Where a stream stands once it takes `output` into account: an output stream stays at `sent`; a
-/// status-only one (`output: false`) is at the ring's `end`, whatever it was asked to start at: it
+/// status-only one (`output: false`) is at the log's `end`, whatever it was asked to start at: it
 /// skips everything held and everything still to come (M6).
 pub fn quiet_from(output: bool, sent: u64, end: u64) -> (r: u64)
     ensures
@@ -2681,7 +2566,7 @@ pub fn attach_plan(mark_ok: bool, output: bool, offset: u64, end: u64) -> (r: At
 }
 
 /// M7: what a stream sends next, from where `quiet_from` puts it. A status-only stream (`output:
-/// false`) of a ring `[base, end)` sends neither bytes nor a gap: its next frame is the shell's
+/// false`) of a log `[base, end)` sends neither bytes nor a gap: its next frame is the shell's
 /// exit, the end, or a wait. Returns the stream's position and that frame.
 pub fn stream_next(output: bool, s: &State, sent: u64, base: u64, end: u64, shell_told: bool) -> (r: (u64, Follow))
     ensures
@@ -2864,7 +2749,7 @@ pub fn may_deliver(held: &Held, pgid: i32, sp: u64) -> (r: bool)
 /// What a stream sends next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
-    /// `n` bytes were dropped before the ring's start: say so, and `sent` moves past them.
+    /// `n` bytes were dropped before the log's start: say so, and `sent` moves past them.
     Gap(u64),
     /// Bytes are held at `sent`.
     Data,
@@ -2876,7 +2761,7 @@ pub enum Follow {
     Wait,
 }
 
-/// A stream with everything sent (`sent` reached the ring's end and its start) of an ended job:
+/// A stream with everything sent (`sent` reached the log's end and its start) of an ended job:
 /// its next frame is the shell's exit (once) or the final frame (L2).
 pub open spec fn post_follow(s: State, sent: u64, base: u64, end: u64, shell_told: bool, f: Follow) -> bool {
     &&& (sent < base ==> f == (Follow::Gap((base - sent) as u64)))
@@ -2895,7 +2780,7 @@ pub open spec fn post_follow(s: State, sent: u64, base: u64, end: u64, shell_tol
         ==> f == (Follow::End(s.phase->Ended_code, s.phase->Ended_signal)))
 }
 
-/// The next frame of a stream that has sent up to `sent`, for a job whose ring holds `[base, end)`.
+/// The next frame of a stream that has sent up to `sent`, for a job whose log holds `[base, end)`.
 pub fn follow(s: &State, sent: u64, base: u64, end: u64, shell_told: bool) -> (f: Follow)
     ensures
         post_follow(*s, sent, base, end, shell_told, f),
@@ -2951,10 +2836,10 @@ pub open spec fn follow_rank(s: State, sent: u64, base: u64, end: u64, told: boo
     + 1
 }
 
-/// L2, progress: for an ended job whose ring is well formed (`base <= end`), every frame but the
+/// L2, progress: for an ended job whose log is well formed (`base <= end`), every frame but the
 /// last lowers `follow_rank`, and the last (`End`) is sent at rank 1. So a stream reaches its final
 /// frame in at most `follow_rank` frames, under F1 (the supervisor made the job end), F2 (each
-/// `Data` frame the shell sends takes at least one byte: `execd_ring::window`'s R1 promises it can, `r.0 < end && max > 0 ==> r.1 > 0`) and F3 (the
+/// `Data` frame the shell sends takes at least one byte: `window`'s R1 promises it can, `r.0 < end && max > 0 ==> r.1 > 0`) and F3 (the
 /// stream task is always scheduled). A frame is never `Wait` for an ended job.
 pub proof fn lemma_follow_progress(
     s: State,
@@ -3956,6 +3841,32 @@ impl<C> Table<C> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Where a `read` of a job's output starts.
+// ---------------------------------------------------------------------------------------------
+
+/// R1. Where a read from `offset` starts, for a job that holds output `[base, end)`, and how many bytes it
+/// may answer of at most `max`: from the oldest byte held when `offset` is older.
+pub fn window(offset: u64, base: u64, end: u64, max: usize) -> (r: (u64, usize))
+    ensures
+        r.0 == (if offset >= base { offset } else { base }),
+        r.1 <= max,
+        r.1 as int == (if end > r.0 { if (end - r.0) as int > max as int { max as int } else { (end - r.0) as int } } else { 0int }),
+        r.0 < end && max > 0 ==> r.1 > 0,
+        r.0 as int + r.1 as int <= if end > r.0 { end as int } else { r.0 as int },
+{
+    let from = if cfg!(feature = "mut_window_before_base") {
+        offset
+    } else if offset > base {
+        offset
+    } else {
+        base
+    };
+    let avail: u64 = if end > from { end - from } else { 0 };
+    let want: usize = if avail > max as u64 { max } else { avail as usize };
+    (from, want)
+}
+
 } // verus!
 
 impl Named {
@@ -4024,7 +3935,13 @@ impl<C: Eq> Eq for Table<C> {}
 
 #[cfg(test)]
 mod adopted_status_tests {
-    use super::adopted_status;
+    use super::{adopted_status, left_in_boot};
+
+    #[test]
+    fn a_status_left_in_another_boot_is_not_believed() {
+        assert_eq!(left_in_boot(true, Some((3, None))), Some((3, None)));
+        assert_eq!(left_in_boot(false, Some((3, None))), None);
+    }
 
     /// R6 (red under `mut_adopted_status_lost`): what the job's parent left is the job's status where the row
     /// has none; the row's own stands before it; with neither, none, or the lost one

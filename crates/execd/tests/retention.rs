@@ -1047,7 +1047,7 @@ fn ended_row(i: usize, at: u64) -> Value {
 
 fn write_ledger(state: &Path, rows: Vec<Value>) {
     std::fs::create_dir_all(state).unwrap();
-    let file = json!({ "version": 2, "table": 1, "jobs": rows });
+    let file = json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": rows });
     std::fs::write(
         state.join("execd-jobs.json"),
         serde_json::to_vec(&file).unwrap(),
@@ -1228,61 +1228,65 @@ async fn a_restart_reaps_past_one_sweeps_action_cap() {
     assert_eq!(read(a, &row_id(0)).await["state"], "gone");
 }
 
-/// **A removal waits for the job's tail's batch in flight.** The batch that pushes output into the ring writes the
-/// job's journal before it lets go of the job, and the removal (which deletes the job's directory right after it
-/// takes the job) takes the same lock. Held between the ring's push and the journal's write
-/// (`journal_before_record`), the removal must not answer; once the batch goes on, the answer comes and nothing is
-/// left on disk. Red when the journal is written after the job is let go of: the removal answered, and deleted the
-/// directory, while the write was still to come, and a write that lands in the middle of the deletion leaves
-/// `journal` in a directory that cannot be removed (the leak this test pins).
-#[tokio::test]
-async fn a_removal_waits_for_the_journal_write_of_a_batch_in_flight() {
-    let root = tempfile::tempdir().unwrap();
+// ---------------------------------------------------------------------------------------------
+// A log that cannot be looked at
+// ---------------------------------------------------------------------------------------------
+
+/// A job whose log could not be looked at when it ended, under `ceilings`, the disk still refusing: execd, and
+/// the points that refuse it.
+async fn ended_unread(ceilings: &[(&str, &str)], dir: &Path) -> (Execd, Points) {
     let points = Points::new();
-    points.hold("journal.before_record");
-    let e = Execd::start(
-        &[
-            ("EXECD_JOBS_DIR", root.path().to_str().unwrap()),
-            ("EXECD_LOG", "debug"),
-        ],
-        &[points.env()],
-    );
+    let e = Execd::start(&debug_settings(ceilings), &[points.env()]);
     let a = addr(&e);
-    start(a, "j", "echo hello").await;
-    points.reached("journal.before_record", 1).await;
-    let removal =
-        tokio::spawn(
-            async move { op(a, json!({ "op": "remove", "scope": "s", "ids": ["j"] })).await },
-        );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !removal.is_finished(),
-        "the removal answered while a batch was between its push and its journal write"
+    let go = dir.join("go");
+    let script = format!(
+        "echo old; while [ ! -e {} ]; do sleep 0.02; done; echo late",
+        go.display()
     );
-    points.release("journal.before_record");
-    let rm = removal.await.unwrap();
-    assert_eq!(rm.status, 200);
-    assert_eq!(rm.json()["mismatch"], json!([]));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut left = Vec::new();
-        let mut stack = vec![root.path().to_path_buf()];
-        while let Some(d) = stack.pop() {
-            for f in std::fs::read_dir(&d).unwrap().flatten() {
-                if f.file_type().unwrap().is_dir() {
-                    stack.push(f.path());
-                } else {
-                    left.push(f.path());
-                }
-            }
-        }
-        if left.is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "left in the jobs directory: {left:?}"
-        );
+    start(a, "a", &script).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while b64(&read(a, "a").await["data"]).is_empty() {
+        assert!(Instant::now() < deadline, "a printed nothing");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    for point in ["log.open", "log.nowait"] {
+        points.fail(point, nix::libc::EIO);
+    }
+    std::fs::write(&go, "").unwrap();
+    (e, points)
+}
+
+/// The sweep looks again: a job nobody reads, whose disk has healed, goes by its deadline at the next sweep.
+#[tokio::test]
+async fn a_job_nobody_reads_is_taken_once_its_log_can_be_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = [
+        ("EXECD_JOB_OUTPUT_MS", "1"),
+        ("EXECD_JOB_ENTRY_MS", "0"),
+        ("EXECD_JOBS_ENDED_BYTES", "0"),
+        ("EXECD_JOBS_ENDED_MAX", "0"),
+    ];
+    let (e, points) = ended_unread(&knobs, dir.path()).await;
+    // Kept while it cannot be read, past its deadline though it is.
+    wait_acted_or_kept(&e, 0, "a", "syncing").await;
+    assert!(!e.log().contains("job output dropped"), "{}", e.log());
+    points.clear();
+    let from = e.log().len();
+    // Another job's end is what sweeps: nothing reads `a`.
+    start(addr(&e), "b", "true").await;
+    until_log(&e, from, &[&["job output dropped", &id_is("a")]]).await;
+}
+
+/// A ceiling takes a job whose log never can be looked at: it does not stay for good.
+#[tokio::test]
+async fn a_ceiling_takes_a_job_whose_log_cannot_be_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = [
+        ("EXECD_JOB_OUTPUT_MS", "0"),
+        ("EXECD_JOB_ENTRY_MS", "0"),
+        ("EXECD_JOBS_ENDED_BYTES", "1"),
+        ("EXECD_JOBS_ENDED_MAX", "0"),
+    ];
+    let (e, _points) = ended_unread(&knobs, dir.path()).await;
+    until_log(&e, 0, &[&["job output dropped", &id_is("a")]]).await;
 }

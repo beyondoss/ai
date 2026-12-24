@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use execd::__points::{SHORT, TABLE};
+use execd::__points::{Form, SHORT, TABLE};
 use execd_sim::history::{Answer, Event, Fault, History, Leftover, Op, PointFault, Witness};
 use execd_sim::plan::{Act, After, ClientFault, JobFault, Plan, Thing};
 use tokio::sync::{mpsc, oneshot};
@@ -48,26 +48,52 @@ const HUNG_MOST: Duration = Duration::from_secs(40);
 /// How long a client that left is given to be noticed, where the point's task cannot say.
 const NOTICE: Duration = Duration::from_millis(100);
 /// How long what a stopped or wiped server still holds is given to go.
+/// The most answers read to bring a kept cursor to the end.
+const DRAINS: usize = 100;
+/// The lines a page of the director's own asks for.
+const PAGE_LINES: u32 = 7;
 const DRAIN: Duration = Duration::from_secs(3);
+/// The most that is waited for what is still changing: then it is what is left.
+const LEFT_MOST: Duration = Duration::from_secs(60);
 /// What a request a plan sent may add to a wait: requests queued on one another take turns.
 const PER_CALL: Duration = Duration::from_millis(20);
 /// The points that are the disk's: what is held there, a stop's signals and a signal do not wait for.
-const DISK: [&str; 11] = [
+const DISK: [&str; 8] = [
     "ledger.",
-    "journal.",
-    "times.",
     "spool.",
-    "ring.",
     "files.",
     "upload.journal.",
     "upload.stage.",
     "upload.record.",
     "fsync",
-    "tail.punch",
+    "log.",
 ];
 
 fn disk(point: &str) -> bool {
     DISK.iter().any(|p| point.starts_with(p))
+}
+
+/// The points execd passes on a thread that serves requests where it has no call that can wait: its steps
+/// there, and the read that takes only what the page cache holds (`log.nowait`, `RWF_NOWAIT`). Where such a
+/// point also holds its thread (`Blocking`), a hold at it is the director's own block of that thread: what
+/// waits in that thread's queue is answered by nobody, and no code of execd's waits there.
+const NEVER_WAIT: [&str; 9] = [
+    "log.nowait",
+    "start.reserved",
+    "start.spawned",
+    "start.saved",
+    "start.supervised",
+    "end.group_empty",
+    "end.output_finished",
+    "end.output_synced",
+    "end.saved",
+];
+
+fn blocks_a_server(point: &str) -> bool {
+    NEVER_WAIT.contains(&point)
+        && TABLE
+            .iter()
+            .any(|r| r.name == point && r.form == Form::Blocking)
 }
 
 /// What a stop or a signal sent while the disk is held must still do, within [`PROBE_BOUND_MS`] (P2,
@@ -193,7 +219,7 @@ struct Director<'p> {
     idle_cgroups: BTreeSet<String>,
     power_losses: u32,
     probes: u32,
-    /// Times every thread came to be held.
+    /// Times every thread came to be held, or a serving thread was held by the director itself.
     voided: usize,
     paused: bool,
     calm: bool,
@@ -463,6 +489,19 @@ impl Director<'_> {
             .env("EXECD_BOOT_ID", format!("boot-{}", self.power_losses))
             .env(RUN, &self.machine.sim)
             .stderr(log);
+        let overflows = self.plan.steps.iter().any(|s| {
+            matches!(
+                &s.act,
+                Act::Call {
+                    op: Op::Start { overflow: true, .. },
+                    ..
+                }
+            )
+        });
+        if overflows {
+            // Under one segment of a log: what a job keeps is its newest one or two.
+            command.env("EXECD_JOBS_RUNNING_BYTES", "65536");
+        }
         let mut command = tokio::process::Command::from(command);
         command.kill_on_drop(true);
         let mut child = command.spawn()?;
@@ -657,6 +696,10 @@ impl Director<'_> {
         );
         let mut go = Go {
             input,
+            overflows: matches!(
+                step.and_then(|s| self.plan.call(s)),
+                Some((_, Op::Start { overflow: true, .. }))
+            ),
             ..Go::default()
         };
         for s in &self.plan.steps {
@@ -871,6 +914,13 @@ impl Director<'_> {
         let row = TABLE.iter().find(|r| r.name == point);
         let word = match fault {
             PointFault::Hold => {
+                if blocks_a_server(&point) {
+                    // P7 is not judged while this lasts, for what is already being measured too.
+                    self.voided += 1;
+                    self.saw(Witness::Unprobed {
+                        point: point.clone(),
+                    });
+                }
                 self.held.push(Hold {
                     step: of,
                     point,
@@ -967,7 +1017,12 @@ impl Director<'_> {
     /// `/livez`, a list and a stat of nothing, each timed.
     fn probe(&mut self) {
         // Holds may be on every thread there is: that stall would be the director's own.
-        if !self.life.up || self.paused || self.held.len() >= threads(self.plan) {
+        // Nor while the director itself holds a serving thread.
+        if !self.life.up
+            || self.paused
+            || self.held.len() >= threads(self.plan)
+            || self.held.iter().any(|h| blocks_a_server(&h.point))
+        {
             return;
         }
         for (what, target) in [
@@ -1362,6 +1417,7 @@ impl Director<'_> {
                 Ok(true)
             }
             Act::Finish { step } => Ok(self.finish(id, *step)),
+            Act::Say { step } => Ok(self.say(id, *step)),
             Act::Place { path, what } => {
                 self.machine.place(path, what)?;
                 self.placed.push((path.clone(), what.clone()));
@@ -1378,6 +1434,18 @@ impl Director<'_> {
                     Fault::KillExecd => {
                         self.events.push(Event::Fault(fault.clone()));
                         self.end(Signal::SIGKILL).await?;
+                    }
+                    Fault::DamageLedger => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.end(Signal::SIGKILL).await?;
+                        let before = self.machine.spools();
+                        self.machine.damage_ledger()?;
+                        self.boot().await?;
+                        // Up: what a start deletes of spools it has deleted by now.
+                        let now = self.machine.spools();
+                        self.saw(Witness::Spools {
+                            lost: before.difference(&now).cloned().collect(),
+                        });
                     }
                     Fault::RestartExecd => {
                         self.events.push(Event::Fault(fault.clone()));
@@ -1398,6 +1466,21 @@ impl Director<'_> {
                             Fault::PowerCut { seed, short } => Some((*seed, short.as_slice())),
                             _ => None,
                         };
+                        let ended = self.machine.synced_ended();
+                        let runs = {
+                            let book = self.wire.book.lock().unwrap_or_else(|e| e.into_inner());
+                            ended
+                                .into_iter()
+                                .map(|(scope, id, mark)| {
+                                    let by_mark = book.marks.get(&mark);
+                                    by_mark
+                                        .or_else(|| book.runs.get(&(scope, id.clone())))
+                                        .cloned()
+                                        .unwrap_or(id)
+                                })
+                                .collect()
+                        };
+                        self.saw(Witness::DurableEnded { runs });
                         self.machine.power_loss(torn)?;
                         for (path, what) in &self.placed {
                             if std::fs::symlink_metadata(machine::on(&self.machine.root(), path))
@@ -1480,6 +1563,34 @@ impl Director<'_> {
             return true;
         }
         if !job.connected && call_over && self.machine.of_run(&run).is_empty() {
+            return true;
+        }
+        job.finishing.push(id);
+        false
+    }
+
+    /// Tell the command step `start` started to write more. True once it is told, or cannot be.
+    fn say(&mut self, id: u32, start: u32) -> bool {
+        let Some(run) = self
+            .plan
+            .call(start)
+            .and_then(|(_, op)| op.run().map(str::to_string))
+        else {
+            return true;
+        };
+        if self.doomed.contains(&run) || self.unanswered(&run) {
+            return true;
+        }
+        let call_over = self.calls.get(&start).is_some_and(|c| !c.open);
+        let gone = call_over && self.machine.of_run(&run).is_empty();
+        let job = self.jobs.entry(run).or_default();
+        if job.told || (job.connected && job.conns.is_empty()) || (!job.connected && gone) {
+            return true;
+        }
+        if job.connected {
+            for control in job.conns.values() {
+                let _ = control.send("say".into());
+            }
             return true;
         }
         job.finishing.push(id);
@@ -1624,19 +1735,28 @@ impl Director<'_> {
             .flat_map(|(r, j)| j.finishing.iter().map(|s| (r.clone(), *s)))
             .collect();
         for (run, step) in waiting {
-            let Some(Act::Finish { step: start }) = self
-                .plan
-                .steps
-                .iter()
-                .find(|s| s.id == step)
-                .map(|s| &s.act)
+            let Some((start, ends)) =
+                self.plan
+                    .steps
+                    .iter()
+                    .find(|s| s.id == step)
+                    .and_then(|s| match s.act {
+                        Act::Finish { step } => Some((step, true)),
+                        Act::Say { step } => Some((step, false)),
+                        _ => None,
+                    })
             else {
                 continue;
             };
             if let Some(job) = self.jobs.get_mut(&run) {
                 job.finishing.retain(|s| *s != step);
             }
-            if self.finish(step, *start) {
+            let over = if ends {
+                self.finish(step, start)
+            } else {
+                self.say(step, start)
+            };
+            if over {
                 self.states.insert(step, State::Over);
             }
         }
@@ -1727,7 +1847,7 @@ impl Director<'_> {
     }
 
     /// One request of the director's own, to its answer.
-    async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<()> {
+    async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<u32> {
         let id = self.fresh();
         self.send_call(id, 0, scope, &op);
         let began = Instant::now();
@@ -1741,7 +1861,7 @@ impl Director<'_> {
                 });
             }
         }
-        Ok(())
+        Ok(id)
     }
 
     async fn pump(&mut self, wait: Duration) -> std::io::Result<()> {
@@ -1794,6 +1914,7 @@ impl Director<'_> {
         for (scope, run) in started {
             self.ask(&scope, Op::Output { run, from: 0 }).await?;
         }
+        self.drain_readers().await?;
         for path in self.written.clone() {
             // A name too long for one call is a tree no plain read reaches.
             if path.len() < 1000 {
@@ -1803,6 +1924,95 @@ impl Director<'_> {
         self.probe();
         self.drain_probes().await?;
         self.leftovers(&scopes).await?;
+        Ok(())
+    }
+
+    /// Read every logs reader that keeps its place on to the end, as a follower would: until an answer gives
+    /// nothing and says there is no more.
+    async fn drain_readers(&mut self) -> std::io::Result<()> {
+        let gone_on: BTreeSet<u32> = self
+            .calls
+            .values()
+            .filter_map(|c| match c.op {
+                Op::Logs { from, before, .. } => from.or(before),
+                _ => None,
+            })
+            .collect();
+        let readers: Vec<(u32, String, Op)> = self
+            .calls
+            .iter()
+            .filter(|(id, c)| {
+                !gone_on.contains(id) && matches!(c.answer, Some(Answer::Lines { .. }))
+            })
+            .filter(|(_, c)| matches!(c.op, Op::Logs { before: None, .. }))
+            .map(|(id, c)| (*id, c.scope.clone(), c.op.clone()))
+            .collect();
+        // Whoever read a tail or a page reads once more from the newest line back to the oldest.
+        let pagers: BTreeMap<String, Op> = self
+            .calls
+            .values()
+            .filter_map(|c| match &c.op {
+                Op::Logs {
+                    tail,
+                    query,
+                    before,
+                    ..
+                } if tail.is_some() || before.is_some() => Some((
+                    c.scope.clone(),
+                    Op::Logs {
+                        tail: Some(PAGE_LINES),
+                        query: query.clone(),
+                        from: None,
+                        limit: None,
+                        before: None,
+                        follow_ms: None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        for (mut last, scope, mut op) in readers {
+            for _ in 0..DRAINS {
+                if let Op::Logs {
+                    tail,
+                    from,
+                    follow_ms,
+                    ..
+                } = &mut op
+                {
+                    (*tail, *from, *follow_ms) = (None, Some(last), None);
+                }
+                last = self.ask(&scope, op.clone()).await?;
+                let Some(Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    more,
+                    ..
+                }) = self.calls.get(&last).and_then(|c| c.answer.as_ref())
+                else {
+                    break;
+                };
+                if lines.is_empty() && gaps.is_empty() && exited.is_empty() && !more {
+                    break;
+                }
+            }
+        }
+        for (scope, mut op) in pagers {
+            let mut last = self.ask(&scope, op.clone()).await?;
+            for _ in 0..DRAINS {
+                if !matches!(
+                    self.calls.get(&last).and_then(|c| c.answer.as_ref()),
+                    Some(Answer::Lines { older: true, .. })
+                ) {
+                    break;
+                }
+                if let Op::Logs { before, .. } = &mut op {
+                    *before = Some(last);
+                }
+                last = self.ask(&scope, op.clone()).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1830,10 +2040,19 @@ impl Director<'_> {
                 }
             }
         }
-        let started = Instant::now();
+        // What execd is still giving up is not left behind: the wait is for as long as it changes. A crowd's
+        // hundreds of abandoned uploads take it longer than any fixed wait on a small machine.
+        let (started, mut changed) = (Instant::now(), Instant::now());
+        let mut last = Vec::new();
         let found = loop {
             let found = self.held_over();
-            if found.is_empty() || started.elapsed() > self.patience(DRAIN) {
+            if found != last {
+                (last, changed) = (found.clone(), Instant::now());
+            }
+            if found.is_empty()
+                || changed.elapsed() > self.patience(DRAIN)
+                || started.elapsed() > LEFT_MOST
+            {
                 break found;
             }
             self.turn(Duration::from_millis(20)).await?;
@@ -1973,7 +2192,21 @@ fn unexplained<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::unexplained;
+    use super::{blocks_a_server, unexplained};
+
+    /// Only a step a serving thread makes is the director's own block: a held effect stays execd's to answer
+    /// for, wherever it is made, and so does a step made off those threads.
+    #[test]
+    fn only_a_held_serving_step_leaves_p7_unjudged() {
+        assert!(blocks_a_server("end.output_finished"));
+        assert!(blocks_a_server("log.nowait"));
+        for effect in ["cgroup.rmdir", "ledger.append", "log.append", "fsync"] {
+            assert!(!blocks_a_server(effect), "{effect}");
+        }
+        for elsewhere in ["search.visit", "ledger.synced", "output.sync.begin"] {
+            assert!(!blocks_a_server(elsewhere), "{elsewhere}");
+        }
+    }
 
     #[test]
     fn a_cgroup_execd_said_it_left_does_not_take_the_pools_place() {

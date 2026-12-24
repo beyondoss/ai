@@ -100,36 +100,6 @@ fn p3_served_bytes_are_the_jobs_bytes() {
 }
 
 #[test]
-fn p3_a_ring_started_over_may_repeat_past_its_gap() {
-    // A restart whose journal faulted and could not continue the ring: the same bytes again, a chunk on.
-    let served = |faulted: bool, died: bool| {
-        let mut h = H::default();
-        h.start("r1", None);
-        h.wrote("r1", "1\n2\n");
-        h.output("r1", 0, 0, "1\n2\n", false);
-        if faulted {
-            h.events.push(Event::Injected {
-                id: 1,
-                point: "journal.rewrite".into(),
-                fault: PointFault::Fail,
-            });
-        }
-        if died {
-            h.events.push(Event::Fault(Fault::KillExecd));
-            h.events.push(Event::Fault(Fault::RestartExecd));
-        }
-        h.exited("r1", 0);
-        h.output("r1", 4, 65536, "1\n2\n", true);
-        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
-        h
-    };
-    served(true, true).holds();
-    served(true, false).breaks(P3);
-    // A death alone moves no offset.
-    served(false, true).breaks(P3);
-}
-
-#[test]
 fn p3_what_was_said_to_be_gone_is_not_served_after() {
     let read = |died: bool, again: u64, data: &str| {
         let mut h = H::default();
@@ -600,25 +570,113 @@ fn p1_across_a_power_loss() {
 
 #[test]
 fn p3_across_a_power_loss() {
-    // A running job's output is not synced: its end may be lost, never changed.
-    let after = |told_ended: bool, served: &str| {
+    // Excused only where the machine was cut, the ended row was not on the disk, the job came back lost and
+    // the missing output is told as a gap.
+    let after = |loss: Fault, on_disk: &[&str], code: i32, from: u64, served: &str| {
         let mut h = H::default();
         h.start("r1", Some("k"));
         h.wrote("r1", "1\n2\n");
         h.exited("r1", 0);
-        if told_ended {
-            h.output("r1", 0, 0, "1\n2\n", true);
-        }
-        h.power_loss();
-        h.output("r1", 0, 0, served, true);
+        h.events.push(Event::Fault(loss));
+        h.events.push(Event::Witness(Witness::DurableEnded {
+            runs: on_disk.iter().map(|r| r.to_string()).collect(),
+        }));
+        h.output("r1", 0, from, served, true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    let cut = || Fault::PowerLoss;
+    after(cut(), &[], -1, 0, "1\n2\n").holds();
+    after(cut(), &[], -1, 1, "").holds();
+    after(cut(), &[], -1, 0, "2\n").breaks(P3);
+    // Short with no gap told.
+    after(cut(), &[], -1, 0, "1\n").breaks(P3);
+    // The row was on the disk, so the output was to be.
+    after(cut(), &["r1"], -1, 1, "").breaks(P3);
+    // All of it gone behind an exact end: excused only while the row was not on the disk.
+    after(cut(), &[], -1, 4, "").holds();
+    after(cut(), &["r1"], 0, 4, "").breaks(P3);
+    // It did not come back lost.
+    after(cut(), &[], 0, 1, "").breaks(P3);
+    // execd alone was ended: nothing was taken from the machine.
+    after(Fault::KillExecd, &[], -1, 1, "").breaks(P3);
+}
+
+#[test]
+fn p3_an_end_told_moves_only_where_the_cut_took_it() {
+    let moved = |loss: Fault, on_disk: &[&str]| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 0, "1\n2\n", true);
+        h.events.push(Event::Fault(loss));
+        h.events.push(Event::Witness(Witness::DurableEnded {
+            runs: on_disk.iter().map(|r| r.to_string()).collect(),
+        }));
+        h.output("r1", 0, 1, "", true);
         h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
         h
     };
-    after(false, "1\n").holds();
-    after(false, "2\n").breaks(P3);
-    // Once execd said it ended, the output was on the disk.
-    after(true, "1\n2\n").holds();
-    after(true, "1\n").breaks(P3);
+    moved(Fault::PowerLoss, &[]).holds();
+    moved(Fault::PowerLoss, &["r1"]).breaks(P3);
+    moved(Fault::KillExecd, &[]).breaks(P3);
+}
+
+#[test]
+fn p3_a_removal_never_answered_leaves_a_told_gap_only_where_execd_was_killed() {
+    let cut = |fault| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.send(Op::Remove { run: "r1".into() });
+        h.events.push(Event::Fault(fault));
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    cut(Fault::KillExecd).holds();
+    cut(Fault::PowerLoss).holds();
+    cut(Fault::RestartExecd).breaks(P3);
+}
+
+#[test]
+fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
+    let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        let id = h.send(Op::Remove { run: "r1".into() });
+        if refused {
+            h.events.push(Event::Injected {
+                id,
+                point: "ledger.append".into(),
+                fault: PointFault::Fail,
+            });
+        }
+        h.answer(id, Answer::Ok);
+        if wrote {
+            h.point("ledger.append", None);
+        }
+        if died {
+            h.events.push(Event::Fault(Fault::KillExecd));
+        }
+        if gap {
+            h.output("r1", 0, 4, "", true);
+        } else {
+            h.output("r1", 0, 0, "1\n2\n", true);
+        }
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    back(true, false, true, -1, true).holds();
+    back(false, false, true, -1, true).breaks(P10);
+    back(true, true, true, -1, true).breaks(P10);
+    back(true, false, false, -1, true).breaks(P10);
+    back(true, false, true, 0, true).breaks(P10);
+    back(true, false, true, -1, false).breaks(P10);
 }
 
 #[test]
@@ -688,6 +746,13 @@ fn p10_across_a_power_loss() {
     h.start("r1", None);
     h.point(SYNCED, None);
     h.power_loss();
+    h.settle(&[("r1", &[])], &[]);
+    h.holds();
+    // The cut falls while the answer is on its way, so it is read after: the row was on no disk.
+    let mut h = H::default();
+    let id = h.send(start("r1", None));
+    h.power_loss();
+    h.answer(id, started("r1"));
     h.settle(&[("r1", &[])], &[]);
     h.holds();
     // On the disk: a change the sync covered, and a keyed start's claim.
@@ -768,8 +833,19 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
         exited: Vec::new(),
         // What is judged here is each line and their order, not that none is left out.
         more: true,
+        older: false,
     };
-    h.call(Op::Logs { tail, query: None }, answer);
+    h.call(
+        Op::Logs {
+            tail,
+            query: None,
+            from: None,
+            limit: None,
+            before: None,
+            follow_ms: None,
+        },
+        answer,
+    );
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
     h
 }
@@ -794,11 +870,16 @@ fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
             gaps: gap.map(|n| ("r1".into(), Some(n))).into_iter().collect(),
             exited: exited.then(|| "r1".into()).into_iter().collect(),
             more: false,
+            older: false,
         };
         h.call(
             Op::Logs {
                 tail: None,
                 query: None,
+                from: None,
+                limit: None,
+                before: None,
+                follow_ms: None,
             },
             answer,
         );
@@ -1004,7 +1085,7 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
         if let Some(fault) = fault {
             h.events.push(Event::Injected {
                 id: 1,
-                point: "term.output.write".into(),
+                point: "log.append".into(),
                 fault,
             });
         }
@@ -1020,4 +1101,152 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
     assert!(ended(None, -1).broke(P3));
     assert!(ended(Some(PointFault::Fail), 3).broke(P3));
     assert!(ended(Some(PointFault::Die), 74).broke(P3));
+}
+
+#[test]
+fn p3_a_keeper_that_dies_at_a_header_loses_its_output_with_a_gap() {
+    // Nothing was logged: the job comes back lost, and how much is missing is not known.
+    let after = |point: &str, code: i32, from: u64| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n2\n");
+        h.events.push(Event::Injected {
+            id: 1,
+            point: point.into(),
+            fault: PointFault::Die,
+        });
+        h.exited("r1", 0);
+        h.output("r1", 0, from, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    after("log.header", -1, 1).holds();
+    // No gap told, a job not told as lost, and a death that was not the keeper's.
+    after("log.header", -1, 0).breaks(P3);
+    after("log.header", 0, 1).breaks(P3);
+    after("cgroup.kill", -1, 1).breaks(P3);
+}
+
+#[test]
+fn p3_a_reader_that_keeps_its_place_is_owed_every_line_and_exit() {
+    let line = |text: &str| Line {
+        run: "r1".into(),
+        stderr: false,
+        text: text.into(),
+        after_exit: false,
+    };
+    let read = |rest: &[&str], told: bool| {
+        let logs = |from| Op::Logs {
+            tail: None,
+            query: None,
+            from,
+            limit: None,
+            before: None,
+            follow_ms: None,
+        };
+        let answer = |lines: Vec<Line>, exited: bool| Answer::Lines {
+            lines,
+            gaps: Vec::new(),
+            exited: exited.then(|| "r1".into()).into_iter().collect(),
+            more: false,
+            older: false,
+        };
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n");
+        let first = h.send(logs(None));
+        h.answer(first, answer(vec![line("1")], false));
+        h.wrote("r1", "2\n");
+        h.exited("r1", 0);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        let second = h.send(logs(Some(first)));
+        let lines = rest.iter().map(|t| line(t)).collect();
+        h.answer(second, answer(lines, told));
+        let last = h.send(logs(Some(second)));
+        h.answer(last, answer(Vec::new(), false));
+        h
+    };
+    read(&["2"], true).holds();
+    // A mark that passed the line, or the exit.
+    read(&[], true).breaks(P3);
+    read(&["2"], false).breaks(P3);
+}
+
+#[test]
+fn p3_a_reader_that_began_with_a_tail_is_owed_the_runs_started_after_it() {
+    let logs = |tail, from| Op::Logs {
+        tail,
+        query: None,
+        from,
+        limit: None,
+        before: None,
+        follow_ms: None,
+    };
+    let answer = |run: &str, older: bool| Answer::Lines {
+        lines: (!run.is_empty())
+            .then(|| Line {
+                run: run.into(),
+                stderr: false,
+                text: "2".into(),
+                after_exit: false,
+            })
+            .into_iter()
+            .collect(),
+        gaps: Vec::new(),
+        exited: Vec::new(),
+        more: false,
+        older,
+    };
+    // The tail answers with `r`'s second line, then an empty read ends the chain.
+    let read = |older_run: bool| {
+        let mut h = H::default();
+        if older_run {
+            h.start("r1", Some("k"));
+            h.wrote("r1", "1\n2\n");
+        }
+        let first = h.send(logs(Some(1), None));
+        h.answer(first, answer(if older_run { "r1" } else { "" }, older_run));
+        // A retry of the old run's start, or the start of a new one.
+        h.start("r1", Some("k"));
+        if !older_run {
+            h.wrote("r1", "1\n2\n");
+        }
+        // Still running.
+        h.settle(&[("r1", &[7])], &[("r1", None)]);
+        let second = h.send(logs(None, Some(first)));
+        h.answer(second, answer(if older_run { "" } else { "r1" }, false));
+        let last = h.send(logs(None, Some(second)));
+        h.answer(last, answer("", false));
+        h
+    };
+    // Its first line was there before the reader asked for one line: left out on purpose.
+    read(true).holds();
+    // All of it was written after the first answer: the first line may not be passed over.
+    read(false).breaks(P3);
+}
+
+#[test]
+fn p3_a_job_lost_in_its_start_promises_no_output() {
+    // execd died with the start unanswered, or answered; the row that came back is on the disk at the cut.
+    let cut = |answered: bool, code: i32| {
+        let mut h = H::default();
+        let id = h.send(start("r1", Some("k")));
+        if answered {
+            h.answer(id, started("r1"));
+        }
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.events.push(Event::Fault(Fault::RestartExecd));
+        h.power_loss();
+        h.saw(Witness::DurableEnded {
+            runs: vec!["r1".into()],
+        });
+        h.output("r1", 0, 4, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    cut(false, -1).holds();
+    // Its start was answered: it was a job, and one with a status of its own is one too.
+    cut(true, -1).breaks(P3);
+    cut(false, 0).breaks(P3);
 }

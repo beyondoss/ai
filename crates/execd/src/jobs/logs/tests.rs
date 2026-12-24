@@ -25,7 +25,7 @@ fn ctx() -> Arc<Ctx> {
         jobs: Jobs::new(activity.clone(), Ledger::disabled()),
         spool: crate::spool::JobsDir::open(None, None).unwrap(),
         cgroups: crate::fence::Base::open(None).unwrap(),
-        tails: tail::Hub::new().unwrap(),
+        hub: crate::watch::Hub::new().unwrap(),
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),
         groups: proc::Groups::new(false),
@@ -36,7 +36,6 @@ fn ctx() -> Arc<Ctx> {
         in_flight: crate::admit::InFlightCount::new(1),
         disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_slots: tokio::sync::Semaphore::new(1),
-        hot_lanes: AtomicUsize::new(0),
         pipes: std::sync::Mutex::new(None),
         pipes_starting: tokio::sync::Mutex::new(()),
         activity,
@@ -47,11 +46,6 @@ fn ctx() -> Arc<Ctx> {
 fn named_job(mark: &str) -> Job {
     let mut k = kernel::State::new(0, false, None);
     k.phase = kernel::Phase::Running { pgid: 7 };
-    let ring = Ring::new(
-        1024,
-        std::path::PathBuf::from("/nonexistent/job"),
-        crate::ring::Layout::PerChunk,
-    );
     let mut job = Job {
         mark: mark.into(),
         fence: None,
@@ -64,17 +58,20 @@ fn named_job(mark: &str) -> Job {
         argv: Argv::default(),
         out_base: 0,
         out_end: 0,
-        output: Output::new(ring).shared(),
+        output: Default::default(),
         spool_dir: None,
         k,
         notify: None,
         notify_lost: false,
-        lost: 0,
         notifier: Notifier::default(),
         born: 0,
         end_ns: 0,
         last_ns: 0,
-        times_lost: false,
+        follow: None,
+        unseen: false,
+        end_lost: false,
+        said: None,
+        told: 0,
         stdin: None,
         streams: 0,
         idem: None,
@@ -121,7 +118,6 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
-                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],
@@ -155,11 +151,17 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
 struct Modelled {
     cell: JobCell,
     born: u64,
+    /// Each write's offset and time.
+    times: Vec<(u64, u64)>,
     lines: Vec<(u64, u64, bool, String)>,
     /// Each stream's unterminated line: its time, each byte's offset, its text.
     open: [Option<(u64, Vec<u64>, String)>; 2],
     ended: bool,
 }
+
+/// The count of readers, which sizes each read's piece, is the process's: the test that crowds it holds this to
+/// write, and a test that bounds what answers cover holds it to read.
+static CROWD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// Times stand still, move, or go back, as a clock may.
 struct Rng(u64);
@@ -177,49 +179,48 @@ fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
     start_keeping(ctx, i, born, dir, 64 << 20)
 }
 
-/// [`start`], a run whose ring keeps `keep` bytes.
+/// [`start`], a run whose log keeps `keep` bytes.
 fn start_keeping(
     ctx: &Arc<Ctx>,
     i: u64,
     born: u64,
-    dir: &std::path::Path,
+    _dir: &std::path::Path,
     keep: usize,
 ) -> Modelled {
     let mut job = named_job(&format!("m{i}"));
     job.name = Some(format!("j{i}"));
-    let ring = Ring::new(
-        keep,
-        dir.join(format!("j{i}")),
-        crate::ring::Layout::PerChunk,
-    );
-    job.output = Output::new(ring).shared();
-    (job.out_base, job.out_end, job.born) = (0, 0, born);
+    job.retain = keep;
+    job.output = Default::default();
+    (job.out_base, job.out_end, job.born, job.last_ns) = (0, 0, born, 0);
     let cell: JobCell = Arc::new(Mutex::new(job));
     locked(&ctx.jobs.map).insert(("s".into(), format!("j{i}")), cell.clone());
     Modelled {
         cell,
         born,
         lines: Vec::new(),
+        times: Vec::new(),
         open: [None, None],
         ended: false,
     }
 }
 
 impl Modelled {
-    /// What the tail of execd does with a read: its time, then its bytes.
+    /// What the keeper and the follower do with a read: its time, then its bytes.
     fn write(&mut self, text: &str, stderr: bool, ns: u64) {
-        let mut j = locked(&self.cell);
-        let shared = j.output.clone();
-        let mut o = shared.try_lock().expect("unshared");
+        let at = {
+            let mut j = locked(&self.cell);
+            let at = j.out_end;
+            j.push_at(text.as_bytes(), stderr, ns);
+            at
+        };
+        // A record says its time in microseconds.
+        let last = self.times.last().map_or(0, |t| t.1);
+        self.times.push((at, (ns / 1000 * 1000).max(last)));
         let mut whole = Vec::new();
-        let at = o.ring.end();
-        o.times.record(at, ns);
-        o.ring.push(text.as_bytes(), stderr);
-        (j.out_base, j.out_end, j.last_ns) = (o.ring.base, o.end(), o.times.last());
         let s = usize::from(stderr);
         let mut off = at;
         for piece in text.split_inclusive('\n') {
-            let t = item_time(o.times.time_at(off).unwrap(), self.born);
+            let t = self.time_at(off);
             let line = self.open[s].get_or_insert((t, Vec::new(), String::new()));
             let text = piece.trim_end_matches('\n');
             line.1.extend(off..off + text.len() as u64);
@@ -232,32 +233,32 @@ impl Modelled {
                     std::mem::replace(&mut line.1, at),
                     std::mem::replace(&mut line.2, rest),
                 ));
-                line.0 = item_time(o.times.time_at(line.1[0]).unwrap(), self.born);
+                let first = line.1[0];
+                let i = self.times.partition_point(|&(o, _)| o <= first);
+                line.0 = item_time(self.times[i - 1].1, self.born);
             }
             off += piece.len() as u64;
             if piece.ends_with('\n') {
                 whole.extend(self.open[s].take());
             }
         }
-        drop((o, j));
         for (t, at, text) in whole {
             self.close(t, &at, stderr, text);
         }
     }
 
+    fn time_at(&self, off: u64) -> u64 {
+        let i = self.times.partition_point(|&(o, _)| o <= off);
+        item_time(self.times[i - 1].1, self.born)
+    }
+
     /// A line, or the parts of a long one, each a line of the model.
     fn close(&mut self, t: u64, offsets: &[u64], stderr: bool, text: String) {
-        let shared = locked(&self.cell).output.clone();
-        let o = shared.try_lock().expect("unshared");
         let n = text.len().div_ceil(PART_MAX).max(1);
         for i in 0..n {
             let at = offsets[i * PART_MAX];
             let part = &text[i * PART_MAX..text.len().min((i + 1) * PART_MAX)];
-            let t = if i == 0 {
-                t
-            } else {
-                item_time(o.times.time_at(at).unwrap(), self.born)
-            };
+            let t = if i == 0 { t } else { self.time_at(at) };
             self.lines.push((t, at, stderr, part.to_string()));
         }
     }
@@ -277,6 +278,10 @@ impl Modelled {
             shell_told: true,
         };
         j.end_ns = ns.max(j.last_ns).max(j.born);
+        // Nothing more is written: the writer's descriptors go, so a thousand runs fit under the limit.
+        if let Some((_, writer)) = &mut j.output.try_lock().expect("unshared").test {
+            *writer = None;
+        }
         self.ended = true;
     }
 }
@@ -297,14 +302,21 @@ async fn ask(ctx: &Arc<Ctx>, query: crate::LogsQuery) -> Answer {
 }
 
 /// [`ask`], by a reader whose answers read for `budget`.
-async fn ask_reading(
+async fn ask_reading(ctx: &Arc<Ctx>, query: crate::LogsQuery, budget: Option<Duration>) -> Answer {
+    ask_capped(ctx, query, budget, None).await
+}
+
+/// [`ask_reading`], by a reader whose answers stop waiting to have read enough after `cap`.
+async fn ask_capped(
     ctx: &Arc<Ctx>,
     mut query: crate::LogsQuery,
     budget: Option<Duration>,
+    cap: Option<Duration>,
 ) -> Answer {
     query.scope = Some("s".into());
     let mut r = open(ctx, query, false).unwrap();
     r.budget = budget.unwrap_or(r.budget);
+    r.cap = cap.unwrap_or(r.cap);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
     let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let collect = tokio::spawn(async move {
@@ -416,8 +428,8 @@ async fn check_back_and_ranges(ctx: &Arc<Ctx>, jobs: &[Modelled], rng: &mut Rng,
     ends.sort_unstable();
     let [a, b, c] = ends;
     let range = |since: u64, until: u64| crate::LogsQuery {
-        since: Some(times::rfc3339(since)),
-        until: Some(times::rfc3339(until)),
+        since: Some(stamp::rfc3339(since)),
+        until: Some(stamp::rfc3339(until)),
         ..Default::default()
     };
     for (since, until) in [(a, b), (b, c), (a, c)] {
@@ -429,7 +441,7 @@ async fn check_back_and_ranges(ctx: &Arc<Ctx>, jobs: &[Modelled], rng: &mut Rng,
             .iter()
             .filter(|e| {
                 let t = e["t"].as_str().unwrap();
-                *t >= *times::rfc3339(since) && *t < *times::rfc3339(until)
+                *t >= *stamp::rfc3339(since) && *t < *stamp::rfc3339(until)
             })
             .cloned()
             .collect();
@@ -625,49 +637,6 @@ async fn check_tail(ctx: &Arc<Ctx>, jobs: &[Modelled], n: u64, seed: u64) {
     assert!(next.is_empty(), "seed {seed} after tail {n}: {next:?}");
 }
 
-/// P1: a run whose time index was refused, restarted with earlier times than a cursor's mark: the cursor that
-/// left it out reads it from the start (repeated, never skipped), names it from then on, and the paging ends.
-#[tokio::test]
-async fn p1_a_run_with_lost_times_repeats_and_is_never_skipped() {
-    let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
-    let mut old = start(&ctx, 0, 1_000, dir.path());
-    for n in 0..5 {
-        old.write(&format!("{n}\n"), false, 5_000_000_000);
-    }
-    old.end(5_000_000_000);
-    // A cursor past the run's every entry, which names no run.
-    let mut new = start(&ctx, 1, 2_000, dir.path());
-    new.write("later\n", false, 9_000_000_000);
-    let (first, cursor) = read_once(&ctx, None, None, None).await;
-    assert_eq!(first.iter().filter(|e| e["type"] == "line").count(), 6);
-    // What a restart leaves of it: no index, so its lines take its birth.
-    {
-        let mut j = locked(&old.cell);
-        j.times_lost = true;
-        j.output.try_lock().expect("unshared").times = Times::memory();
-    }
-    let mut got = Vec::new();
-    let mut cursor = Some(cursor);
-    for _ in 0..20 {
-        let (e, c) = read_once(&ctx, cursor, Some(2), None).await;
-        cursor = Some(c);
-        if e.is_empty() {
-            break;
-        }
-        got.extend(e);
-    }
-    let lines: Vec<&str> = got
-        .iter()
-        .filter(|e| e["type"] == "line")
-        .map(|e| e["line"].as_str().unwrap())
-        .collect();
-    assert_eq!(lines, ["0", "1", "2", "3", "4"], "{got:?}");
-    assert_eq!(got.iter().filter(|e| e["type"] == "exited").count(), 1);
-    let (again, _) = read_once(&ctx, cursor, None, None).await;
-    assert!(again.is_empty(), "it repeats once: {again:?}");
-}
-
 /// P11: 1,000 finished runs cost the cursor nothing, read to the end, part of the way or as a tail.
 // A unit test: the state needs a cursor that leaves a run out with its mark past a line that ends late, which
 // the server makes only when its hints do not fit (many runs), at a point no caller chooses.
@@ -775,6 +744,7 @@ fn absent() -> crate::LogsQuery {
 /// name the run even at its end. It may not end its answer there as if it had got somewhere.
 #[tokio::test]
 async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -807,6 +777,7 @@ async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
 /// moves the cursor, the answers are few, and each match past the mark comes once.
 #[tokio::test]
 async fn a_search_of_a_long_run_read_again_by_the_mark_gets_through_it() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -905,6 +876,7 @@ async fn a_search_of_a_long_run_read_again_by_the_mark_gets_through_it() {
 /// ever: every answer that says there is more moves the cursor.
 #[tokio::test]
 async fn a_skipped_run_whose_output_was_evicted_does_not_hold_the_cursor() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -914,11 +886,9 @@ async fn a_skipped_run_whose_output_was_evicted_does_not_hold_the_cursor() {
     j.end(3_000_000_000);
     {
         let mut job = locked(&j.cell);
-        let output = job.output.clone();
-        let mut o = output.try_lock().expect("unshared");
-        o.ring.evict_all();
-        o.times.drop_all();
-        job.out_base = o.ring.base;
+        // Every byte of it is gone.
+        job.output = Default::default();
+        job.out_base = job.out_end;
     }
     let mut cursor = naming_no_run(&ctx, &absent(), (2_004_000_000, j.born), j.born);
     for _ in 0..5 {
@@ -956,13 +926,7 @@ async fn a_search_of_a_running_run_read_by_the_mark_ends_its_answer() {
                 if done.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(20) {
                     break;
                 }
-                let shared = locked(&cell).output.clone();
-                let mut o = shared.blocking_lock();
-                let at = o.ring.end();
-                o.times.record(at, ns);
-                o.ring.push(chunk.as_bytes(), true);
-                let mut job = locked(&cell);
-                (job.out_base, job.out_end, job.last_ns) = (o.ring.base, o.end(), o.times.last());
+                crate::jobs::output::push_running(&cell, chunk.as_bytes(), true, ns);
             }
         }
     });
@@ -1162,21 +1126,78 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
 /// cursor that stays small, having read little more than is held.
 #[tokio::test]
 async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side() {
+    let _shared = CROWD.read().await;
+    gets_through_side_by_side(1000, None).await;
+}
+
+/// LG29, LG43: the same on a machine so slow that an answer's time is gone at its first read. What an answer
+/// reads again to get back to where the last one ended does not come out of that time.
+#[tokio::test]
+async fn a_search_whose_answers_have_no_time_reads_little_more_than_is_held() {
+    let _shared = CROWD.read().await;
+    gets_through_side_by_side(100, Some(Duration::ZERO)).await;
+}
+
+/// LG29: an answer that has read for its cap ends at its first later cursor, short of having read as much again,
+/// and the answers still give every match once.
+#[tokio::test]
+async fn a_search_whose_answers_are_past_their_cap_stops_at_a_later_cursor() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
-    let mut jobs: Vec<Modelled> = (0..1000)
+    let mut jobs: Vec<Modelled> = (0..100)
+        .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
+        .collect();
+    for j in &mut jobs {
+        j.write("hay\nneedle\n", false, 2_000_000_000);
+        j.end(3_000_000_000);
+    }
+    let query = crate::LogsQuery {
+        query: Some("needle".into()),
+        ..Default::default()
+    };
+    let (mut cursor, mut got) = (None, Vec::new());
+    let mut seen = std::collections::HashSet::new();
+    let mut answers = 0;
+    loop {
+        let mut query = query.clone();
+        query.cursor.clone_from(&cursor);
+        let zero = Some(Duration::ZERO);
+        let a = ask_capped(&ctx, query, zero, zero).await;
+        answers += 1;
+        got.extend(a.entries);
+        if !a.more {
+            break;
+        }
+        let next = a.cursor.expect("a cursor");
+        assert!(seen.insert(next.clone()), "a cursor given before");
+        cursor = Some(next);
+        assert!(answers < 1000, "reading on does not end");
+    }
+    let lines = lines_given(&got);
+    assert_eq!(lines.len(), 100);
+    assert!(lines.windows(2).all(|w| w[0] != w[1]), "a match twice");
+    // Each answer that waited to read as much again would take in many runs at once.
+    assert!(answers > 100, "only {answers} answers");
+}
+
+/// `runs` runs that wrote side by side and ended, searched for what none says, by answers that each read for
+/// `budget`.
+async fn gets_through_side_by_side(runs: u64, budget: Option<Duration>) {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs: Vec<Modelled> = (0..runs)
         .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
         .collect();
     let chunk = format!("{}\n", "h".repeat(200)).repeat(5);
-    for tick in 0..4 {
-        for j in &mut jobs {
+    // One run at a time, its writer gone with its end: a thousand fit under the descriptor limit.
+    for j in &mut jobs {
+        for tick in 0..4 {
             j.write(&chunk, false, 2_000_000_000 + tick * 2_000_000);
         }
-    }
-    let held = 4 * 1000 * chunk.len() as u64;
-    for j in &mut jobs {
         j.end(3_000_000_000);
     }
+    let held = 4 * runs * chunk.len() as u64;
     let before = super::source::READ.get();
     let mut cursor: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
@@ -1185,7 +1206,7 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
         let mut query = absent();
         query.cursor.clone_from(&cursor);
         let began = std::time::Instant::now();
-        let a = ask(&ctx, query).await;
+        let a = ask_reading(&ctx, query, budget).await;
         answers += 1;
         assert!(
             began.elapsed() < Duration::from_secs(10),
@@ -1201,25 +1222,20 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
         assert!(answers < 100, "reading on does not end");
     }
     let read = super::source::READ.get() - before;
-    println!("1000 runs: {answers} answers, {read} bytes read of {held} held");
+    println!("{runs} runs: {answers} answers, {read} bytes read of {held} held");
     assert!(read < 4 * held, "{read} bytes read of {held} held");
 }
 
-/// LG21, LG43: a run whose time index was lost has one time for all its lines, and a search of it read on in
-/// answers that read for no time still gets through: its cursor names it by offsets.
+/// LG21, LG43: a run whose lines all have one time, and a search of it read on in answers that read for no
+/// time, still gets through: its cursor names it by offsets.
 #[tokio::test]
-async fn a_search_of_a_run_with_lost_times_gets_through_it() {
+async fn a_search_of_a_run_of_one_time_gets_through_it() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
-    {
-        let mut job = locked(&j.cell);
-        job.times_lost = true;
-        job.output.try_lock().expect("unshared").times = Times::memory();
-    }
     for i in 0..3000u64 {
         let what = if i % 1000 == 7 { "needle" } else { "hay" };
-        // The index takes the first read only: every later one asks for its time.
         j.write(&format!("{what} {i:060}\n"), false, 2_000_000_000);
     }
     j.end(2_000_000_000);
@@ -1273,18 +1289,13 @@ async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
     }
 }
 
-/// P3: a ring that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
+/// P3: a log that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
 #[tokio::test]
 async fn a_tail_lapped_by_its_job_says_the_gap() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     let mut job = named_job("m");
-    let ring = Ring::new(
-        64 * 1024,
-        dir.path().join("job"),
-        crate::ring::Layout::PerChunk,
-    );
-    job.output = Output::new(ring).shared();
+    job.retain = 64 * 1024;
+    job.output = Default::default();
     (job.out_base, job.out_end) = (0, 0);
     job.push(b"first\n", false);
     let cell: JobCell = Arc::new(Mutex::new(job));
@@ -1304,41 +1315,47 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     }
     let base = locked(&cell).out_base;
     assert!(base > 6, "the ring did not lap the scan: base {base}");
-    let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
     let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = r.round(&mut out).await;
+    // Whether the scan's segment is still held, lapped as it is, is up to the other outputs read in this
+    // process: what the round gave from it is not lost, and the gap is the rest.
+    let _ = out.hand(false).await;
+    let mut given = 0;
+    while let Ok(batch) = rx.try_recv() {
+        for entry in batch.split(|&b| b == b'\n').filter(|e| !e.is_empty()) {
+            let entry: Value = serde_json::from_slice(entry).unwrap();
+            if entry["type"] == "line" {
+                assert_eq!(entry["line"], "first", "{entry}");
+                given += 6;
+            }
+        }
+    }
+    assert!(given <= 6, "a line given twice");
     r.tail_done();
     let cursor = r.cursor();
     let (next, _) = read_once(&ctx, Some(cursor), Some(1), None).await;
     let gap = next.iter().find(|v| v["type"] == "gap");
-    // The evicted bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
-    assert_eq!(gap.expect("no gap")["bytes"], base + 6, "{next:?}");
+    // The dropped bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
+    let whole = 6 + (base - 6).div_ceil(64) * 64;
+    let bytes = gap.expect("no gap")["bytes"].as_u64().unwrap();
+    assert_eq!(given + bytes, whole, "{given} given: {next:?}");
 }
 
-/// P5, P3: a ring that has dropped output, paged back to its start: every line held once, and one gap with
+/// P5, P3: a log that has dropped output, paged back to its start: every line held once, and one gap with
 /// the bytes dropped, the same as a read from the start tells.
 #[tokio::test]
 async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
     for (lines, page) in [(4096u64, 100u64), (4096, 1), (2000, 7)] {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
         let mut job = named_job("m");
-        let ring = Ring::new(
-            64 * 1024,
-            dir.path().join("job"),
-            crate::ring::Layout::PerChunk,
-        );
-        job.output = Output::new(ring).shared();
+        job.retain = 64 * 1024;
+        job.output = Default::default();
         (job.out_base, job.out_end) = (0, 0);
         for i in 0..lines {
-            let at = job.output.try_lock().unwrap().ring.end();
-            job.output
-                .try_lock()
-                .unwrap()
-                .times
-                .record(at, 2_000_000_000 + i * 2_000_000);
-            // 71 bytes, so the ring's first byte is inside a line.
-            job.push(format!("{i:070}\n").as_bytes(), false);
+            // 71 bytes, so the log's first byte is inside a line.
+            let ns = 2_000_000_000 + i * 2_000_000;
+            job.push_at(format!("{i:070}\n").as_bytes(), false, ns);
         }
         assert!(job.out_base > 0);
         locked(&ctx.jobs.map).insert(("s".into(), "j".into()), Arc::new(Mutex::new(job)));
@@ -1472,7 +1489,7 @@ async fn p6_a_line_that_ends_late_is_in_its_range_and_its_page() {
     job.write("later\n", false, 3_000_000_000);
     job.write("done\n", true, 4_000_000_000);
     let early = crate::LogsQuery {
-        until: Some(times::rfc3339(2_500_000_000)),
+        until: Some(stamp::rfc3339(2_500_000_000)),
         ..Default::default()
     };
     let got = ask(&ctx, early).await.entries;
@@ -1537,7 +1554,7 @@ async fn p6_a_followed_range_ends_when_it_has_passed() {
     for ahead in [true, false] {
         let ctx = ctx();
         let dir = tempfile::tempdir().unwrap();
-        let now = times::now_ns();
+        let now = stamp::now_ns();
         let mut job = start(&ctx, 0, 1_000, dir.path());
         job.write("a\n", false, now - 1_000_000_000);
         job.write("open ", true, now - 900_000_000);
@@ -1549,7 +1566,7 @@ async fn p6_a_followed_range_ends_when_it_has_passed() {
         let query = crate::LogsQuery {
             scope: Some("s".into()),
             follow: true,
-            until: Some(times::rfc3339(until)),
+            until: Some(stamp::rfc3339(until)),
             ..Default::default()
         };
         let mut r = open(&ctx, query, false).unwrap();
@@ -1560,8 +1577,8 @@ async fn p6_a_followed_range_ends_when_it_has_passed() {
         });
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!follower.is_finished(), "a line begun in the range is open");
-        job.write("done\n", true, times::now_ns());
-        job.write("late\n", false, times::now_ns());
+        job.write("done\n", true, stamp::now_ns());
+        job.write("late\n", false, stamp::now_ns());
         ctx.jobs.changed.send_modify(|_| {});
         tokio::time::timeout(Duration::from_secs(10), follower)
             .await
@@ -1638,16 +1655,16 @@ async fn p11_interleaved_finished_runs_leave_a_cursor_under_2048() {
     }
 }
 
-// Inside: the reread happens only where the scan reaches the first byte a lapped ring holds, which a job's
+// Inside: the reread happens only where the scan reaches the first byte a lapped log holds, which a job's
 // 8 MiB floor puts at a place a test cannot choose.
 #[tokio::test]
 async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut job = start(&ctx, 0, 1_000, dir.path());
-    let ring = Ring::new(16, dir.path().join("small"), crate::ring::Layout::PerChunk);
-    locked(&job.cell).output = Output::new(ring).shared();
-    // One whole chunk, which the ring drops, and then less than a tail's first step.
+    locked(&job.cell).retain = 16;
+    locked(&job.cell).output = Default::default();
+    // One whole chunk, which the log drops, and then less than a tail's first step.
     let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
     let text = format!("{filler}\nold-ERR\nx1\nx2\nx3\na\nb\nnew-ERR\n");
     job.write(&text, false, 2_000_000_000);
@@ -1693,7 +1710,7 @@ async fn a_line_past_a_loss_with_no_gap_entered_still_tells_it() {
     );
 }
 
-// Inside: a ring that ends before a position already read is a job that started over, which no request reaches.
+// Inside: a log that ends before a position already read is a job that started over, which no request reaches.
 #[tokio::test]
 async fn a_read_that_starts_over_gives_its_gap_before_every_line() {
     let ctx = ctx();
@@ -1721,14 +1738,14 @@ async fn a_read_that_starts_over_gives_its_gap_before_every_line() {
         ..r.srcs[0].bound.key()
     });
     // The output starts over, shorter than what was read, lapped, and timed before the last read.
-    let ring = Ring::new(16, dir.path().join("again"), crate::ring::Layout::PerChunk);
-    locked(&job.cell).output = Output::new(ring).shared();
-    let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
-    job.write(
-        &format!("{filler}\nafter-it-started-over\nand-once-more\n"),
-        false,
-        2_000_000_000,
-    );
+    {
+        let mut j = locked(&job.cell);
+        j.output = Default::default();
+        (j.out_base, j.out_end, j.retain) = (0, 0, 16);
+    }
+    for text in ["dropped\n", "after-it-started-over\nand-once-more\n"] {
+        job.write(text, false, 2_000_000_000);
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
     let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = run(&mut r, false, None, &mut sink).await;
@@ -1785,13 +1802,11 @@ async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
             assert_eq!(map.take(&[(key, cell.clone())]).len(), 1);
             locked(&cell).k.removed = true;
         } else {
-            // What the retention does: the output and its times go, the entry and its offsets stay.
+            // What the retention does: the output goes, the entry and its offsets stay.
             let mut j = locked(&job.cell);
-            let output = j.output.clone();
-            let mut o = output.try_lock().expect("unshared");
-            o.ring.evict_all();
-            o.times.drop_all();
-            j.out_base = o.ring.base;
+            j.out_base = j.out_end;
+            j.tombstoned = true;
+            j.output = Default::default();
         }
         let (next, _) = read_once(&ctx, Some(cursor), None, None).await;
         let gaps: Vec<&Value> = next.iter().filter(|e| e["type"] == "gap").collect();
@@ -1804,32 +1819,25 @@ async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
     }
 }
 
-/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
+/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full logs.
 /// `cargo test --release -p beyond-execd --lib tail_cost -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "a measurement"]
 async fn tail_cost() {
     for (jobs, running) in [(1u64, false), (10, false), (100, false), (100, true)] {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
-        let now = times::now_ns();
+        let now = stamp::now_ns();
         for i in 0..jobs {
             let mut job = named_job(&format!("m{i}"));
             job.name = Some(format!("j{i}"));
-            let ring = Ring::new(
-                8 << 20,
-                dir.path().join(format!("j{i}")),
-                crate::ring::Layout::PerChunk,
-            );
-            job.output = Output::new(ring).shared();
+            job.retain = 8 << 20;
+            job.output = Default::default();
             (job.out_base, job.out_end) = (0, 0);
             let chunk = format!("{}\n", "x".repeat(99)).repeat(640);
             for c in 0..132u64 {
                 // Running jobs write in turns, ended ones one after another.
                 let ns = now + 2_000_000 * if running { c * jobs + i } else { i * 132 + c };
-                let end = job.output.try_lock().unwrap().ring.end();
-                job.output.try_lock().unwrap().times.record(end, ns);
-                job.push(chunk.as_bytes(), false);
+                job.push_at(chunk.as_bytes(), false, ns);
                 job.last_ns = ns; // new
             }
             if !running {
@@ -1893,7 +1901,7 @@ async fn tail_cost() {
         };
         let at = now + 2_000_000 * 120 * if running { jobs } else { 1 };
         let since = crate::LogsQuery {
-            since: Some(times::rfc3339(at)),
+            since: Some(stamp::rfc3339(at)),
             limit: Some(200),
             ..Default::default()
         };
@@ -1970,28 +1978,25 @@ fn an_entry_is_what_serde_writes() {
     }
 }
 
-/// A reader that lets go of everything it loaded after every batch, of a ring that has lapped, gives what one
+/// A reader that lets go of everything it loaded after every batch, of a log that has lapped, gives what one
 /// that never does gives: nothing lost, repeated or told twice.
 #[tokio::test]
 async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     for j in 0..3u64 {
         let mut job = named_job(&format!("m{j}"));
         job.name = Some(format!("j{j}"));
-        let ring = Ring::new(
-            128 * 1024,
-            dir.path().join(format!("j{j}")),
-            crate::ring::Layout::PerChunk,
-        );
-        job.output = Output::new(ring).shared();
+        job.retain = 128 * 1024;
+        job.output = Default::default();
         (job.out_base, job.out_end) = (0, 0);
         for i in 0..4096u64 {
-            let at = job.output.try_lock().unwrap().ring.end();
             let ns = 2_000_000_000 + (i * 3 + j) * 2_000_000;
-            job.output.try_lock().unwrap().times.record(at, ns);
             // Some on stderr for one job; the others' stderr skips to the end.
-            job.push(format!("{j}-{i:068}\n").as_bytes(), j == 0 && i % 7 == 0);
+            job.push_at(
+                format!("{j}-{i:068}\n").as_bytes(),
+                j == 0 && i % 7 == 0,
+                ns,
+            );
         }
         assert!(job.out_base > 0);
         locked(&ctx.jobs.map).insert(("s".into(), format!("j{j}")), Arc::new(Mutex::new(job)));
@@ -2041,23 +2046,19 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
 }
 
 /// No byte is skipped without a gap (#885's promise), whatever is let go of and loaded again: a writer laps the
-/// ring while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
+/// log while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
 /// Each line begins where the last ended, or a gap counts at least what lies between; none comes twice.
 #[tokio::test]
 async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     // Enough reads that each takes the least piece.
+    let _alone = CROWD.write().await;
     let _crowd: Vec<_> = (0..1000).map(|_| super::turn::Live::new()).collect();
     let (mut gaps, mut overstated) = (0, 0);
     for seed in 1..=60u64 {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
         let mut job = named_job("m");
-        let ring = Ring::new(
-            192 * 1024,
-            dir.path().join("job"),
-            crate::ring::Layout::PerChunk,
-        );
-        job.output = Output::new(ring).shared();
+        job.retain = 192 * 1024;
+        job.output = Default::default();
         (job.out_base, job.out_end) = (0, 0);
         let cell: JobCell = Arc::new(Mutex::new(job));
         locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
@@ -2072,10 +2073,12 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
                     _ => 1 + rng.below(200),
                 };
                 let mut j = locked(&cell);
-                let at = j.output.try_lock().unwrap().ring.end();
                 ns += 2_000_000;
-                j.output.try_lock().unwrap().times.record(at, ns);
-                j.push(format!("{}\n", "x".repeat(len as usize)).as_bytes(), false);
+                j.push_at(
+                    format!("{}\n", "x".repeat(len as usize)).as_bytes(),
+                    false,
+                    ns,
+                );
             }
         };
         write(&mut rng, 400);
@@ -2144,31 +2147,21 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     assert!(gaps > 100, "the ring was not lapped: {gaps}");
 }
 
-/// A cursor inside a long line whose start the ring has since dropped: the line cannot be judged, so what is left
+/// A cursor inside a long line whose start the log has since dropped: the line cannot be judged, so what is left
 /// of it is given, and it is not counted as too long to search.
 #[tokio::test]
 async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     let mut job = named_job("m");
-    let ring = Ring::new(
-        256 * 1024,
-        dir.path().join("job"),
-        crate::ring::Layout::PerChunk,
-    );
-    job.output = Output::new(ring).shared();
+    job.retain = 256 * 1024;
+    job.output = Default::default();
     (job.out_base, job.out_end) = (0, 0);
     let cell: JobCell = Arc::new(Mutex::new(job));
     locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
     let push = |text: String| {
         let mut j = locked(&cell);
-        let at = j.output.try_lock().unwrap().ring.end();
-        j.output
-            .try_lock()
-            .unwrap()
-            .times
-            .record(at, 2_000_000_000 + at * 2_000_000);
-        j.push(text.as_bytes(), false);
+        let ns = 2_000_000_000 + j.out_end * 2_000_000;
+        j.push_at(text.as_bytes(), false, ns);
     };
     let long = 200_000u64;
     push(format!("{}\n", "x".repeat(long as usize)));
@@ -2264,6 +2257,234 @@ fn a_tail_never_counts_an_entry_short() {
     }
 }
 
+/// A line of 58 bytes that says its number.
+fn numbered(i: u64) -> String {
+    format!("{i:08}{}\n", "y".repeat(50))
+}
+
+/// A follower over a job of the given retention, to be driven a round at a time.
+struct Following {
+    ctx: Arc<Ctx>,
+    cell: JobCell,
+    r: Reader,
+    out: Stream,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+}
+
+fn following(retain: usize, query: crate::LogsQuery, write: impl FnOnce(&mut Job)) -> Following {
+    let ctx = ctx();
+    let mut job = named_job("m");
+    job.retain = retain;
+    job.output = Default::default();
+    (job.out_base, job.out_end) = (0, 0);
+    write(&mut job);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let r = open(&ctx, query, false).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    Following {
+        ctx,
+        cell,
+        r,
+        out,
+        rx,
+    }
+}
+
+impl Following {
+    /// Rounds until everything read is delivered; panics on a reader that does not get there.
+    async fn drain(&mut self) -> Vec<Value> {
+        let mut got = Vec::new();
+        // As a follower woken by a write: every run is asked again.
+        self.r.queue();
+        for _ in 0..10_000 {
+            let round = self.r.round(&mut self.out).await;
+            if self.out.held() > 0 {
+                let _ = self.out.hand(false).await;
+                let frames = self.rx.recv().await.unwrap();
+                let lines = frames.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+                got.extend(lines.map(|l| serde_json::from_slice::<Value>(l).unwrap()));
+            }
+            if matches!(round, Round::Drained) {
+                return got;
+            }
+        }
+        panic!("never drained");
+    }
+}
+
+/// The text of each line given, of one stream or both.
+fn texts<'a>(got: &'a [Value], stream: Option<&str>) -> Vec<&'a str> {
+    got.iter()
+        .filter(|e| e["type"] == "line" && stream.is_none_or(|s| e["stream"] == s))
+        .map(|e| e["line"].as_str().unwrap())
+        .collect()
+}
+
+fn whole(line: &str) -> bool {
+    line.len() == 58 && line[..8].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A job that writes several times its retention between any two reads: every read gives a gap and whole lines,
+/// whether or not the job's numbers have caught up with what its log dropped.
+#[tokio::test]
+async fn a_follower_that_is_outwritten_moves_on_every_time() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(numbered(0).as_bytes(), false);
+    });
+    f.drain().await;
+    let mut n = 1;
+    for turn in 0..20 {
+        let flood = |job: &mut Job, n: &mut u64, seen: bool| {
+            for _ in 0..1000 {
+                let line = numbered(*n);
+                match seen {
+                    true => job.push(line.as_bytes(), false),
+                    false => job.keep(line.as_bytes(), false, 2_000_000_000 + *n),
+                }
+                *n += 1;
+            }
+        };
+        if turn % 2 == 1 {
+            // All the job's numbers know of is gone, and they do not yet say what there is instead.
+            flood(&mut locked(&f.cell), &mut n, false);
+            let early = f.drain().await;
+            assert!(texts(&early, None).iter().all(|l| whole(l)), "{early:?}");
+        }
+        flood(&mut locked(&f.cell), &mut n, true);
+        let got = f.drain().await;
+        let lines = texts(&got, None);
+        assert!(
+            got.iter().any(|e| e["type"] == "gap"),
+            "turn {turn}: no gap"
+        );
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| whole(l)),
+            "turn {turn}: {lines:?}"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&numbered(n - 1).trim_end()),
+            "turn {turn}"
+        );
+    }
+}
+
+/// A stream inside a line when the log drops its start stays silent for as long as it likes: what it writes of
+/// that line later is never a line.
+#[tokio::test]
+async fn the_rest_of_a_dropped_line_written_later_is_not_a_line() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(b"a line begun", true);
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    f.drain().await;
+    locked(&f.cell).push(b" and ended\nafter\n", true);
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// `since`, where one stream has written nothing from there back to where the log begins and is inside a line.
+#[tokio::test]
+async fn since_never_gives_the_rest_of_a_dropped_line() {
+    // Ahead of the log's own start, so that the times written are the times kept.
+    let later = stamp::now_ns() + 3_600_000_000_000;
+    let since = later + 1_000_000;
+    let query = crate::LogsQuery {
+        since: Some(crate::stamp::rfc3339(since)),
+        ..Default::default()
+    };
+    let mut f = following(16 * 1024, query, |job| {
+        job.push_at(b"a line begun", true, later);
+        for i in 0..1000 {
+            job.push_at(numbered(i).as_bytes(), false, later);
+        }
+        job.push_at(b" and ended\nafter\n", true, since + 1_000);
+    });
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// A tail whose log drops what it was about to scan, before the job's numbers say so: the newest lines asked for,
+/// whole, and no more.
+#[tokio::test]
+async fn a_tail_outrun_by_retention_still_gives_only_what_was_asked() {
+    let query = crate::LogsQuery {
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut f = following(6 * 1024, query, |job| {
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    for i in 1000..1030 {
+        locked(&f.cell).keep(numbered(i).as_bytes(), false, stamp::now_ns());
+    }
+    f.r.find_tail(5).await;
+    f.r.tail = None;
+    let got = f.drain().await;
+    let want: Vec<String> = (995..1000)
+        .map(|i| numbered(i).trim_end().to_owned())
+        .collect();
+    assert_eq!(texts(&got, None), want);
+}
+
+/// LG12: a tail whose job wrote past everything it was about to scan, before the job's numbers say so, looks
+/// again and gives the newest lines there are: never an empty tail while there is output.
+#[tokio::test]
+async fn a_tail_whose_scan_was_all_dropped_gives_the_newest_lines() {
+    let query = crate::LogsQuery {
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut f = following(6 * 1024, query, |job| {
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    // Far more than the log keeps: nothing below the published end is left.
+    for i in 1000..2000 {
+        locked(&f.cell).keep(numbered(i).as_bytes(), false, stamp::now_ns());
+    }
+    f.r.find_tail(5).await;
+    f.r.tail = None;
+    let got = f.drain().await;
+    let want: Vec<String> = (1995..2000)
+        .map(|i| numbered(i).trim_end().to_owned())
+        .collect();
+    assert_eq!(texts(&got, None), want);
+}
+
+/// LG5, LG38: a follower that lost a stream inside a line still being written, and resumes from its cursor with
+/// none of that line held, gives the rest of it, written later, as no line.
+#[tokio::test]
+async fn a_cut_line_written_on_after_a_follower_resumed_is_not_given() {
+    let query = crate::LogsQuery::default();
+    let mut f = following(16 * 1024, query.clone(), |_| {});
+    let ctx = f.ctx.clone();
+    let first = ask(&ctx, query).await;
+    {
+        let mut j = locked(&f.cell);
+        j.push(b"a line begun", false);
+        for i in 0..1000 {
+            j.push(numbered(i).as_bytes(), true);
+        }
+    }
+    let next = |cursor| crate::LogsQuery {
+        cursor,
+        ..Default::default()
+    };
+    let lapped = ask(&ctx, next(first.cursor)).await;
+    locked(&f.cell).push(b" and ended\nafter\n", false);
+    let got = ask(&ctx, next(lapped.cursor)).await.entries;
+    assert_eq!(texts(&got, Some("stdout")), ["after"]);
+    f.drain().await;
+}
+
 /// LG25: a stream with no byte between the ring's first and the place a time is sought to, and whose first byte
 /// held is inside a line, gives that line's end as no line: neither to a `since` read nor to a run read on by the
 /// mark. The other stream's writes are all the index has there, as when one pipe is read far behind the other.
@@ -2284,35 +2505,43 @@ async fn a_stream_silent_up_to_the_sought_place_gives_no_end_of_a_cut_line() {
         write(&mut j, &line(i), false);
     }
     write(&mut j, &line(655)[..36], false);
-    // Stderr alone from the chunk's end on; the time sought is that of one of its lines.
-    let mut mark = 0;
-    for i in 0..100 {
+    let cut_end = locked(&j.cell).out_end;
+    // Stderr alone from there on; the time sought is that of one of its lines.
+    let (mut mark, mut sought) = (0, 0);
+    for i in 0..1000 {
+        if i == 700 {
+            sought = locked(&j.cell).out_end;
+        }
         let at = write(&mut j, &line(i), true);
-        if i == 50 {
+        if i == 700 {
             mark = at;
         }
     }
     write(&mut j, &line(655)[36..], false);
     let mut i = 0;
-    while locked(&j.cell).out_base == 0 {
+    while locked(&j.cell).out_base < cut_end {
         write(&mut j, &line(656 + i), false);
         i += 1;
     }
     let end_ns = write(&mut j, "last\n", false);
     j.end(end_ns + 1);
-    assert_eq!(locked(&j.cell).out_base, 64 << 10);
+    let base = locked(&j.cell).out_base;
+    assert!(
+        base < sought,
+        "the place sought was dropped: {base} of {sought}"
+    );
     let want = |from: u64| {
         let mut want: Vec<_> = j
             .lines
             .iter()
-            .filter(|l| l.0 >= from && l.1 >= 64 << 10)
+            .filter(|l| l.0 >= from && l.1 >= base)
             .map(|l| (0, l.2, l.1, l.3.clone()))
             .collect();
         want.sort_unstable();
         want
     };
     let since = crate::LogsQuery {
-        since: Some(times::rfc3339(mark)),
+        since: Some(stamp::rfc3339(mark)),
         ..Default::default()
     };
     let got = ask(&ctx, since).await.entries;
@@ -2343,8 +2572,9 @@ async fn a_cut_line_written_on_after_a_follower_caught_up_is_not_given() {
         write(&mut j, &line(i), false);
     }
     write(&mut j, &line(655)[..36], false);
+    let cut_end = locked(&j.cell).out_end;
     let mut i = 0;
-    while locked(&j.cell).out_base == 0 {
+    while locked(&j.cell).out_base < cut_end {
         write(&mut j, &line(i), true);
         i += 1;
     }
@@ -2422,7 +2652,7 @@ async fn p1_no_read_of_a_lapped_run_gives_part_of_a_line() {
             }
             if rng.below(3) == 0 {
                 let since = crate::LogsQuery {
-                    since: Some(times::rfc3339(
+                    since: Some(stamp::rfc3339(
                         times[rng.below(times.len() as u64) as usize],
                     )),
                     ..Default::default()
@@ -2519,6 +2749,7 @@ async fn a_search_stopped_after_a_run_is_let_go_of_loses_no_line() {
 /// nowhere else.
 #[tokio::test]
 async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
+    let _shared = CROWD.read().await;
     let mut over = Vec::new();
     for runs in [1u64, 64] {
         let ctx = ctx();
@@ -2529,15 +2760,10 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
         let cursor = ask(&ctx, crate::LogsQuery::default()).await.cursor;
         let piece = format!("{}\n", "x".repeat(99)).repeat(640);
         for (i, j) in jobs.iter().enumerate() {
-            let mut job = locked(&j.cell);
-            let output = job.output.clone();
-            let mut o = output.try_lock().expect("unshared");
             for n in 0..(1 << 20) / piece.len() as u64 {
-                let at = o.ring.end();
-                o.times.record(at, 2_000_000_000 + n * 2_000_000 + i as u64);
-                o.ring.push(piece.as_bytes(), false);
+                let ns = 2_000_000_000 + n * 2_000_000 + i as u64;
+                locked(&j.cell).push_at(piece.as_bytes(), false, ns);
             }
-            (job.out_base, job.out_end, job.last_ns) = (o.ring.base, o.end(), o.times.last());
         }
         let query = crate::LogsQuery {
             scope: Some("s".into()),
@@ -2555,4 +2781,26 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
         over.extend((read > runs * (256 << 10)).then_some((runs, read)));
     }
     assert!(over.is_empty(), "runs and bytes read: {over:?}");
+}
+
+/// A forward read's full chunk ends where a record does, which may be past what it was to stop at: nothing from
+/// there on is given, so a tail's one batch holds no line past the end it was found by.
+#[tokio::test]
+async fn a_read_on_to_a_stop_inside_a_record_gives_nothing_past_it() {
+    use super::source::CHUNK;
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    // A short write, then one that nearly fills a read: the second is read whole after the first.
+    job.write(&format!("{}\n", "x".repeat(999)), false, 2_000_000_000);
+    job.write(
+        &format!("{}\n", "x".repeat(CHUNK - 100)),
+        false,
+        2_000_000_001,
+    );
+    let out = locked(&job.cell).output.clone();
+    let out = out.lock_owned().await;
+    let src = Src::new(job.cell.clone(), job.born, "s".into(), "j0".into(), 1);
+    let (_, window) = src.read_on(out, 0, CHUNK, CHUNK as u64).await.unwrap();
+    assert_eq!((window.from, window.data.len()), (0, CHUNK));
 }

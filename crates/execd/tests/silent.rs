@@ -114,48 +114,31 @@ impl Faulted {
     }
 }
 
-/// Output that could not be read by the job's end is a gap to every reader, and the log names the job.
-async fn lost_output_is_a_gap(fault: impl Fn(&Points)) {
+/// A job whose log cannot be read at its end is told with the end its keeper says, never a shorter one: reads
+/// are refused until the log can be read, and then every byte comes.
+#[tokio::test]
+async fn a_log_that_cannot_be_read_at_the_end_is_refused_and_is_logged() {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "true").await;
-    fault(&f.points);
+    f.points.fail("log.read", nix::libc::EIO);
     f.open();
     ended(e, "j").await;
-    assert_eq!(
-        read(e, "j", 0).await,
-        (6, 6, Vec::new()),
-        "a complete answer"
-    );
-    assert_eq!(row(e, "j").await["outputEnd"], 6);
-    let a = post(
-        addr(e),
-        &[],
-        &json!({"command":"true","job":{"op":"attach","scope":"s","id":"j","offset":0}}),
-    )
-    .await;
-    let frames = a.frames();
-    assert!(frames.iter().any(|f| f["gap"] == 6), "{frames:?}");
+    let body =
+        json!({"command":"true","job":{"op":"read","scope":"s","id":"j","offset":0,"max":100}});
+    assert_eq!(post(addr(e), &[], &body).await.status, 500);
     assert!(e.log().contains(&mark), "not logged: {}", e.log());
-}
-
-/// Red under `mut_read_error_is_eof`.
-#[tokio::test]
-async fn a_spool_that_cannot_be_read_at_the_end_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.fail("spool.read", nix::libc::EIO)).await;
+    f.points.clear();
+    assert_eq!(read(e, "j", 0).await, (0, 6, b"hello\n".to_vec()));
+    assert_eq!(row(e, "j").await["outputEnd"], 6);
 }
 
 #[tokio::test]
-async fn a_tail_batch_that_panics_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.panic("spool.read")).await;
-}
-
-#[tokio::test]
-async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
+async fn a_log_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "exec sleep 300").await;
-    f.points.fail("spool.read", nix::libc::EIO);
+    f.points.fail("log.read", nix::libc::EIO);
     f.open();
     until("the failure in the log", async || {
         e.log()
@@ -272,9 +255,9 @@ fn spool(jobs: &Path, mark: &str) -> PathBuf {
         .expect("the job's spool")
 }
 
-/// A recovered job whose spool cannot be opened is not a job that printed nothing.
+/// A recovered job whose spool is not there is not a job that printed nothing.
 #[tokio::test]
-async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
+async fn a_spool_that_is_gone_after_a_restart_is_a_gap() {
     let state = tempfile::tempdir().unwrap();
     let jobs = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
@@ -290,9 +273,7 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
     ended(&first, "j").await;
     first.child.kill().unwrap();
     first.child.wait().unwrap();
-    let out = spool(jobs.path(), &mark).join("out");
-    std::fs::remove_file(&out).unwrap();
-    std::fs::create_dir(&out).unwrap();
+    std::fs::remove_dir_all(spool(jobs.path(), &mark)).unwrap();
     let mut second = Execd::start(&settings, &[]);
     let (offset, end, data) = read(&second, "j", 0).await;
     assert!(

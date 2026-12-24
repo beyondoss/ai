@@ -173,6 +173,48 @@ async fn put_archive_on_a_full_disk_is_507_and_leaves_no_stage() {
     assert_eq!(disk.names(), Vec::<String>::new(), "no stage is left");
 }
 
+/// GNU `tar` words a member the disk took part of as `Wrote only N of M bytes`.
+#[tokio::test]
+async fn put_archive_that_fills_the_disk_part_way_is_507_and_leaves_no_stage() {
+    let disk = Disk::mount(1024, 1024);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let t = disk.path().join("out");
+    let a = r
+        .call("PUT", &archive(&t), &[], &tar_of_file("big.bin", 2 << 20))
+        .await;
+    assert_error(&a, 507, "disk_full");
+    assert!(!t.exists());
+    assert_eq!(disk.names(), Vec::<String>::new(), "no stage is left");
+}
+
+#[tokio::test]
+async fn write_and_delete_on_a_read_only_disk_say_read_only() {
+    let disk = Disk::mount(256, 1024);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let old = disk.path().join("old");
+    std::fs::write(&old, b"before").unwrap();
+    disk.read_only();
+    for (method, target) in [
+        ("PUT", old.clone()),
+        ("PUT", disk.path().join("new")),
+        ("PUT", disk.path().join("a/b/new")),
+        ("DELETE", old.clone()),
+    ] {
+        let a = r.call(method, &files(&target), &[], b"x").await;
+        assert_error(&a, 403, "permission_denied");
+        assert_eq!(
+            a.json()["error"]["message"],
+            "read-only file system",
+            "{method} {}",
+            target.display()
+        );
+    }
+    assert_eq!(std::fs::read(&old).unwrap(), b"before");
+    assert_eq!(disk.names(), ["old"]);
+}
+
 /// The stage goes beside the target, here above the mount: the refusal has to be the target's.
 #[tokio::test]
 async fn put_archive_to_a_read_only_disk_says_read_only() {

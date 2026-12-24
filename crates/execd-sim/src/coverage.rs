@@ -144,7 +144,7 @@ impl Coverage {
 
 pub(crate) fn outside_of(fault: &Fault) -> Outside {
     match fault {
-        Fault::KillExecd => Outside::KillExecd,
+        Fault::KillExecd | Fault::DamageLedger => Outside::KillExecd,
         Fault::RestartExecd => Outside::RestartExecd,
         Fault::PauseExecd { .. } => Outside::PauseExecd,
         Fault::PowerLoss | Fault::PowerCut { .. } => Outside::PowerLoss,

@@ -149,6 +149,10 @@ impl World {
                 let pty = rng.one_in(4);
                 b.start_op(&new, kind == K::StartKeyed, pty)
             }
+            K::StartOverflow => {
+                let new = b.run();
+                b.overflow_op(&new)
+            }
             K::Stop | K::StopRemove => Op::Stop {
                 run: run(rng),
                 remove: kind == K::StopRemove,
@@ -192,6 +196,10 @@ impl World {
             K::Logs => Op::Logs {
                 tail: rng.one_in(2).then(|| 1 + rng.below(20) as u32),
                 query: None,
+                from: None,
+                limit: None,
+                before: None,
+                follow_ms: None,
             },
             K::Write => {
                 let path = path(rng);
@@ -291,6 +299,7 @@ fn twins(b: &mut Build, rng: &mut Rng) {
             run,
             key: Some("k-twin".into()),
             pty: false,
+            overflow: false,
         };
         starts.push(b.call_in(scope, client, Vec::new(), start));
         lists.push((client + 2, scope));

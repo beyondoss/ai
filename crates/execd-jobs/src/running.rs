@@ -1,5 +1,5 @@
 //! The one total for the output kept of all running jobs (P23): whether a start's claim fits, what each job
-//! may keep when the jobs together want more than the total, and the retention its ring is then given.
+//! may keep when the jobs together want more than the total, and the retention its log is then given.
 //!
 //! A job **wants** the server's retention (`default`), or what its start asked for. The **level** is the most
 //! any job may keep: max-min fair, so the largest want loses first and no job that wants less than an even
@@ -170,22 +170,19 @@ pub fn claim(want: u64, default: u64, others: u64, total: u64) -> (r: Claim)
     }
 }
 
-/// The retention a running job's ring is given: what it wants while the level allows it (the ring then keeps at
-/// least that, and under a `chunk` more), else so much that the ring keeps no more than the level (nothing but
-/// its unfinished chunk, when the level is under a chunk). See `execd_ring::evict`.
-pub fn ring_retain(want: u64, level: u64, chunk: u64) -> (r: u64)
-    requires
-        chunk > 0,
+/// The text a running job's writer is told to keep: what it wants while the level allows it, else the level. The
+/// writer keeps at least what it is told (`execd_log::retire`, L1), so no job keeps less than its share; it keeps
+/// under a segment more, so the disk may pass the total by under a segment a job.
+pub fn level_retain(want: u64, level: u64) -> (r: u64)
     ensures
-        level >= want ==> r == want,
-        level < want ==> r as int == if level + 1 >= chunk { level + 1 - chunk } else { 0 },
+        r == if level >= want { want } else { level },
 {
     if level >= want {
         want
-    } else if level >= chunk - 1 {
-        level - (chunk - 1)
+    } else if cfg!(feature = "mut_level_below_share") {
+        level / 2
     } else {
-        0
+        level
     }
 }
 
@@ -235,10 +232,11 @@ mod tests {
         assert_eq!(claim(1000, 8, 1000, 0), Claim::Fits);
     }
 
+    /// `mut_level_below_share`: a job over the level is told the level, so it keeps at least its share.
     #[test]
-    fn a_shrunk_job_keeps_no_more_than_the_level() {
-        assert_eq!(ring_retain(8, 8, 4), 8);
-        assert_eq!(ring_retain(80, 10, 4), 7);
-        assert_eq!(ring_retain(80, 2, 4), 0);
+    fn a_shrunk_job_is_told_no_less_than_the_level() {
+        assert_eq!(level_retain(8, 8), 8);
+        assert_eq!(level_retain(80, 10), 10);
+        assert_eq!(level_retain(80, 2), 2);
     }
 }

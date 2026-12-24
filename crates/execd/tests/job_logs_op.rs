@@ -546,11 +546,7 @@ async fn a_line_at_the_ring_edge_is_served_and_the_gap_counts_only_what_was_evic
     let gaps = kinds(&g.events, "gap");
     assert_eq!(gaps.len(), 1, "{:?}", g.events);
     let first = gaps[0]["bytes"].as_u64().unwrap();
-    assert_eq!(
-        first % 65_536,
-        0,
-        "the first line served is at the ring's edge"
-    );
+    assert_eq!(first % 64, 0, "the first line served is whole");
     exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
 }
 
@@ -573,11 +569,7 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
         let gaps = kinds(&g.events, "gap");
         assert_eq!(gaps.len(), 1, "{when}: {:?}", g.events);
         let first = gaps[0]["bytes"].as_u64().unwrap();
-        assert_eq!(
-            first % 65_536,
-            0,
-            "{when}: the first line served is at the ring's edge"
-        );
+        assert_eq!(first % 64, 0, "{when}: the first line served is whole");
         exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
         first
     };

@@ -50,7 +50,8 @@ impl Plan {
                 Act::Inject { step, .. }
                 | Act::Release { step, .. }
                 | Act::Job { step, .. }
-                | Act::Finish { step } => ids.contains(step),
+                | Act::Finish { step }
+                | Act::Say { step } => ids.contains(step),
                 _ => false,
             };
             if orphan {
@@ -113,11 +114,13 @@ fn simpler_acts(act: &Act) -> Vec<Act> {
                     run,
                     key,
                     pty: true,
+                    overflow,
                 } => ops.push(Op::Start {
                     job,
                     run,
                     key,
                     pty: false,
+                    overflow,
                 }),
                 Op::Exec { run, stream: true } => ops.push(Op::Exec { run, stream: false }),
                 Op::Write {

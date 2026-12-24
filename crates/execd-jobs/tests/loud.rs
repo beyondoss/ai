@@ -1,7 +1,7 @@
 //! The kernels behind execd's loud failures, called as execd calls them (TR4 to TR6, RT6, NL1, NL2).
 
 use execd_jobs::retire::Clock;
-use execd_jobs::tail::{READ_TRIES, RECLAIM_ROOM, lost_bytes, read_gives_up, reclaim_now};
+use execd_jobs::tail::{READ_TRIES, lost_bytes, read_gives_up};
 use execd_jobs::{Notify, notify_lost_after, notify_record};
 
 #[test]
@@ -20,18 +20,6 @@ fn a_loss_is_what_the_file_holds_past_the_offset_and_never_nothing_unknown() {
     assert_eq!(lost_bytes(Some(10), 4), 6);
     assert_eq!(lost_bytes(Some(4), 4), 0);
     assert_eq!(lost_bytes(None, 4), 1);
-}
-
-#[test]
-fn a_nearly_full_disk_puts_nothing_off() {
-    assert!(reclaim_now(false, None));
-    assert!(reclaim_now(false, Some(RECLAIM_ROOM - 1)));
-    assert!(!reclaim_now(false, Some(RECLAIM_ROOM)));
-}
-
-#[test]
-fn a_batchs_end_returns_what_it_read() {
-    assert!(reclaim_now(true, Some(u64::MAX)));
 }
 
 #[test]

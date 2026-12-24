@@ -724,13 +724,136 @@ async fn an_end_found_with_a_lost_keeper_is_told_only_with_the_loss() {
         assert!(Instant::now() < deadline, "the job never ended");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let points = Points::new();
-    points.hold("spool.read");
-    let second = Execd::start(&settings, &[points.env()]);
+    let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    points.reached("spool.read", 1).await;
-    assert_ne!(row(a2, "w").await["state"], "ended");
-    points.release("spool.read");
     ended(a2, "w").await;
     assert!(lost(a2, "w").await);
+}
+
+/// The keeper's verdict on a really full disk is a name, which takes no block: where the output ended, so
+/// that a reader of the log gives the kept bytes and then a gap of exactly the rest.
+#[tokio::test]
+async fn a_lost_end_on_a_full_disk_is_told_to_the_byte() {
+    use execd::log::read::{Item, Reader};
+    let disk = Disk::mount(8 * 1024);
+    let flags = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let go = flags.path().join("go");
+    let execd = Execd::start(
+        &[
+            ("EXECD_JOBS_DIR", disk.0.path().to_str().unwrap()),
+            ("EXECD_STATE_DIR", state.path().to_str().unwrap()),
+        ],
+        &[],
+    );
+    let a = SocketAddr::V4(execd.addr);
+    let script = format!(
+        "head -c 1000 /dev/zero | tr '\\0' a; {}; head -c 30000 /dev/zero | tr '\\0' b",
+        wait_for(&go)
+    );
+    start(a, "f", &script).await;
+    // The first bytes are in the log before the disk is filled.
+    let segment = || find(disk.0.path(), "seg.0000000000000000");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while segment().is_none_or(|p| std::fs::metadata(p).unwrap().len() < 1000) {
+        assert!(Instant::now() < deadline, "nothing was written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _fill = disk.fill();
+    std::fs::write(&go, b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let name = format!("lost.{:016x}", 31_000);
+    let verdict = loop {
+        if let Some(found) = find(disk.0.path(), &name) {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "no verdict {name}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let log_dir = verdict.parent().unwrap().join("log");
+    let mut reader = Reader::new();
+    let mut log = reader.open(&log_dir, || Ok(Some(31_000))).unwrap();
+    let mut read = log.read(0);
+    let (mut kept, mut gaps) = (Vec::new(), Vec::new());
+    while let Some(item) = read.next().unwrap() {
+        match item {
+            Item::Data { bytes, .. } => kept.extend_from_slice(bytes),
+            Item::Gap { from, to } => gaps.push((from, to)),
+        }
+    }
+    assert_eq!((kept, gaps), (vec![b'a'; 1000], vec![(1000, 31_000)]));
+}
+
+/// The first entry named `name` under `dir`.
+fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        if e.file_name() == name {
+            return Some(e.path());
+        }
+        e.file_type()
+            .ok()?
+            .is_dir()
+            .then(|| find(&e.path(), name))?
+    })
+}
+
+/// A gathered pipe is read again about 200 us later, not a millisecond: what `epoll_wait` rounds a wait up to.
+/// Each record is one read, and says when. The limit is generous: the median gap of a flood of small writes is
+/// some 200 us with the keeper's timer, and over 1 ms without.
+#[tokio::test]
+async fn a_gathered_pipe_is_read_again_within_a_fraction_of_a_millisecond() {
+    use execd::log::read::{Item, Reader};
+    let jobs = tempfile::tempdir().unwrap();
+    let execd = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let script = "i=0; while [ $i -lt 30000 ]; do echo a line of output; i=$((i+1)); done";
+    start(a, "g", script).await;
+    ended(a, "g").await;
+    let log_dir = find(jobs.path(), "log").expect("a log");
+    let mut reader = Reader::new();
+    let mut log = reader.open(&log_dir, || Ok(None)).unwrap();
+    let mut read = log.read(0);
+    let mut times = Vec::new();
+    while let Some(item) = read.next().unwrap() {
+        if let Item::Data { time, .. } = item {
+            times.push(time);
+        }
+    }
+    let mut gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 50, "{} reads", times.len());
+    gaps.sort_unstable();
+    let median = gaps[gaps.len() / 2];
+    assert!(median < 700, "reads {median} us apart");
+}
+
+/// The order of stdout and stderr, over 200 runs each. A write the keeper read before the program wrote to the
+/// other stream keeps its place: so, with 10 ms between them (far more than the keeper takes to wake on a loaded
+/// host), the order is the program's. Writes that reach both pipes between two of the keeper's reads have no
+/// order it can know: the pipe written first is read first and whole. So with a few hundred microseconds or
+/// nothing between, the second stdout write may join the first, ahead of the stderr one, and that is all: each
+/// stream is in order, and what was written first is first.
+#[tokio::test]
+async fn stdout_and_stderr_keep_their_order_wherever_the_pipes_can_tell_it() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    for (name, gap) in [
+        ("apart", "sleep 0.01;"),
+        ("close", "sleep 0.0003;"),
+        ("none", ""),
+    ] {
+        let script = format!("printf AAA; {gap} printf BBB >&2; {gap} printf CCC");
+        let mut joined = 0;
+        for run in 0..200 {
+            let id = format!("{name}{run}");
+            start(a, &id, &script).await;
+            ended(a, &id).await;
+            let got = output(a, &id).await;
+            if got == b"AAACCCBBB" && name != "apart" {
+                joined += 1;
+            } else {
+                assert_eq!(got, b"AAABBBCCC", "{name}, run {run}");
+            }
+        }
+        println!("{name}: {joined} of 200 runs read the two stdout writes together");
+    }
 }

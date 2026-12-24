@@ -19,7 +19,7 @@
       "id": 2,
       "after": [],
       "act": {
-        "inject": { "step": 1, "point": "spool.read", "fault": "fail_stays" }
+        "inject": { "step": 1, "point": "log.read", "fault": "fail_stays" }
       }
     },
     { "id": 3, "after": [{ "done": 1 }], "act": { "finish": { "step": 1 } } },

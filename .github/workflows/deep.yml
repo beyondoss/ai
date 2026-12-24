@@ -208,7 +208,7 @@ jobs:
           path: crates/gateway/fuzz/artifacts/${{ matrix.target }}/
           if-no-files-found: ignore
   # Coverage-guided fuzzing of execd's request parser (envelope, job operations, `notify`, stdin and
-  # the frames it feeds) and of the job output ring against a plain buffer, four minutes per target.
+  # the frames it feeds), four minutes.
   # Same pinned nightly and crash handling as the gateway targets above.
   fuzz-execd:
     name: fuzz execd (${{ matrix.target }})
@@ -218,7 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request, ring]
+        target: [request]
     env:
       FUZZ_NIGHTLY: nightly-2026-04-01
     steps:

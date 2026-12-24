@@ -415,7 +415,10 @@ fn seed(state: &Path, n: usize, at: u64) {
     let rows: Vec<Value> = (0..n).map(|i| ended_row(i, at)).collect();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 2, "table": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(
+            &json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": rows }),
+        )
+        .unwrap(),
     )
     .unwrap();
 }
@@ -475,7 +478,10 @@ async fn a_restart_keeps_the_tables_order() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 2, "table": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(
+            &json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": rows }),
+        )
+        .unwrap(),
     )
     .unwrap();
     let mut e = Execd::start(&settings(&state, &jobs, None), &[]);
@@ -591,7 +597,10 @@ async fn a_restart_does_not_scan_the_proc_table_once_per_ended_row() {
     let rows: Vec<Value> = (0..N).map(|i| ended_row(i, at)).collect();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 2, "table": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(
+            &json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": rows }),
+        )
+        .unwrap(),
     )
     .unwrap();
 
@@ -614,4 +623,52 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+/// A table that does not parse is set aside, not believed and not thrown away: execd starts with no jobs and
+/// deletes no job's output. The next start, on the ledger this one wrote, sweeps what it does not name.
+#[tokio::test]
+async fn a_ledger_that_does_not_parse_is_set_aside_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let jobs = root.path().join("jobs");
+    std::fs::create_dir(&jobs).unwrap();
+    let env = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    let logs = || -> usize {
+        std::fs::read_dir(&jobs)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .filter(|spool| spool.path().join("log").is_dir())
+            .count()
+    };
+    let mut execd = Execd::start(&env, &[]);
+    start(addr(&execd), "j", "echo kept").await;
+    until_state(addr(&execd), "j", "ended").await;
+    execd.child.kill().unwrap();
+    execd.child.wait().unwrap();
+    std::fs::write(
+        ledger.join("execd-jobs.json"),
+        format!("{{\"version\":{},\"jobs\":[{{", execd::__ledger::VERSION),
+    )
+    .unwrap();
+
+    let mut execd = Execd::start(&env, &[]);
+    let listed = op(addr(&execd), json!({ "op": "list", "scope": "s" })).await;
+    assert_eq!(listed["jobs"], json!([]), "{}", execd.log());
+    assert!(
+        ledger.join("execd-jobs.json.unreadable").is_file(),
+        "{}",
+        execd.log()
+    );
+    assert!(execd.log().contains("does not parse"), "{}", execd.log());
+    assert_eq!(logs(), 1, "the job's output was deleted: {}", execd.log());
+    execd.child.kill().unwrap();
+    execd.child.wait().unwrap();
+
+    let execd = Execd::start(&env, &[]);
+    assert_eq!(logs(), 0, "nothing names it any more: {}", execd.log());
 }

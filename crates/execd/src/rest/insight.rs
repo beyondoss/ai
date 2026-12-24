@@ -173,7 +173,7 @@ struct Counted {
 
 impl Counted {
     fn say(self, doc: &mut Map<String, Value>) {
-        let time = |ns: u64| (ns > 0).then(|| crate::times::rfc3339(ns));
+        let time = |ns: u64| (ns > 0).then(|| crate::stamp::rfc3339(ns));
         doc.insert("reaches_from".into(), json!(time(self.reaches_from)));
         if self.skipped > 0 {
             doc.insert("skipped_long_lines".into(), json!(self.skipped));

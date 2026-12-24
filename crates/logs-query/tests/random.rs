@@ -834,8 +834,28 @@ fn built_hostile_queries_come_back() {
 
 /// What a match skips (the text prefilter, the members nothing asks for) changes no answer: the same lines as
 /// reading every line whole, over lines broken, repeated and padded the ways a JSON line can be.
+/// In four parts, each its own seed, so they run side by side.
 #[test]
-fn skipping_answers_as_reading_everything() {
+fn skipping_answers_as_reading_everything_1() {
+    skipping_answers_as_reading_everything(0x5eed_0016);
+}
+
+#[test]
+fn skipping_answers_as_reading_everything_2() {
+    skipping_answers_as_reading_everything(0x5eed_0017);
+}
+
+#[test]
+fn skipping_answers_as_reading_everything_3() {
+    skipping_answers_as_reading_everything(0x5eed_0018);
+}
+
+#[test]
+fn skipping_answers_as_reading_everything_4() {
+    skipping_answers_as_reading_everything(0x5eed_0019);
+}
+
+fn skipping_answers_as_reading_everything(seed: u64) {
     const EXTRA: &[&str] = &[
         r#""a":1"#,
         r#""status":502"#,
@@ -853,9 +873,9 @@ fn skipping_answers_as_reading_everything() {
         r#""zz":-0.0"#,
         r#""zz":01"#,
     ];
-    let mut r = Rng(0x5eed_0016);
+    let mut r = Rng(seed);
     let mut matched = 0;
-    for case in 0..60_000 {
+    for case in 0..15_000 {
         let mut text = String::from_utf8(line(&mut r).raw).unwrap();
         if r.chance(2) && text.starts_with('{') && text.len() > 2 && text.ends_with('}') {
             for _ in 0..1 + r.below(3) {
@@ -900,5 +920,5 @@ fn skipping_answers_as_reading_everything() {
             assert_eq!(summary, summarize(&raw), "case {case}: `{rendered}`");
         }
     }
-    assert!(matched > 5_000, "{matched} matches");
+    assert!(matched > 1_250, "{matched} matches");
 }
