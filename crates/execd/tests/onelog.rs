@@ -534,13 +534,16 @@ fn a_segment_that_will_not_go_is_tried_again_before_a_newer_one() {
         "a second writer"
     );
     assert!(job.writer().set_limit(3000).is_err());
+    // Tried again by the append, and refused again: said once, and still owed.
     let appended = job.put(Stream::Stdout, b"more\n");
-    assert!(appended.blocked.is_none() && appended.unlink.is_some());
+    assert!(appended.blocked.is_none() && appended.unlink.is_none());
+    assert!(job.writer().owes().is_some());
     assert_eq!(fs::read_dir(job.dir()).unwrap().count(), 4);
     fs::remove_dir(&oldest).unwrap();
     fs::rename(&aside, &oldest).unwrap();
     // With no write at all.
     job.writer().set_limit(3000).unwrap();
+    assert!(job.writer().owes().is_none());
     assert_eq!(job.segments().len(), 1);
     assert_eq!(job.check(0), (vec![(0, 27_000)], 30_005));
 }
