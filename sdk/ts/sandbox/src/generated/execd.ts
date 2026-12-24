@@ -246,7 +246,7 @@ export interface paths {
         get: operations["readFile"];
         /**
          * Write a file atomically
-         * @description Writes the body to a temp file and renames it into place, making missing parent directories. A replaced file keeps its owner, group, mode, extended attributes and POSIX ACL; `setuid`, `setgid` and `security.*` attributes (file capabilities) are not carried to the new content. When they cannot be kept the file is not replaced (`403`). Only a regular file is replaced. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`). An upload whose body makes no progress for 60 seconds is cut off (`408`), leaving the target unchanged; a slow one that keeps moving is not. Writes to conflicting paths are served in the order they arrived.
+         * @description Writes the body to a temp file and renames it into place, making missing parent directories. A replaced file keeps its owner, group, mode, extended attributes and POSIX ACL; `setuid`, `setgid` and `security.*` attributes (file capabilities) are not carried to the new content. When they cannot be kept the file is not replaced (`403`). Only a regular file is replaced. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`). An upload whose body makes no progress for 60 seconds is cut off (`408`), leaving the target unchanged; a slow one that keeps moving is not. Writes to conflicting paths are served in the order they arrived. A body sent without a `Content-Length` has no end a server can trust (over HTTP/2 some clients end a body that broke as if it were whole): send it with `framed=true`.
          */
         put: operations["writeFile"];
         post?: never;
@@ -334,7 +334,7 @@ export interface paths {
         get: operations["readArchive"];
         /**
          * Upload a tar into a directory
-         * @description The tar is staged, checked against the target, then applied by renames. A dropped connection or a failure before the apply leaves the target untouched. An apply that fails part-way answers with `applied` and `not_applied` and is over: nothing applies the rest later. Only an execd that dies during an apply finishes it when it next starts. A member name longer than `PATH_MAX`, or with a component longer than `NAME_MAX`, is `400 invalid_archive`. It merges into an existing directory, keeping other files, and keeps modes and mtimes. There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).
+         * @description The tar is staged, checked against the target, then applied by renames. A dropped connection or a failure before the apply leaves the target untouched. A tar without its end-of-archive blocks is cut short: `400 invalid_archive`. An apply that fails part-way answers with `applied` and `not_applied` and is over: nothing applies the rest later. Only an execd that dies during an apply finishes it when it next starts. A member name longer than `PATH_MAX`, or with a component longer than `NAME_MAX`, is `400 invalid_archive`. It merges into an existing directory, keeping other files, and keeps modes and mtimes. There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).
          */
         put: operations["writeArchive"];
         post?: never;
@@ -2357,6 +2357,8 @@ export interface operations {
             query: {
                 /** @description Absolute, or relative to execd's root. Symlinks are followed. Runs as the identity commands run as. */
                 path: components["parameters"]["path"];
+                /** @description `true`: the body is frames, each a `u32` big-endian length and that many bytes of the file, a zero length last. The file is written only if the closing frame arrived, nothing follows it, and the body then ended (`400 invalid_framing`, target unchanged). An execd that does not know this parameter refuses the request (`400 invalid_request`). */
+                framed?: boolean;
             };
             header?: {
                 /** @description Write only if the file's ETag is this. */
@@ -2395,7 +2397,7 @@ export interface operations {
                     "application/json": components["schemas"]["Stat"];
                 };
             };
-            /** @description No `path`, or the path is a directory or another thing that is not a regular file, or runs through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`, `unknown_field`. */
+            /** @description No `path`, or the path is a directory or another thing that is not a regular file, or runs through a file; or a framed body that ends before its closing frame or goes on after it. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_framing`, `invalid_request`, `unknown_field`. */
             400: {
                 headers: {
                     [name: string]: unknown;

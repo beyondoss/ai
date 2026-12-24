@@ -185,7 +185,8 @@ export class Files {
    *
    * A stream is sent as it is read, never held whole, and no length is needed. It can be sent once: the call takes
    * it (it stays locked), closes it however the call ends, and never retries. If the stream fails, its own error is
-   * thrown and nothing is written. Any other error says in `nothingWritten` whether the file can have changed.
+   * thrown and nothing is written. Any other error says in `nothingWritten` whether the file can have changed. An
+   * execd too old to be told where a stream ends refuses it (`InvalidRequestError`).
    */
   async write(
     path: string,

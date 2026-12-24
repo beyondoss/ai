@@ -658,6 +658,19 @@ HTTP/1.1 412 Precondition Failed
 
 `If-None-Match: *` creates only: it is `412` if the path exists. `If-Match` on a missing file is `412` too. Read the file again for the new etag and retry.
 
+### Stream a file of unknown length
+
+A body with a `Content-Length` is checked against it. Without one, add `framed=true` and send the file in frames, each a
+`u32` big-endian length and that many bytes, then a zero length. Over HTTP/2 a body that broke can end as if it were whole
+(Node sends `END_STREAM` before `RST_STREAM`), so only the closing frame says nothing is missing:
+
+```sh
+printf '\0\0\0\6hello\n\0\0\0\0' | c -X PUT "$H/v1/files?path=src/hello.txt&framed=true" -T -
+```
+
+A body that ends before the zero length, or goes on after it, writes nothing: `400 invalid_framing`. An execd that does not
+know `framed` answers `400 invalid_request`.
+
 ### Read a file, or part of one
 
 ```sh
@@ -801,7 +814,7 @@ drwxrwxr-x jared/jared       0 2026-12-18 14:39 ./sub/
 HTTP/1.1 204 No Content
 ```
 
-An upload changes nothing until the whole tar has passed. A tar that is unreadable or unsafe (a `..` or absolute name, a path through a symlink, a hard link, a
+An upload changes nothing until the whole tar has passed, its end-of-archive blocks included (every `tar` writes them). A tar that is cut short, unreadable or unsafe (a `..` or absolute name, a path through a symlink, a hard link, a
 device) is `400 invalid_archive`, and a file over a directory (or the reverse) is `409 archive_conflict`. Both leave the target
 untouched:
 
@@ -813,7 +826,7 @@ c -X PUT "$H/v1/files/archive?path=src" -H 'Content-Type: application/x-tar' --d
 
 ```
 HTTP/1.1 400 Bad Request
-{"error":{"code":"invalid_archive","message":"invalid archive: it ends inside a member"}}
+{"error":{"code":"invalid_archive","message":"invalid archive: it ends before its end-of-archive blocks"}}
 
 HTTP/1.1 400 Bad Request
 {"error":{"code":"invalid_archive","message":"invalid archive: a member name has a `..` component"}}
@@ -845,6 +858,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 400    | `is_directory` / `not_a_directory` | the path is the wrong kind                                                                                                       | use `/files/list` for a directory                               |
 | 400    | `invalid_query`                    | a bad regex or glob                                                                                                              | fix the pattern                                                 |
 | 400    | `invalid_archive`                  | the tar is unreadable or unsafe (`..`, absolute, through a symlink)                                                              | send a plain tar                                                |
+| 400    | `invalid_framing`                  | a `framed=true` body that ends before its closing frame or goes on after it                                                      | send it again, whole                                            |
 | 401    | `unauthorized`                     | missing or wrong bearer                                                                                                          | send the right token                                            |
 | 403    | `permission_denied`                | the run-as user may not do this to the path, or a change's target is on a read-only file system (the `message` says so)          | pick another path or fix its mode                               |
 | 404    | `not_found`                        | no such `/v1` route, or no such file                                                                                             | check the path                                                  |

@@ -854,12 +854,16 @@ class HttpFiles implements FileRoutes {
         await this.answer(`write ${path}`, url, request),
       );
     }
-    const source = chunksOf(data);
+    // Over HTTP/2 a `fetch` body that breaks arrives as a whole one, so a stream says where it ends. An execd
+    // that does not know `framed` refuses it; there is no other way to send it.
+    const source = framed(chunksOf(data));
+    query.framed = true;
+    const to = target("/v1/files", query);
     let body: SentBody | undefined;
     request.once = true;
     request.body = () => (body = sentBody(source)).stream;
     try {
-      return this.withEtag(await this.answer(`write ${path}`, url, request));
+      return this.withEtag(await this.answer(`write ${path}`, to, request));
     } catch (e) {
       const thrown = body?.failed ? body.failed.error : e;
       // A body that never left whole is one execd cannot have applied.
@@ -1140,6 +1144,55 @@ function chunksOf(
   };
 }
 
+/** The most one frame of a framed body holds: its length is a `u32`. */
+const FRAME_MAX = 0xffff_ffff;
+
+/** A frame's length, big-endian. */
+function frameLength(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n);
+  return b;
+}
+
+/**
+ * `source` as a framed body: each chunk after its length, then a zero length once the source has ended, and only
+ * then. An empty chunk is not sent: it would read as the end. `return` goes straight to the source, so it ends a
+ * read that is waiting.
+ */
+function framed(
+  source: AsyncIterator<Uint8Array>,
+): AsyncIterator<Uint8Array> {
+  let rest: Uint8Array = new Uint8Array(0);
+  /** The frame whose length was just sent. */
+  let frame: Uint8Array | undefined;
+  let ended = false;
+  return {
+    async next() {
+      if (frame) {
+        const value = frame;
+        frame = undefined;
+        return { done: false, value };
+      }
+      while (rest.length === 0) {
+        if (ended) return { done: true, value: undefined };
+        const r = await source.next();
+        if (r.done) {
+          ended = true;
+          return { done: false, value: frameLength(0) };
+        }
+        rest = r.value;
+      }
+      frame = rest.subarray(0, FRAME_MAX);
+      rest = rest.subarray(frame.length);
+      return { done: false, value: frameLength(frame.length) };
+    },
+    async return() {
+      await source.return?.();
+      return { done: true, value: undefined };
+    },
+  };
+}
+
 const isKind = (v: unknown): v is Stat["kind"] =>
   v === "file" || v === "directory" || v === "other";
 
@@ -1292,10 +1345,16 @@ export function decodeOutput(
     stdout,
     stderr,
     ...(v.timed_out === true ? { timedOut: true } : {}),
-    ...(v.background === undefined
-      ? {}
-      : { background: stoppedOf(v.background, url) }),
+    ...backgroundOf(v.background, url),
   };
+}
+
+/** The `background` member of a result or a final frame, absent when the answer has none. */
+function backgroundOf(
+  v: unknown,
+  url: string,
+): { background?: StoppedProcess[] } {
+  return v === undefined ? {} : { background: stoppedOf(v, url) };
 }
 
 function stoppedOf(v: unknown, url: string): StoppedProcess[] {
@@ -1370,9 +1429,17 @@ export function decodeFrameLine(line: Uint8Array, url = "endpoint"): Decoded[] {
   if (typeof v.error === "string") {
     out.push({ type: "error", message: v.error });
   } else if (typeof v.exit_code === "number" && Number.isInteger(v.exit_code)) {
-    out.push({ type: "exit", code: v.exit_code });
+    out.push({
+      type: "exit",
+      code: v.exit_code,
+      ...backgroundOf(v.background, url),
+    });
   } else if (typeof v.signal === "number" && Number.isInteger(v.signal)) {
-    out.push({ type: "signal", signal: v.signal });
+    out.push({
+      type: "signal",
+      signal: v.signal,
+      ...backgroundOf(v.background, url),
+    });
   } else if (v.timed_out === true) out.push({ type: "timed_out" });
   if (out.length === 0) out.push("heartbeat");
   return out;

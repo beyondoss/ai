@@ -69,10 +69,10 @@ export type Frame =
   | { type: "stderr"; data: Uint8Array }
   /** Not final: the command exited with `code` but processes of its group run on. */
   | { type: "shell_exit"; code: number }
-  /** Final: the command exited. */
-  | { type: "exit"; code: number }
-  /** Final: the command was killed by `signal`. */
-  | { type: "signal"; signal: number }
+  /** Final: the command exited. `background` as in {@link RunResult.background}. */
+  | { type: "exit"; code: number; background?: StoppedProcess[] }
+  /** Final: the command was killed by `signal`. `background` as for `exit`. */
+  | { type: "signal"; signal: number; background?: StoppedProcess[] }
   /** Final: the endpoint killed the command at `timeoutMs`. */
   | { type: "timed_out" };
 
