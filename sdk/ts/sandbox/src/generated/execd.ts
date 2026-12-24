@@ -241,7 +241,7 @@ export interface paths {
         };
         /**
          * Read a file
-         * @description The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read. A client that takes none of the body for 60 seconds is cut off: the body ends short of its `Content-Length` (an HTTP/1.1 connection is closed); a slow one that keeps taking is not.
+         * @description The file's exact bytes, streamed, with an `ETag` (none with `etag=false`). `Range: bytes=a-b` reads part of it (`206`), and with `If-Range: <etag>` only while the file still has that ETag: anything else answers the whole file (`200`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read. A client that takes none of the body for 60 seconds is cut off: the body ends short of its `Content-Length` (an HTTP/1.1 connection is closed); a slow one that keeps taking is not.
          */
         get: operations["readFile"];
         /**
@@ -269,7 +269,7 @@ export interface paths {
         };
         /**
          * Describe a path
-         * @description Kind, size, mtime, mode, whether it is writable, and an etag for `If-Match`. A dangling symlink is `404`. The `etag` reads the whole file; a client that disconnects stops it.
+         * @description Kind, size, mtime, mode, whether it is writable, and an etag for `If-Match`. A dangling symlink is `404`. The `etag` reads the whole file (`etag=false` leaves it out); a client that disconnects stops it.
          */
         get: operations["statFile"];
         put?: never;
@@ -289,7 +289,7 @@ export interface paths {
         };
         /**
          * List a directory
-         * @description Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.
+         * @description Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured (`ignore=false`: neither). Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.
          */
         get: operations["listFiles"];
         put?: never;
@@ -309,7 +309,7 @@ export interface paths {
         };
         /**
          * Search file contents
-         * @description Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, and keeps the matches found so far. Of a directory the budget ends inside, the entries that were read are searched, in name order (a sample: they are read in the file system's order), still under its ignore files. A client that disconnects stops the search.
+         * @description Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git` (`ignore=false` searches ignored files and `.git` too). Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: "scan"`, and keeps the matches found so far. Of a directory the budget ends inside, the entries that were read are searched, in name order (a sample: they are read in the file system's order), still under its ignore files. A client that disconnects stops the search.
          */
         get: operations["searchFiles"];
         put?: never;
@@ -754,8 +754,8 @@ export interface components {
             mode: string;
             /** @description By the identity commands run as. */
             writable: boolean;
-            /** @description Quoted strong ETag; also the `ETag` header. Send it as `If-Match`. */
-            etag: string;
+            /** @description Quoted strong ETag; also the `ETag` header. Send it as `If-Match`. Absent only with `etag=false`. */
+            etag?: string;
             /** @description The link text, when the path itself is a symlink. */
             symlink?: string;
         };
@@ -2239,10 +2239,14 @@ export interface operations {
             query: {
                 /** @description Absolute, or relative to execd's root. Symlinks are followed. Runs as the identity commands run as. */
                 path: components["parameters"]["path"];
+                /** @description `false`: nothing is hashed, so the answer does not wait for the whole file to be read, and no `ETag` is sent. Not with `If-Match`, `If-None-Match` or `If-Range` (`400`). */
+                etag?: boolean;
             };
             header?: {
                 /** @description A single byte range. */
                 Range?: string;
+                /** @description The ETag the client has: `Range` is served only if it is the file's now (a strong match; a weak tag or a date never is), else the whole file. */
+                "If-Range"?: string;
             };
             path?: never;
             cookie?: never;
@@ -2253,7 +2257,7 @@ export interface operations {
             200: {
                 headers: {
                     /** @description Strong validator; send it as `If-Match`. */
-                    ETag: string;
+                    ETag?: string;
                     /** @description Always `bytes`. */
                     "Accept-Ranges": string;
                     /** @description The file's size. */
@@ -2268,7 +2272,7 @@ export interface operations {
             206: {
                 headers: {
                     /** @description Strong validator; send it as `If-Match`. */
-                    ETag: string;
+                    ETag?: string;
                     /** @description The range and the file's size. */
                     "Content-Range": string;
                     [name: string]: unknown;
@@ -2286,7 +2290,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description No `path`, the path is a directory or another thing that is not a regular file, it goes through a file, or it states no size and holds more than 16 MiB. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`. */
+            /** @description No `path`, the path is a directory or another thing that is not a regular file, it goes through a file, or it states no size and holds more than 16 MiB. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`. Also a bad `etag`, or `etag=false` with a condition header. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2538,6 +2542,8 @@ export interface operations {
             query: {
                 /** @description Absolute, or relative to execd's root. Symlinks are followed. Runs as the identity commands run as. */
                 path: components["parameters"]["path"];
+                /** @description `false`: nothing is hashed, so the answer does not wait for the whole file to be read, and no `ETag` is sent. Not with `If-Match`, `If-None-Match` or `If-Range` (`400`). */
+                etag?: boolean;
             };
             header?: never;
             path?: never;
@@ -2549,14 +2555,14 @@ export interface operations {
             200: {
                 headers: {
                     /** @description Strong validator; send it as `If-Match`. */
-                    ETag: string;
+                    ETag?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["Stat"];
                 };
             };
-            /** @description No `path`, or the path runs through a file. Error codes: `missing_path`, `not_a_directory`. */
+            /** @description No `path`, or the path runs through a file. Error codes: `invalid_request`, `missing_path`, `not_a_directory`. Also a bad `etag`, or `etag=false` with a condition header. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2616,6 +2622,8 @@ export interface operations {
                 depth?: number;
                 /** @description At most this many entries. */
                 limit?: number;
+                /** @description `false`: entries the ignore files (`.gitignore`, `.ignore`, `.git/info/exclude`) name are listed too, and `.git`. */
+                ignore?: boolean;
             };
             header?: never;
             path?: never;
@@ -2700,6 +2708,8 @@ export interface operations {
                 after?: number;
                 /** @description At most this many lines. */
                 limit?: number;
+                /** @description `false`: files the ignore files (`.gitignore`, `.ignore`, `.git/info/exclude`) name are searched too, and `.git`. */
+                ignore?: boolean;
             };
             header?: never;
             path?: never;

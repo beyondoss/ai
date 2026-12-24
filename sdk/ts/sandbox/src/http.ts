@@ -15,6 +15,7 @@ import {
   withAnswer,
   withStatus,
 } from "./errors.js";
+import type { DirEntry, EtagStat, Listing, Stat, Truncation } from "./files.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
@@ -34,6 +35,7 @@ import {
   type JobOps,
   type JobState,
   type KeepFields,
+  type ListQuery,
   type PtyInfo,
   type PtySize,
   type Refusal,
@@ -47,6 +49,7 @@ import {
   type StreamOptions,
   type Survivor,
   type Transport,
+  type WriteCondition,
 } from "./transport.js";
 import {
   errorOf,
@@ -73,6 +76,10 @@ const MAX_LINE = 1024 * 1024;
 const JOB_OP_TIMEOUT_MS = 30_000;
 /** The most a file route may stay silent: before its answer, and between chunks of it. */
 const FILE_TIMEOUT_MS = 120_000;
+/** The most a write or an upload may take, answer included: its body is as large as the file. */
+const TRANSFER_TIMEOUT_MS = 600_000;
+/** The most a stat, listing or search answer may hold: 10,000 matches of 500 characters fit. */
+const FILE_ANSWER_CAP = 64 * 1024 * 1024;
 /** Room for the JSON around two base64 strings. */
 const ENVELOPE_SLACK = 4096;
 
@@ -116,7 +123,8 @@ interface Exchange {
 /** One HTTP request of this client. */
 export interface Request {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-  body?: string | Uint8Array | undefined;
+  /** A function makes a fresh stream each time the request is sent. */
+  body?: string | Uint8Array | (() => ReadableStream<Uint8Array>) | undefined;
   headers?: Record<string, string> | undefined;
   /** The whole exchange's limit; absent: none. */
   deadlineMs?: number | undefined;
@@ -497,7 +505,12 @@ export class HttpTransport implements Transport {
       res = await this.fetchFn(url, {
         method: r.method,
         headers,
-        ...(r.body === undefined ? {} : { body: asBody(r.body) }),
+        ...(r.body === undefined
+          ? {}
+          : typeof r.body === "function"
+          // A streamed body must say it sends before it reads.
+          ? { body: r.body(), duplex: "half" }
+          : { body: asBody(r.body) }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
         redirect: "manual",
@@ -720,7 +733,7 @@ export class HttpTransport implements Transport {
   }
 }
 
-/** `GET` and `DELETE /v1/files`. */
+/** The `/v1/files` routes. */
 class HttpFiles implements FileRoutes {
   private readonly t: HttpTransport;
 
@@ -732,7 +745,11 @@ class HttpFiles implements FileRoutes {
     path: string,
     { offset, max }: { offset: number; max: number },
   ): AsyncGenerator<Uint8Array> {
-    const query: Operations["readFile"]["parameters"]["query"] = { path };
+    // The bytes are all a read gives: no ETag is asked for, which would hash the whole file first.
+    const query: Operations["readFile"]["parameters"]["query"] = {
+      path,
+      etag: false,
+    };
     const headers: NonNullable<
       Operations["readFile"]["parameters"]["header"]
     > = {};
@@ -756,19 +773,7 @@ class HttpFiles implements FileRoutes {
           `exec endpoint ${this.t.url} answered a range with ${status}`,
         );
       }
-      ex.answered();
-      const reader = ex.res.body?.getReader();
-      if (!reader || max === 0) return;
-      for (;;) {
-        // The limit runs only while a read is pending: a slow consumer is not a silent endpoint.
-        const next = await this.t.readBeat(reader, FILE_TIMEOUT_MS).catch(
-          (e: unknown) => {
-            throw this.t.bodyError(ex, e);
-          },
-        );
-        if (next.done) return;
-        yield next.value;
-      }
+      if (max !== 0) yield* this.chunks(ex);
     } finally {
       ex.close();
     }
@@ -790,6 +795,197 @@ class HttpFiles implements FileRoutes {
     }
   }
 
+  stat(path: string, etag: true): Promise<EtagStat>;
+  stat(path: string, etag: boolean): Promise<Stat>;
+  async stat(path: string, etag: boolean): Promise<Stat> {
+    const query: Operations["statFile"]["parameters"]["query"] = { path };
+    if (!etag) query.etag = false;
+    const v = await this.answer(
+      `stat ${path}`,
+      target("/v1/files/stat", query),
+      {
+        method: "GET",
+        deadlineMs: FILE_TIMEOUT_MS,
+      },
+    );
+    return etag ? this.withEtag(v) : this.statOf(v);
+  }
+
+  async write(
+    path: string,
+    data: Uint8Array,
+    condition: WriteCondition,
+  ): Promise<EtagStat> {
+    const query: Operations["writeFile"]["parameters"]["query"] = { path };
+    const v = await this.answer(`write ${path}`, target("/v1/files", query), {
+      method: "PUT",
+      headers: {
+        "content-type": "application/octet-stream",
+        ...asHeaders(condition),
+      },
+      body: data,
+      deadlineMs: TRANSFER_TIMEOUT_MS,
+    });
+    return this.withEtag(v);
+  }
+
+  async list(query: ListQuery): Promise<Listing> {
+    const v: Unchecked<Schemas["FileList"]> = await this.answer(
+      `list ${query.path}`,
+      target("/v1/files/list", query),
+      { method: "GET", deadlineMs: FILE_TIMEOUT_MS },
+    );
+    const entries = this.arrayOf(v.entries, (e) => {
+      const x: Unchecked<DirEntry> = e;
+      const { path, kind, size, symlink } = x;
+      if (
+        typeof path !== "string" || !isKind(kind) || typeof size !== "number"
+      ) throw this.malformed("a listing entry");
+      const entry: DirEntry = { path, kind, size };
+      if (typeof symlink === "string") entry.symlink = symlink;
+      return entry;
+    });
+    return { entries, ...this.truncation(v) };
+  }
+
+  async uploadArchive(
+    path: string,
+    body: () => AsyncIterator<Uint8Array>,
+  ): Promise<void> {
+    const query: Operations["writeArchive"]["parameters"]["query"] = { path };
+    // What the source threw, which `fetch` would report as its own failure.
+    let failed: { error: unknown } | undefined;
+    const stream = () => {
+      failed = undefined;
+      const source = body();
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const next = await source.next();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          } catch (error) {
+            failed = { error };
+            // An errored body ends the request short, so execd applies nothing.
+            controller.error(error);
+          }
+        },
+        async cancel() {
+          await source.return?.();
+        },
+      });
+    };
+    try {
+      const ex = await this.t.call(target("/v1/files/archive", query), {
+        method: "PUT",
+        headers: { "content-type": "application/x-tar" },
+        body: stream,
+        deadlineMs: TRANSFER_TIMEOUT_MS,
+      });
+      try {
+        if (ex.res.status !== 204) {
+          throw await this.refusal(`upload to ${path}`, ex);
+        }
+      } finally {
+        ex.close();
+      }
+    } catch (e) {
+      throw failed ? failed.error : e;
+    }
+  }
+
+  async *downloadArchive(path: string): AsyncGenerator<Uint8Array> {
+    const query: Operations["readArchive"]["parameters"]["query"] = { path };
+    const ex = await this.t.call(target("/v1/files/archive", query), {
+      method: "GET",
+      deadlineMs: FILE_TIMEOUT_MS,
+    });
+    try {
+      if (ex.res.status !== 200) {
+        throw await this.refusal(`download ${path}`, ex);
+      }
+      yield* this.chunks(ex);
+    } finally {
+      ex.close();
+    }
+  }
+
+  /** The body of an answer that began, chunk by chunk; a silent or cut connection throws. */
+  private async *chunks(ex: Exchange): AsyncGenerator<Uint8Array> {
+    ex.answered();
+    const reader = ex.res.body?.getReader();
+    if (!reader) return;
+    for (;;) {
+      // The limit runs only while a read is pending: a slow consumer is not a silent endpoint.
+      const next = await this.t.readBeat(reader, FILE_TIMEOUT_MS).catch(
+        (e: unknown) => {
+          throw this.t.bodyError(ex, e);
+        },
+      );
+      if (next.done) return;
+      yield next.value;
+    }
+  }
+
+  /** The JSON object of a successful answer. A listing is not a command's output, so no response cap applies. */
+  private async answer(
+    prefix: string,
+    path: string,
+    request: Request,
+  ): Promise<Record<string, unknown>> {
+    const ex = await this.t.call(path, request);
+    try {
+      if (!ex.res.ok) throw await this.refusal(prefix, ex);
+      const { body, over } = await this.t.readCapped(ex, FILE_ANSWER_CAP);
+      if (over) throw new TooLargeError(`${prefix}: the answer is too large`);
+      return this.t.parseObject(body);
+    } finally {
+      ex.close();
+    }
+  }
+
+  private statOf(v: Unchecked<Schemas["Stat"]>): Stat {
+    const { path, kind, size, mtime, mode, writable, symlink } = v;
+    if (
+      typeof path !== "string" || !isKind(kind) || typeof size !== "number"
+      || typeof mtime !== "string" || typeof mode !== "string"
+      || typeof writable !== "boolean"
+    ) throw this.malformed("a stat");
+    const stat: Stat = { path, kind, size, mtime, mode, writable };
+    if (typeof symlink === "string") stat.symlink = symlink;
+    return stat;
+  }
+
+  private withEtag(v: Unchecked<Schemas["Stat"]>): EtagStat {
+    if (typeof v.etag !== "string") throw this.malformed("a stat's etag");
+    return { ...this.statOf(v), etag: v.etag };
+  }
+
+  private arrayOf<T>(v: unknown, one: (item: object) => T): T[] {
+    if (!Array.isArray(v)) throw this.malformed("an answer with no list");
+    return v.map((item: unknown) => {
+      if (!isRecord(item)) throw this.malformed("a list item");
+      return one(item);
+    });
+  }
+
+  private truncation(
+    v: Unchecked<Pick<Schemas["FileList"], "truncated" | "truncated_by">>,
+  ): Truncation {
+    if (v.truncated === false) return { truncated: false };
+    const by = v.truncated_by;
+    if (v.truncated !== true || (by !== "limit" && by !== "scan")) {
+      throw this.malformed("`truncated`");
+    }
+    return { truncated: true, truncatedBy: by };
+  }
+
+  private malformed(what: string): ProtocolError {
+    return new ProtocolError(
+      `exec endpoint ${this.t.url} sent ${what} that is not one`,
+    );
+  }
+
   private async refusal(prefix: string, ex: Exchange): Promise<SandboxError> {
     const { body } = await this.t.readCapped(ex);
     return fileError(
@@ -800,6 +996,9 @@ class HttpFiles implements FileRoutes {
     );
   }
 }
+
+const isKind = (v: unknown): v is Stat["kind"] =>
+  v === "file" || v === "directory" || v === "other";
 
 /** `fetch` takes bytes over a plain buffer; bytes over a shared one are copied. */
 function asBody(b: string | Uint8Array): string | Uint8Array<ArrayBuffer> {

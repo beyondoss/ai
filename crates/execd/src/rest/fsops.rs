@@ -53,14 +53,13 @@ pub(crate) enum Req {
         path: PathBuf,
         range: Option<String>,
         if_none_match: Vec<String>,
+        if_range: Option<String>,
         etag: bool,
     },
     Write {
         path: PathBuf,
         shown: String,
         cond: Conditions,
-        /// `false`: a missing parent directory is `404`, not made.
-        parents: bool,
     },
     Delete {
         path: PathBuf,
@@ -71,6 +70,8 @@ pub(crate) enum Req {
         glob: Option<String>,
         depth: Option<usize>,
         limit: usize,
+        /// `false`: what the ignore files name is listed too, and `.git`.
+        ignore: bool,
     },
     Search {
         path: PathBuf,
@@ -82,6 +83,8 @@ pub(crate) enum Req {
         before: usize,
         after: usize,
         limit: usize,
+        /// As [`Req::List`]'s.
+        ignore: bool,
     },
 }
 
@@ -177,21 +180,24 @@ pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Resul
             path,
             range,
             if_none_match,
+            if_range,
             etag,
-        } => read(&path, range.as_deref(), &if_none_match, etag, out),
-        Req::Write {
-            path,
-            shown,
-            cond,
-            parents,
-        } => write(&path, &shown, &cond, parents, body, out),
+        } => {
+            let cond = ReadCond {
+                if_none_match: &if_none_match,
+                if_range: if_range.as_deref(),
+            };
+            read(&path, range.as_deref(), cond, etag, out)
+        }
+        Req::Write { path, shown, cond } => write(&path, &shown, &cond, body, out),
         Req::Delete { path, recursive } => delete(&path, recursive, out),
         Req::List {
             path,
             glob,
             depth,
             limit,
-        } => list(&path, glob.as_deref(), depth, limit, out),
+            ignore,
+        } => list(&path, glob.as_deref(), depth, limit, ignore, out),
         Req::Search {
             path,
             shown,
@@ -202,6 +208,7 @@ pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Resul
             before,
             after,
             limit,
+            ignore,
         } => search(
             &path,
             &shown,
@@ -213,6 +220,7 @@ pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Resul
                 before,
                 after,
                 limit,
+                ignore,
             },
             out,
         ),
@@ -555,14 +563,15 @@ fn byte_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, FsE
     Ok(Some((start, end.min(size - 1))))
 }
 
-fn read(
-    path: &Path,
-    range: Option<&str>,
-    if_none_match: &[String],
-    etag: bool,
-    out: &mut dyn Out,
-) -> R {
-    let (head, mut download) = open_read(path, range, if_none_match, etag, &|| out.alive())?;
+/// The conditions a read was sent with.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadCond<'a> {
+    pub(crate) if_none_match: &'a [String],
+    pub(crate) if_range: Option<&'a str>,
+}
+
+fn read(path: &Path, range: Option<&str>, cond: ReadCond<'_>, etag: bool, out: &mut dyn Out) -> R {
+    let (head, mut download) = open_read(path, range, cond, etag, &|| out.alive())?;
     out.head(&head).map_err(out_err)?;
     while let Some(chunk) = download.next().map_err(out_err)? {
         out.body(chunk).map_err(out_err)?;
@@ -605,11 +614,11 @@ impl Download {
 pub(crate) fn begin_read(
     path: &Path,
     range: Option<&str>,
-    if_none_match: &[String],
+    cond: ReadCond<'_>,
     etag: bool,
     out: &dyn Out,
 ) -> (Head, Download) {
-    match open_read(path, range, if_none_match, etag, &|| out.alive()) {
+    match open_read(path, range, cond, etag, &|| out.alive()) {
         Ok(r) => r,
         Err(Fail::Fs(e)) => (Head::Err(e), Download::nothing()),
         // The client left while the file was hashed: there is nobody to tell.
@@ -620,7 +629,7 @@ pub(crate) fn begin_read(
 fn open_read(
     path: &Path,
     range: Option<&str>,
-    if_none_match: &[String],
+    cond: ReadCond<'_>,
     etag: bool,
     alive: &dyn Fn() -> bool,
 ) -> R<(Head, Download)> {
@@ -634,7 +643,7 @@ fn open_read(
     let (mut f, m) = open_regular(path)?;
     if m.len() > 0 {
         let tag = etag.then(|| etag_of_open(&mut f, &m, alive)).transpose()?;
-        return select(f, m.len(), tag.as_deref(), range, if_none_match);
+        return select(f, m.len(), tag.as_deref(), range, cond);
     }
     // No stated size is not no bytes (`/proc`): what there is, is read once, and it is what is counted,
     // tagged and sent.
@@ -653,13 +662,7 @@ fn open_read(
     })?;
     let tag = etag.then(|| make_etag(Some(&Sha256::digest(&data)), &m));
     let size = data.len() as u64;
-    select(
-        io::Cursor::new(data),
-        size,
-        tag.as_deref(),
-        range,
-        if_none_match,
-    )
+    select(io::Cursor::new(data), size, tag.as_deref(), range, cond)
 }
 
 fn not_regular() -> FsErr {
@@ -672,11 +675,11 @@ fn select(
     size: u64,
     tag: Option<&str>,
     range: Option<&str>,
-    if_none_match: &[String],
+    cond: ReadCond<'_>,
 ) -> R<(Head, Download)> {
     // No tag means no condition was sent (`files.rs` refuses the two together).
     if let Some(tag) = tag
-        && not_modified(tag, if_none_match)
+        && not_modified(tag, cond.if_none_match)
     {
         let head = Head::Ok {
             status: 304,
@@ -684,6 +687,9 @@ fn select(
         };
         return Ok((head, Download::nothing()));
     }
+    // RFC 9110 13.1.5: the range is served only while `If-Range` names these very bytes, compared strongly
+    // (a weak tag or a date never does). Else there is no range: the whole file, `200`.
+    let range = range.filter(|_| cond.if_range.is_none_or(|t| tag == Some(t.trim())));
     let (status, start, len, content_range) = match byte_range(range, size)? {
         Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{size}"))),
         None => (200, 0, size, None),
@@ -850,15 +856,8 @@ fn unique_suffix() -> u64 {
 /// Atomic against readers, other REST writers and an execd that dies mid-write (rename). Not synced to the
 /// device: like the route this replaces (Beyond's `PUT /files`), a power loss on the host may lose a write that
 /// was answered. An `fsync` per write costs milliseconds (p50 8 ms, p95 0.7 s on the homelab disk, DESIGN.md).
-fn write(
-    path: &Path,
-    shown: &str,
-    cond: &Conditions,
-    parents: bool,
-    body: &mut dyn Read,
-    out: &mut dyn Out,
-) -> R {
-    let mut staged = Staged::begin(path, cond, parents)?;
+fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: &mut dyn Out) -> R {
+    let mut staged = Staged::begin(path, cond)?;
     let mut buf = vec![0u8; CHUNK];
     loop {
         let n = body.read(&mut buf)?;
@@ -902,7 +901,7 @@ fn replaceable(m: Option<&Metadata>) -> Result<(), FsErr> {
 }
 
 impl Staged {
-    fn begin(path: &Path, cond: &Conditions, parents: bool) -> R<Self> {
+    fn begin(path: &Path, cond: &Conditions) -> R<Self> {
         let (target, existing) = resolve_leaf(path)?;
         replaceable(existing.as_ref())?;
         // Refuse before making anything, so a refused write leaves no parent directory behind.
@@ -919,14 +918,7 @@ impl Staged {
         if tmp_path == target {
             tmp_path.set_extension("temp");
         }
-        // With `parents=false` the create itself is the check: it fails when the parent is not there.
-        let file = open_tmp(&tmp_path, || {
-            if parents {
-                make_parents(parent)
-            } else {
-                Err(FsErr::NotFound)
-            }
-        })?;
+        let file = open_tmp(&tmp_path, || make_parents(parent))?;
         Ok(Self {
             target,
             file,
@@ -977,17 +969,15 @@ pub(crate) struct Upload {
     path: PathBuf,
     shown: String,
     cond: Conditions,
-    parents: bool,
     staged: Option<Staged>,
 }
 
 impl Upload {
-    pub(crate) fn new(path: PathBuf, shown: String, cond: Conditions, parents: bool) -> Self {
+    pub(crate) fn new(path: PathBuf, shown: String, cond: Conditions) -> Self {
         Self {
             path,
             shown,
             cond,
-            parents,
             staged: None,
         }
     }
@@ -1003,7 +993,7 @@ impl Upload {
         let done = (|| -> R<Option<Staged>> {
             let mut staged = match self.staged.take() {
                 Some(s) => s,
-                None => Staged::begin(&self.path, &self.cond, self.parents)?,
+                None => Staged::begin(&self.path, &self.cond)?,
             };
             for c in chunks {
                 staged.push(c.as_ref())?;
@@ -1319,6 +1309,7 @@ fn walk_paid(
     root: &Path,
     depth: Option<usize>,
     all: bool,
+    ignore: bool,
     spent: &mut Spent<'_>,
     visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
 ) -> Result<(), Fail> {
@@ -1327,6 +1318,7 @@ fn walk_paid(
     let canon = root.canonicalize().ok();
     let mut rules: Vec<Rules> = canon
         .iter()
+        .filter(|_| ignore)
         .flat_map(|c| c.ancestors().skip(1))
         .map(|a| Rules::of(a, (true, true, true), true))
         .collect();
@@ -1338,7 +1330,7 @@ fn walk_paid(
     // The directories being visited, the deepest last; its rules are the last of `rules`.
     let mut open: Vec<Listed> = Vec::new();
     if spent.take()? {
-        open.extend(Listed::of(root.to_path_buf(), &mut rules, spent)?);
+        open.extend(Listed::of(root.to_path_buf(), &mut rules, ignore, spent)?);
     }
     loop {
         let level = open.len();
@@ -1352,7 +1344,7 @@ fn walk_paid(
             rules.pop();
             continue;
         };
-        if name == ".git" {
+        if ignore && name == ".git" {
             continue;
         }
         let path = dir.path.join(&name);
@@ -1373,7 +1365,7 @@ fn walk_paid(
             }
         }
         if is_dir && !spent.cut && depth.is_none_or(|d| level < d) {
-            match Listed::of(path, &mut rules, spent)? {
+            match Listed::of(path, &mut rules, ignore, spent)? {
                 Some(below) => open.push(below),
                 None if spent.cut => break,
                 None => {}
@@ -1390,11 +1382,12 @@ struct Listed {
 }
 
 impl Listed {
-    /// Read `path`, pushing its ignore files on `rules`; as much of it as the budget allows (`spent.cut` says
+    /// Read `path`, pushing its ignore files on `rules` (none are read without `ignore`); as much of it as the budget allows (`spent.cut` says
     /// it was not all). `None`: it cannot be listed.
     fn of(
         path: PathBuf,
         rules: &mut Vec<Rules>,
+        ignore: bool,
         spent: &mut Spent<'_>,
     ) -> Result<Option<Self>, Fail> {
         let Ok(listing) = std::fs::read_dir(&path) else {
@@ -1420,7 +1413,9 @@ impl Listed {
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let has = |n: &str| names.iter().any(|e| e.0 == n);
         // A listing that was cut does not show what the directory lacks: the ignore files are asked for.
-        let present = if spent.cut {
+        let present = if !ignore {
+            (false, false, false)
+        } else if spent.cut {
             (true, true, true)
         } else {
             (has(".ignore"), has(".gitignore"), has(".git"))
@@ -1447,13 +1442,16 @@ impl Base<'_> {
     }
 }
 
-/// `path` must be a directory the caller may read.
+/// `path` must be a directory the caller may read and enter.
 fn check_dir(path: &Path) -> Result<(), FsErr> {
     let m = std::fs::metadata(path).map_err(|e| fs_err(&e))?;
     if !m.is_dir() {
         return Err(FsErr::NotADirectory);
     }
     std::fs::read_dir(path).map_err(|e| fs_err(&e))?;
+    // Reading names is not enough: without search permission every entry is out of reach, and a listing or a
+    // search would answer "empty".
+    std::fs::metadata(path.join(".")).map_err(|e| fs_err(&e))?;
     Ok(())
 }
 
@@ -1469,6 +1467,7 @@ fn list(
     glob: Option<&str>,
     depth: Option<usize>,
     limit: usize,
+    ignore: bool,
     out: &mut dyn Out,
 ) -> R {
     check_dir(path)?;
@@ -1505,7 +1504,7 @@ fn list(
         entries.push(v);
         Ok(false)
     };
-    walk_paid(path, depth, true, &mut spent, &mut visit)?;
+    walk_paid(path, depth, true, ignore, &mut spent, &mut visit)?;
     // A budget cut wins over the limit here: a caller must not read a sample as the first names.
     let cause = if spent.cut {
         Some(Cut::Scan)
@@ -1525,6 +1524,7 @@ struct Search {
     before: usize,
     after: usize,
     limit: usize,
+    ignore: bool,
 }
 
 /// `fs.rs` `clip`: the first [`MAX_LINE`] characters, then the suffix that says the line was cut.
@@ -1758,7 +1758,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             scan_cut |= one(path, &rel_text(root, path), &mut found, &*out)?;
             Ok(found.truncated || scan_cut)
         };
-        walk_paid(root, None, false, &mut spent, &mut visit)?;
+        walk_paid(root, None, false, s.ignore, &mut spent, &mut visit)?;
         scan_cut |= spent.cut;
     } else {
         scan_cut |= one(root, shown, &mut found, out)?;
@@ -1794,7 +1794,7 @@ pub(crate) fn walk_both(
         out: &Nobody,
     };
     let mut paid = Vec::new();
-    let ok = walk_paid(root, depth, all, &mut spent, &mut |p: &Path, _| {
+    let ok = walk_paid(root, depth, all, true, &mut spent, &mut |p: &Path, _| {
         paid.push(p.to_path_buf());
         Ok(false)
     })

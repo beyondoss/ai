@@ -2029,7 +2029,7 @@
           "files"
         ],
         "summary": "Read a file",
-        "description": "The file's exact bytes, streamed, with an `ETag` (none with `etag=false`). `Range: bytes=a-b` reads part of it (`206`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read. A client that takes none of the body for 60 seconds is cut off: the body ends short of its `Content-Length` (an HTTP/1.1 connection is closed); a slow one that keeps taking is not.",
+        "description": "The file's exact bytes, streamed, with an `ETag` (none with `etag=false`). `Range: bytes=a-b` reads part of it (`206`), and with `If-Range: <etag>` only while the file still has that ETag: anything else answers the whole file (`200`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read. A client that takes none of the body for 60 seconds is cut off: the body ends short of its `Content-Length` (an HTTP/1.1 connection is closed); a slow one that keeps taking is not.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2042,6 +2042,15 @@
             "schema": {
               "type": "string",
               "example": "bytes=0-99"
+            }
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "required": false,
+            "description": "The ETag the client has: `Range` is served only if it is the file's now (a strong match; a weak tag or a date never is), else the whole file.",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -2231,7 +2240,7 @@
           "files"
         ],
         "summary": "Write a file atomically",
-        "description": "Writes the body to a temp file and renames it into place, making missing parent directories (with `parents=false` a missing one is `404`). A replaced file keeps its owner, group, mode, extended attributes and POSIX ACL; `setuid`, `setgid` and `security.*` attributes (file capabilities) are not carried to the new content. When they cannot be kept the file is not replaced (`403`). Only a regular file is replaced. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`). An upload whose body makes no progress for 60 seconds is cut off (`408`), leaving the target unchanged; a slow one that keeps moving is not. Writes to conflicting paths are served in the order they arrived.",
+        "description": "Writes the body to a temp file and renames it into place, making missing parent directories. A replaced file keeps its owner, group, mode, extended attributes and POSIX ACL; `setuid`, `setgid` and `security.*` attributes (file capabilities) are not carried to the new content. When they cannot be kept the file is not replaced (`403`). Only a regular file is replaced. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`). An upload whose body makes no progress for 60 seconds is cut off (`408`), leaving the target unchanged; a slow one that keeps moving is not. Writes to conflicting paths are served in the order they arrived.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2255,16 +2264,6 @@
               "enum": [
                 "*"
               ]
-            }
-          },
-          {
-            "name": "parents",
-            "in": "query",
-            "required": false,
-            "description": "`false`: a missing parent directory is `404` and nothing is made.",
-            "schema": {
-              "type": "boolean",
-              "default": true
             }
           }
         ],
@@ -2359,19 +2358,6 @@
             },
             "x-error-codes": [
               "permission_denied"
-            ]
-          },
-          "404": {
-            "description": "With `parents=false`, the parent directory is missing. Nothing was changed. Error codes: `not_found`.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "x-error-codes": [
-              "not_found"
             ]
           },
           "408": {
@@ -2690,7 +2676,7 @@
           "files"
         ],
         "summary": "List a directory",
-        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.",
+        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured (`ignore=false`: neither). Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2724,6 +2710,16 @@
               "default": 1000,
               "minimum": 1,
               "maximum": 10000
+            }
+          },
+          {
+            "name": "ignore",
+            "in": "query",
+            "required": false,
+            "description": "`false`: entries the ignore files (`.gitignore`, `.ignore`, `.git/info/exclude`) name are listed too, and `.git`.",
+            "schema": {
+              "type": "boolean",
+              "default": true
             }
           }
         ],
@@ -2827,7 +2823,7 @@
           "files"
         ],
         "summary": "Search file contents",
-        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. Of a directory the budget ends inside, the entries that were read are searched, in name order (a sample: they are read in the file system's order), still under its ignore files. A client that disconnects stops the search.",
+        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git` (`ignore=false` searches ignored files and `.git` too). Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. Of a directory the budget ends inside, the entries that were read are searched, in name order (a sample: they are read in the file system's order), still under its ignore files. A client that disconnects stops the search.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2900,6 +2896,16 @@
               "default": 100,
               "minimum": 1,
               "maximum": 10000
+            }
+          },
+          {
+            "name": "ignore",
+            "in": "query",
+            "required": false,
+            "description": "`false`: files the ignore files (`.gitignore`, `.ignore`, `.git/info/exclude`) name are searched too, and `.git`.",
+            "schema": {
+              "type": "boolean",
+              "default": true
             }
           }
         ],

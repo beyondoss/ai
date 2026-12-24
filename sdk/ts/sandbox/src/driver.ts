@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The conformance driver executable: see driver-core.ts and sdk/conformance/DRIVER.md.
-import { capsFromEnv, Driver } from "./driver-core.js";
+import { Driver } from "./driver-core.js";
+import { capsFromEnv } from "./driver-files.js";
 import { serve } from "./driver-serve.js";
 
 async function main(): Promise<void> {

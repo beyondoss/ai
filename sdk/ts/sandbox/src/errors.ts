@@ -263,10 +263,28 @@ export class IoError extends SandboxError {
   }
 }
 
-/** `writeIfUnchanged`: the file's mtime is not the expected one. */
+/** What is there refuses the change: a directory that is not empty, a job that exists. */
 export class ConflictError extends SandboxError {
   constructor(detail: string, options?: { cause?: unknown }) {
     super("conflict", detail, options);
+  }
+}
+
+/** A write's `ifUnchanged` or `createOnly` did not hold: nothing was written. */
+export class PreconditionFailedError extends ConflictError {}
+
+/** An upload puts a file where a directory is, or the reverse: nothing was changed. */
+export class ArchiveConflictError extends ConflictError {}
+
+/** An upload failed while it was being applied: `applied` paths are in place, `notApplied` are not. */
+export class PartialUploadError extends IoError {
+  readonly applied: string[];
+  readonly notApplied: string[];
+
+  constructor(detail: string, applied: string[], notApplied: string[]) {
+    super(detail);
+    this.applied = applied;
+    this.notApplied = notApplied;
   }
 }
 

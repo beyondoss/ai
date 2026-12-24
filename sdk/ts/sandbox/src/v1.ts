@@ -3,17 +3,23 @@
  * A field or parameter renamed or removed there, or a required one added to a request, fails the typecheck here.
  */
 import {
+  ArchiveConflictError,
   AuthError,
   ConflictError,
   DiskFullError,
   EndpointError,
+  InvalidQueryError,
+  InvalidRequestError,
   IoError,
   IsDirectoryError,
   NotADirectoryError,
   NotFoundError,
   NotOfferedError,
+  PartialUploadError,
   PermissionDeniedError,
+  PreconditionFailedError,
   type SandboxError,
+  TimeoutError,
   withAnswer,
   withStatus,
 } from "./errors.js";
@@ -85,11 +91,15 @@ export function fileError(
     ? said.message
     : body.trim().slice(0, 400);
   const detail = `${prefix}: ${message || `status ${status}`}`;
-  return withStatus(
-    withAnswer(classOf(code, status, detail), status, body, retryAfterS),
-    status,
-  );
+  const { applied, not_applied: notApplied } = said;
+  const error = isStrings(applied) && isStrings(notApplied)
+    ? new PartialUploadError(detail, applied, notApplied)
+    : classOf(code, status, detail);
+  return withStatus(withAnswer(error, status, body, retryAfterS), status);
 }
+
+const isStrings = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
 
 function classOf(code: string, status: number, detail: string): SandboxError {
   switch (code) {
@@ -106,7 +116,17 @@ function classOf(code: string, status: number, detail: string): SandboxError {
       return new ConflictError(detail);
     case "disk_full":
       return new DiskFullError(detail);
+    case "precondition_failed":
+      return new PreconditionFailedError(detail);
+    case "archive_conflict":
+      return new ArchiveConflictError(detail);
+    case "invalid_query":
+      return new InvalidQueryError(detail);
     case "invalid_request":
+    case "invalid_archive":
+      return new InvalidRequestError(detail);
+    case "request_timeout":
+      return new TimeoutError(detail);
     case "internal_error":
       return new IoError(detail);
   }

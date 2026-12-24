@@ -70,33 +70,6 @@ describe("driver without an endpoint", () => {
 (execd ? describe : describe.skip)("driver against execd", () => {
   const driver = () => new Driver({ url: execd!.url, bearer: execd!.token });
 
-  it("answers capabilities, honoring CONFORMANCE_CAPS overrides", async () => {
-    const r = await ask(driver(), { id: 1, op: "capabilities" });
-    expect(r).toMatchObject({
-      ok: {
-        find_printf: true,
-        read_window: true,
-      },
-    });
-    const forced = new Driver({
-      url: execd!.url,
-      bearer: execd!.token,
-      caps: { findPrintf: false, searchEngine: "busybox-grep" },
-    });
-    expect(await ask(forced, { id: 1, op: "capabilities" })).toMatchObject({
-      ok: { find_printf: false, search_engine: "busybox-grep" },
-    });
-  });
-
-  it("reports bytes without an exactness flag and no probe-derived protocol capabilities", async () => {
-    const r = await ask(driver(), { id: 1, op: "capabilities" });
-    expect(Object.keys((r as { ok: object }).ok).sort()).toEqual([
-      "find_printf",
-      "read_window",
-      "search_engine",
-    ]);
-  });
-
   it("maps a wrong bearer to auth for every op", async () => {
     const d = new Driver({ url: execd!.url, bearer: "wrong" });
     expect(await ask(d, { id: 1, op: "capabilities" })).toMatchObject({
@@ -115,16 +88,8 @@ describe("driver without an endpoint", () => {
       { op: "read", path: "/x", offset: -1 },
       { op: "read", path: "/x", max: 1.5 },
       { op: "write", path: "/x", data_b64: "***" },
-      { op: "write_if_unchanged", path: "/x", data_b64: "" },
-      {
-        op: "write_if_unchanged",
-        path: "/x",
-        data_b64: "",
-        expected_mtime: "1",
-      },
       { op: "exec", command: "true", args: "no" },
       { op: "exec", command: "true", args: [1] },
-      { op: "list", path: "/", include_hidden: "yes" },
       { op: "job_start", scope: "s", job: "BAD", command: "true" },
       { op: "job_start", scope: "s", job: "x".repeat(65), command: "true" },
       { op: "job_kill", scope: "s", jobs: ["a/b"] },
@@ -165,15 +130,6 @@ describe("driver without an endpoint", () => {
       id: 5,
       ok: { exists: false },
     });
-    expect(
-      await ask(d, {
-        id: 6,
-        op: "write_if_unchanged",
-        path: `${dir}/a`,
-        data_b64: "",
-        expected_mtime: null,
-      }),
-    ).toMatchObject({ error: { kind: "conflict" } });
     expect(await ask(d, { id: 7, op: "read", path: `${dir}/none` }))
       .toMatchObject({
         error: { kind: "not_found" },
@@ -202,18 +158,6 @@ describe("driver without an endpoint", () => {
     expect(es).toEqual({
       id: 9,
       ok: { stdout_b64: b64("o\n"), stderr_b64: b64("e\n"), exit_code: 0 },
-    });
-    const hit = await ask(d, {
-      id: 10,
-      op: "search",
-      pattern: "hi",
-      root: dir,
-    });
-    expect(hit).toMatchObject({
-      ok: {
-        hits: [{ path: `${dir}/a`, line: 1, text: "hi", is_match: true }],
-        truncated: false,
-      },
     });
   });
 });

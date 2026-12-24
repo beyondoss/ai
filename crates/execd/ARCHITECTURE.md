@@ -156,8 +156,7 @@ a rename, so a reader sees the old file or the new one). The archive routes (K5)
 A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`) and anything else that is not a
 regular file (`400 invalid_request`, the read's answer); read the file's ETag if a condition
 names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
-(`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file; with
-`parents=false` the create fails instead, `404 not_found`, so the check is the create itself);
+(`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file);
 copy the body into it, hashing as it goes; read the ETag again and `decide` again, now that the body has ended (a writer outside
 execd that changed the file during the upload is seen, though K4 promises nothing against one: the window left is the few
 microseconds between that read and the rename); give the temporary what the old file has (below); rename over the target. Both
@@ -204,7 +203,8 @@ not apply to it. The number of requests is bounded by `max_in_flight`. A client 
 thread, and is cut off after 60 s without progress (a stalled write holds its path until then). List and search read at most 200,000 entries
 (`truncated_by: "scan"`); search at most 256 MiB.
 
-List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file), skip `.git`, and give
+List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file) and skip `.git`
+(with `ignore=false` they read no ignore file and walk `.git` too), and give
 entries in depth-first order sorted by name, as `ignore` does; search matches with `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Both walk with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them (the scan budget must count them) and opens ignore files in a way a FIFO blocks. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
@@ -223,7 +223,8 @@ sooner, as on any answer ("A vanished peer, and a slow one").
 
 The ETag hashes the whole file before the first byte, so a read's first byte waits for it: `sha2`'s `asm` feature on arm64.
 A read or stat with `etag=false` hashes nothing and sends no ETag, for a caller that will put no condition on it (with a
-condition header it is `400`).
+condition header it is `400`). A `Range` with `If-Range` is served only when it names the current ETag exactly (`fsops::select`);
+anything else is the whole file, so a resumed download never joins two versions.
 
 ### Archive (`rest/archive.rs`, K5)
 

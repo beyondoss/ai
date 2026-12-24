@@ -9,7 +9,6 @@ import {
   NotFoundError,
   PermissionDeniedError,
 } from "../src/errors.js";
-import { parseDirEntries, parseStat } from "../src/files.js";
 import { compileGlob } from "../src/glob.js";
 import {
   classifySearchFailure,
@@ -276,18 +275,6 @@ describe("a newline in a path", () => {
   });
 });
 
-describe("stat mtime", () => {
-  it("keeps the fraction", () => {
-    expect(parseStat("w\tf\t3\t1793127211.536029123\n")?.mtime).toBe(
-      1793127211.536029123,
-    );
-    expect(parseStat("w\tf\t3\t981173106.000000000\n")?.mtime).toBe(
-      981173106,
-    );
-    expect(parseStat("w\tf\t3\t981173106\n")?.mtime).toBe(981173106);
-  });
-});
-
 describe("a root below a file", () => {
   it("is a root error", () => {
     const f = classifySearchFailure(
@@ -397,80 +384,6 @@ describe("errorFor", () => {
     );
     expect(errorFor("io", "x")).toBeInstanceOf(IoError);
     expect(errorFor("not_found", "x")).toBeInstanceOf(NotFoundError);
-  });
-});
-
-describe("parseStat", () => {
-  it("parses the line, keeping the fraction of the mtime", () => {
-    expect(parseStat("w\tf\t12\t1700000000.9876\n")).toEqual({
-      writable: true,
-      kind: "file",
-      size: 12,
-      mtime: 1700000000.9876,
-    });
-    expect(parseStat("-\td\t4096\t5\n")).toMatchObject({
-      writable: false,
-      kind: "dir",
-    });
-    expect(parseStat("w\to\t0\t0\n")).toMatchObject({ kind: "other" });
-  });
-
-  it("treats a line that does not parse as absent", () => {
-    expect(parseStat("w\tf\tnot-a-number\t5\n")).toBeNull();
-    expect(parseStat("garbage\n")).toBeNull();
-  });
-
-  it("tolerates a stat that failed (0, 0) and a missing mtime", () => {
-    expect(parseStat("w\tf\t0\t0\n")).toMatchObject({ size: 0, mtime: 0 });
-    expect(parseStat("w\tf\t3\t")).toMatchObject({ size: 3, mtime: 0 });
-  });
-});
-
-describe("parseDirEntries (find -printf)", () => {
-  it("skips empty NUL records instead of stopping the listing", () => {
-    const out = ["f\t1\ta", "", "f\t2\tb", ""].join("\0");
-    expect(parseDirEntries(out, 100, true).map((e) => e.name)).toEqual([
-      "a",
-      "b",
-    ]);
-  });
-
-  const rec = (...r: string[]) => r.join("\0") + "\0";
-  it("splits at the first two tabs only, and maps the types", () => {
-    const out = rec("f\t5\ta\tb", "d\t4096\tsub", "p\t0\tfifo");
-    expect(parseDirEntries(out, 100, true)).toEqual([
-      { name: "a\tb", kind: "file", size: 5 },
-      { name: "sub", kind: "dir", size: 4096 },
-      { name: "fifo", kind: "other", size: 0 },
-    ]);
-  });
-
-  it("skips broken links (N) and unstattable entries (?)", () => {
-    expect(
-      parseDirEntries(rec("N\t0\tbroken", "?\t0\tx", "f\t1\tok"), 100, true),
-    ).toHaveLength(1);
-  });
-
-  it("drops hidden names before counting toward the limit", () => {
-    const out = rec("f\t1\t.h1", "f\t1\t.h2", "f\t1\ta", "f\t1\tb", "f\t1\tc");
-    expect(parseDirEntries(out, 2, false).map((e) => e.name)).toEqual([
-      "a",
-      "b",
-    ]);
-    expect(parseDirEntries(out, 2, true).map((e) => e.name)).toEqual([
-      ".h1",
-      ".h2",
-    ]);
-  });
-
-  it("makes an unparseable size 0 and skips a record with fewer than two tabs", () => {
-    expect(parseDirEntries(rec("f\tNaN\tz", "f\tonly"), 10, true)).toEqual([
-      { name: "z", kind: "file", size: 0 },
-    ]);
-  });
-
-  it("keeps a name with a newline whole", () => {
-    expect(parseDirEntries(rec("f\t1\ta\nb"), 10, true)[0]!.name).toBe("a\nb");
   });
 });
 

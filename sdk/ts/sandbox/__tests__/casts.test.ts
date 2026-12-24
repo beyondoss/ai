@@ -21,7 +21,7 @@ const ALLOWED: Record<string, { count: number; why: string }> = {
   },
   "driver-bulk.ts": { count: 1, why: "the conformance driver's own request" },
   "driver-core.ts": {
-    count: 10,
+    count: 8,
     why: "the conformance driver's requests, environment and our own errors",
   },
   "driver-handle.ts": { count: 3, why: "the conformance driver's own request" },

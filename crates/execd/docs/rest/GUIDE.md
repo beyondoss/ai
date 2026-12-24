@@ -616,7 +616,7 @@ of time says `more`, `cursor` and `counted_until`, as above.
 
 ### Write a file
 
-The body is the bytes. Parents are made; with `parents=false` a missing parent is `404 not_found` and nothing is made. A new file is `201`, a replacement `200`. The write is atomic (a temporary file, then a rename):
+The body is the bytes. Parents are made. A new file is `201`, a replacement `200`. The write is atomic (a temporary file, then a rename):
 
 ```sh
 c -X PUT "$H/v1/files?path=src/hello.txt" --data-binary $'hello\nworld\n'
@@ -692,6 +692,13 @@ hello
 A range past the end is `416` with `Content-Range: bytes */12` and `{"error":{"code":"range_not_satisfiable","message":"the file is 12 bytes"}}`.
 A missing path is `404 not_found`. A directory is `400 is_directory`.
 
+To resume a download, send `If-Range` with the etag of the part you have. The range comes back (`206`) only while the file is
+still that one; otherwise the answer is the whole new file (`200`), so two versions are never joined:
+
+```sh
+c "$H/v1/files?path=src/hello.txt" -H 'Range: bytes=6-' -H 'If-Range: "b8f7fca62bff222b81939eb73fed6294"'
+```
+
 ### Stat
 
 ```sh
@@ -729,7 +736,7 @@ c "$H/v1/files/list?path=.&glob=*.rs"
 ```
 
 Without `glob`, one level. With `glob`, files only, at any depth (`depth=` limits it). `.gitignore` is honoured (`src/a.log` is
-ignored above), `.git` is skipped, and entries are sorted. `limit` is 1 to 10000 (default 1000); `truncated` tells you when it cut.
+ignored above), `.git` is skipped, and entries are sorted. `ignore=false` lists ignored files and `.git` too. `limit` is 1 to 10000 (default 1000); `truncated` tells you when it cut.
 
 ### Search file contents
 
@@ -741,7 +748,8 @@ c "$H/v1/files/search?path=.&q=hello&before=0&after=1"
 {"matches":[{"is_match":true,"line":1,"path":"src/hello.txt","text":"hello"},{"is_match":false,"line":2,"path":"src/hello.txt","text":"there"},{"is_match":true,"line":2,"path":"src/main.rs","text":"    println!(\"hello\");"},{"is_match":false,"line":3,"path":"src/main.rs","text":"}"}],"truncated":false}
 ```
 
-`q` is a regex. Other parameters: `literal`, `ignore_case`, `glob` (`!x` excludes), `before`, `after`, `limit` (default 100).
+`q` is a regex. Other parameters: `literal`, `ignore_case`, `glob` (`!x` excludes), `before`, `after`, `limit` (default 100),
+`ignore` (`false` searches ignored files and `.git` too).
 Lines are 1-based and clipped at 500 characters. A bad regex:
 
 ```

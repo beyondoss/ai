@@ -14,6 +14,7 @@ export type {
   JobSpec,
   JobState,
   KeepFields,
+  ListQuery,
   Notify,
   PtyInfo,
   PtySize,
@@ -24,6 +25,7 @@ export type {
   StreamOptions,
   Survivor,
   Transport,
+  WriteCondition,
 } from "./transport.js";
 export {
   DEFAULT_KILL_GRACE_MS,
@@ -32,26 +34,28 @@ export {
   silenceMs,
 } from "./transport.js";
 
-export {
-  BULK_CHUNK_BYTES,
-  BULK_STDERR_BYTES,
-  BULK_TIMEOUT_MS,
-  download,
-  extract,
-  upload,
-} from "./bulk.js";
-export type { Transfer, UploadOptions } from "./bulk.js";
+export { download, extract, upload } from "./bulk.js";
+export type { Transfer } from "./bulk.js";
 
-export { Files, sh } from "./files.js";
+export { Files } from "./files.js";
 export type {
-  Capabilities,
-  CapabilityOverrides,
   DirEntry,
+  EtagStat,
   FilesOptions,
+  Listing,
   ListOptions,
   ReadOptions,
   Stat,
+  Truncation,
+  WriteOptions,
 } from "./files.js";
+
+export type {
+  SearchEngine,
+  SearchHit,
+  SearchQuery,
+  SearchResult,
+} from "./search.js";
 
 export { Job, PtyJob, signalName } from "./job.js";
 export type {
@@ -91,14 +95,8 @@ export type {
 } from "./logs.js";
 export { REGEXP_WINDOW } from "./match-output.js";
 
-export type {
-  SearchEngine,
-  SearchHit,
-  SearchQuery,
-  SearchResult,
-} from "./search.js";
-
 export {
+  ArchiveConflictError,
   AuthError,
   ConflictError,
   ConnectError,
@@ -118,7 +116,9 @@ export {
   NotFoundError,
   NotOfferedError,
   OutputLostError,
+  PartialUploadError,
   PermissionDeniedError,
+  PreconditionFailedError,
   ProtocolError,
   SandboxError,
   SandboxGoneError,

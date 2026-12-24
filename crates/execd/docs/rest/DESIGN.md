@@ -124,13 +124,15 @@ Response shapes (exact; tests assert these and nothing looser):
   `"symlink":"<link text>"` when the path itself is a symlink. `kind` ∈ `file|directory|other`, describing the target (paths
   follow symlinks); a dangling symlink is `404`. `mtime` is RFC 3339 UTC with nanoseconds (the timestamp format Beyond's APIs
   use; precision so an agent can compare). `mode` is a 4-digit octal string, `"0755"` (what `chmod` and `ls` users read;
-  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header. It is the SHA-256 (128 bits) of the file's bytes joined to its device, inode, size, mtime and ctime: it follows the bytes (a same-size rewrite in the same clock tick with the mtime put back is a new ETag) and it follows the commit (a REST write puts a new inode in place, so a write of identical bytes is also a new ETag and compare-and-set has no ABA case). A path that is not a readable regular file is tagged by its metadata alone. `etag=false` on a read or a stat hashes nothing: no `etag` member and no header; with `If-Match`, `If-None-Match` or `If-Range` it is `400 invalid_request`. The default stays the content hash.
+  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header. It is the SHA-256 (128 bits) of the file's bytes joined to its device, inode, size, mtime and ctime: it follows the bytes (a same-size rewrite in the same clock tick with the mtime put back is a new ETag) and it follows the commit (a REST write puts a new inode in place, so a write of identical bytes is also a new ETag and compare-and-set has no ABA case). A path that is not a readable regular file is tagged by its metadata alone. `etag=false` on a read or a stat hashes nothing: no `etag` member and no header; with `If-Match`, `If-None-Match` or `If-Range` it is `400 invalid_request`. The default stays the content hash. A `Range` sent with `If-Range` is served only on a strong match with the current `etag`; anything else (another tag, a weak one, a date) is the whole file, `200` (RFC 9110 13.1.5), so a resumed download never joins two versions.
 - **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated","truncated_by"?}`. `path` relative to the
   requested directory (`a/b.rs` under `depth`/`glob`), sorted component by component in byte order (the order a depth-first walk
   visits names sorted within each directory); a `glob` lists files only. Without `glob`, depth 1; with `glob`, unlimited
   unless `depth` is given. `limit` default 1000 (sandbox-mcp `list_dir`), max 10000 (`fs.rs` `HARD_CAP`). Hidden entries
-  included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`). A glob without `/`
-  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs). The walk reads at most
+  included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`);
+  `ignore=false`, on list and search, honours none and walks `.git` (a folder listing shows what is in the folder). A glob without `/`
+  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs). A folder that
+  can be read but not entered is `permission_denied`, not empty. The walk reads at most
   200,000 entries, as search's: then `truncated_by: "scan"`.
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
@@ -153,7 +155,7 @@ Response shapes (exact; tests assert these and nothing looser):
   worst-case no-match search ends within 3 s p95 warm and about 2 s of read time cold. `rg` has only a per-file `--max-bytes`
   and no whole-search cap (ripgrep GUIDE.md); Daytona's `files/find` documents no limit (daytona.io/docs/en/file-system-operations).
   E2B's and Modal's file APIs were not read.
-- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. Missing parents are made unless `parents=false`, when the create of the temporary file finds none and the answer is `404 not_found`. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
+- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. Missing parents are made. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
   `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
 - **Paths and sizes**: `path` in a stat or `PUT` answer echoes the request's `path` as written. A directory's `size` is

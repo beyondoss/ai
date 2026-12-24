@@ -1,11 +1,12 @@
 /**
  * Layer 1: raw exec behind a small interface a user can replace (ssh, docker exec, a vendor SDK, a
  * test double). The HTTP implementation ({@link HttpTransport}) is the default, not the definition.
- * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else: files are read
- * and deleted through {@link Transport.files}, and written, listed and searched by commands.
+ * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else: files go
+ * through {@link Transport.files}; `mkdir` and `search` are commands.
  */
 
-import type { Schemas } from "./v1.js";
+import type { EtagStat, Listing, Stat } from "./files.js";
+import type { Operations, Schemas } from "./v1.js";
 
 /** Options of one exec call. */
 export interface RunOptions {
@@ -440,6 +441,14 @@ export interface JobOps {
   ): Promise<string[]>;
 }
 
+/** The query of `GET /v1/files/list`. */
+export type ListQuery = Operations["listFiles"]["parameters"]["query"];
+
+/** The conditions of a `PUT /v1/files`. */
+export type WriteCondition = NonNullable<
+  Operations["writeFile"]["parameters"]["header"]
+>;
+
 /** The file routes (`/v1/files`). A refusal is the typed error of its code. */
 export interface FileRoutes {
   /**
@@ -453,6 +462,32 @@ export interface FileRoutes {
 
   /** `DELETE /v1/files`: the path itself; a directory that is not empty needs `recursive`. */
   delete(path: string, recursive: boolean): Promise<void>;
+
+  /** `GET /v1/files/stat`; the answer has an `etag` only when `etag` is asked. */
+  stat(path: string, etag: true): Promise<EtagStat>;
+  stat(path: string, etag: boolean): Promise<Stat>;
+
+  /** `PUT /v1/files`. */
+  write(
+    path: string,
+    data: Uint8Array,
+    condition: WriteCondition,
+  ): Promise<EtagStat>;
+
+  /** `GET /v1/files/list`. */
+  list(query: ListQuery): Promise<Listing>;
+
+  /**
+   * `PUT /v1/files/archive`: a tar, merged into the directory `path`, all of it or none. `body` gives the tar's
+   * chunks from the start each time it is called. What it throws is thrown, and nothing is applied.
+   */
+  uploadArchive(
+    path: string,
+    body: () => AsyncIterator<Uint8Array>,
+  ): Promise<void>;
+
+  /** `GET /v1/files/archive`: the tar's chunks as they arrive. A cut connection throws. */
+  downloadArchive(path: string): AsyncIterable<Uint8Array>;
 }
 
 /**
@@ -486,7 +521,7 @@ export interface Transport {
   /** The sandbox's jobs. */
   readonly jobs: JobOps;
 
-  /** The sandbox's files. A transport without it reads and deletes no file (`not_offered`). */
+  /** The sandbox's files. A transport without it does no file call but `mkdir` (`not_offered`). */
   readonly files?: FileRoutes;
 
   /**
