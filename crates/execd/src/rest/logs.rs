@@ -1,4 +1,4 @@
-//! `GET` and `QUERY /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
+//! `GET` and `POST /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
 //! as the op's own NDJSON stream.
 //!
 //! There is one reader: the `logs` op's (`jobs/logs.rs`). This handler turns the query into its
@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::Method;
-use hyper::header::CONTENT_TYPE;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
@@ -52,9 +51,9 @@ const MAX_LIMIT: u64 = 10_000;
 const MAX_FOLLOW_MS: u64 = 60_000;
 /// A document stops at the first cursor frame past this many bytes of entries.
 const MAX_BYTES: usize = 1 << 20;
-/// The most a `QUERY` body may be: eight of the largest stdin write, 1 MiB. A cursor takes under 64 bytes for each
+/// The most a `POST` body may be: eight of the largest stdin write, 1 MiB. A cursor takes under 64 bytes for each
 /// running program, so it holds the cursor of 16,000 of them.
-const QUERY_MAX_BYTES: usize = 8 * WRITE_MAX;
+const BODY_MAX_BYTES: usize = 8 * WRITE_MAX;
 
 pub(crate) async fn serve(mut call: Call, _op: Op) -> Resp {
     let line = http::Line::new("job", "true");
@@ -75,7 +74,7 @@ fn form_query(raw: &str) -> String {
     pairs.join("&")
 }
 
-/// A `QUERY` body: GET's parameters, a number as a number, `job` as a list. `null` is absent.
+/// A `POST` body: GET's parameters, a number as a number, `job` as a list. `null` is absent.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -96,13 +95,13 @@ struct Body {
     follow_ms: Option<u64>,
 }
 
-/// A read's parameters and its `job`s, from where the method carries them: GET's query string, or `QUERY`'s body.
+/// A read's parameters and its `job`s, from where the method carries them: GET's query string, or `POST`'s body.
 /// `allowed` is the route's parameters. Everything after this is the same for both.
 pub(super) async fn params(
     call: &mut Call,
     allowed: &[&str],
 ) -> Result<(Query, Vec<String>), ApiError> {
-    if call.parts.method == Method::QUERY {
+    if call.parts.method == Method::POST {
         // Boxed: a GET's future does not carry the body's read.
         return Box::pin(body_params(call, allowed)).await;
     }
@@ -113,16 +112,7 @@ pub(super) async fn params(
 async fn body_params(call: &mut Call, allowed: &[&str]) -> Result<(Query, Vec<String>), ApiError> {
     // The body is the whole request: nothing is taken from the URI.
     Query::parse(call.parts.uri.query(), &[])?;
-    let Some(kind) = call.parts.headers.get(CONTENT_TYPE) else {
-        return Err(ApiError::invalid_request(
-            "a QUERY needs `Content-Type: application/json`",
-        ));
-    };
-    let kind = kind.to_str().unwrap_or("").split(';').next().unwrap_or("");
-    if !kind.trim().eq_ignore_ascii_case("application/json") {
-        return Err(ApiError::unsupported_media_type());
-    }
-    let max = QUERY_MAX_BYTES.min(call.ctx.opts.max_request_bytes);
+    let max = BODY_MAX_BYTES.min(call.ctx.opts.max_request_bytes);
     let b: Body = decode(&read_body_of(call, max).await?)?;
     let number = |n: Option<u64>| n.map(|n| n.to_string());
     let flag = |f: Option<bool>| f.map(|f| f.to_string());

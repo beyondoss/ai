@@ -352,7 +352,6 @@ class AsyncHttpTransport:
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
         target: _http.Target | None = None,
-        method: str | None = None,
     ) -> _Response | _Refusal:
         deadline = None
         overdue = ""
@@ -364,10 +363,7 @@ class AsyncHttpTransport:
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
-            target or self._target,
-            self._headers + await self._bearer(refresh) + extra,
-            body,
-            method,
+            target or self._target, self._headers + await self._bearer(refresh) + extra, body
         )
         t = self._target
         try:
@@ -412,12 +408,7 @@ class AsyncHttpTransport:
         await resp.close()
         if parsed.status == 401 and callable(self._token) and not refresh:
             return await self._open_raw(
-                body,
-                timeout_ms,
-                refresh=True,
-                heartbeat_seconds=heartbeat_seconds,
-                target=target,
-                method=method,
+                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds, target=target
             )
         return _Refusal(parsed.status, _wire.retry_after_s(parsed.headers), err_body)
 
@@ -526,12 +517,12 @@ class AsyncHttpTransport:
         return AsyncJobOpened(got.status, lines=_Lines(got, silence_ms / 1000), close=got.close)
 
     async def logs_open(self, params: list[tuple[str, str]], follow: bool) -> AsyncJobOpened:
-        """One ``QUERY /v1/logs`` with these parameters: what the endpoint answered, never retried. With
+        """One ``POST /v1/logs`` with these parameters: what the endpoint answered, never retried. With
         ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
         body."""
         ms = None if follow else LOGS_TIMEOUT_MS
         target = _http.parse_url(_wire.logs_url(self.url, []))
-        got = await self._open_raw(_wire.logs_body(params), ms, target=target, method="QUERY")
+        got = await self._open_raw(_wire.logs_body(params), ms, target=target)
         if isinstance(got, _Refusal):
             return AsyncJobOpened(got.status, got.retry_after_s, lines=_one_line(got.body))
         if not follow:
@@ -549,13 +540,10 @@ class AsyncHttpTransport:
         self, route: str, params: list[tuple[str, str]], body: bytes | None
     ) -> AsyncJobOpened:
         """As :meth:`~beyond_sandbox.transport.HttpTransport.logs_query`."""
-        method = None
         if body is None:
-            method, body, params = "QUERY", _wire.logs_body(params), []
+            body, params = _wire.logs_body(params), []
         url = _wire.logs_url(self.url, params, f"v1/logs/{route}")
-        got = await self._open_raw(
-            body, LOGS_TIMEOUT_MS, target=_http.parse_url(url), method=method
-        )
+        got = await self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url))
         if isinstance(got, _Refusal):
             return AsyncJobOpened(got.status, got.retry_after_s, lines=_one_line(got.body))
         try:

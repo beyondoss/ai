@@ -129,16 +129,14 @@ pub fn begin(
     {
         return None;
     }
-    // A HEAD is its GET without the body; a QUERY is its GET with the parameters in a body.
+    // A HEAD is its GET without the body.
     let head = method == "HEAD";
-    let query = method == "QUERY";
-    let m = if head || query {
+    let m = if head {
         "get".to_string()
     } else {
         method.to_ascii_lowercase()
     };
-    // What only a body can be refused for is not in the GET the document has: the generic error.
-    let tmpl = template(bare).filter(|_| !(query && matches!(status, 413 | 415)));
+    let tmpl = template(bare);
     let op = tmpl.and_then(|t| DOC["paths"][t].get(&m).map(|o| (t, o)));
     let ct = header(headers, "content-type")
         .map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase());

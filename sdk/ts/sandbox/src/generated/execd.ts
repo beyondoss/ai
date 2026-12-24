@@ -181,11 +181,15 @@ export interface paths {
         };
         /**
          * Read a scope's job logs
-         * @description The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose entries would pass about 1 MiB as written is cut to the newest that fit, with `more: true`. Also `QUERY` (RFC 10008), which OpenAPI 3.0 cannot describe: the same parameters as the members of an `application/json` body (numbers and booleans as such, `job` an array), with no query string. Use it when the `cursor` is long. A body over 1 MiB is `413 too_large`, another media type `415 unsupported_media_type`. `QUERY` is safe to send again: a gateway in front may answer `503` with `Retry-After` to a large one for a sleeping sandbox.
+         * @description The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose entries would pass about 1 MiB as written is cut to the newest that fit, with `more: true`. Also `POST`, with these in a JSON body: use it when the `cursor` is long.
          */
         get: operations["readLogs"];
         put?: never;
-        post?: never;
+        /**
+         * Read a scope's job logs, with the parameters in the body
+         * @description `GET /v1/logs` with its parameters as the members of a JSON body and no query string: for a `cursor` or `before` too long for a request head (it names every running program). The answer is the same, and a cursor from either is read by the other. It changes nothing: it is safe to send again.
+         */
+        post: operations["readLogsByBody"];
         delete?: never;
         options?: never;
         head?: never;
@@ -201,11 +205,15 @@ export interface paths {
         };
         /**
          * Which fields a scope's logs have
-         * @description The fields of the lines that are JSON objects, their type and commonest values, of the lines `GET /v1/logs` would give for the same filters. At most 200 fields, and 100 values of 128 bytes counted per field; `capped` says one was reached. An answer that ran out of time says `more`, `cursor` and `counted_until`: its counts are of what was read. Also `QUERY` (RFC 10008), which OpenAPI 3.0 cannot describe: the same parameters as the members of an `application/json` body (numbers and booleans as such, `job` an array), with no query string. Use it when the `cursor` is long. A body over 1 MiB is `413 too_large`, another media type `415 unsupported_media_type`. `QUERY` is safe to send again: a gateway in front may answer `503` with `Retry-After` to a large one for a sleeping sandbox.
+         * @description The fields of the lines that are JSON objects, their type and commonest values, of the lines `GET /v1/logs` would give for the same filters. At most 200 fields, and 100 values of 128 bytes counted per field; `capped` says one was reached. An answer that ran out of time says `more`, `cursor` and `counted_until`: its counts are of what was read. Also `POST`, with these in a JSON body: use it when the `cursor` is long.
          */
         get: operations["readLogFields"];
         put?: never;
-        post?: never;
+        /**
+         * Which fields a scope's logs have, with the parameters in the body
+         * @description `GET /v1/logs/fields` with its parameters as the members of a JSON body and no query string: for a `cursor` too long for a request head (it names every running program). The answer is the same, and a cursor from either is read by the other. It changes nothing: it is safe to send again.
+         */
+        post: operations["readLogFieldsByBody"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1076,6 +1084,89 @@ export interface components {
              * @description With `more`: the time of the newest line counted.
              */
             counted_until?: string | null;
+        };
+        /** @description The parameters of `GET /v1/logs` as members, each meaning the same. */
+        LogsRequest: {
+            /**
+             * @description The job namespace; `id` is unique within one. Default `""`.
+             * @default
+             */
+            scope?: string;
+            /**
+             * @description Read every scope's jobs, each entry carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.
+             * @default false
+             */
+            all_scopes?: boolean;
+            /** @description Only these jobs: each its name, or its id when it has none (default: every job of the scope). */
+            job?: string[];
+            /** @description Only this run of the name. */
+            run?: number;
+            /**
+             * @description `stdout`, `stderr` or `both`.
+             * @default both
+             * @enum {string}
+             */
+            stream?: "stdout" | "stderr" | "both";
+            /** @description Only lines this query takes: words and "phrases" (any case), `/regex/`, `field:value` on JSON lines (`level:>=warn`, `status:>=500`), `AND`, `OR`, `-x`. A space means AND. `started`, `exited` and `gap` are always given. */
+            query?: string;
+            /**
+             * @description With each match, up to this many lines before and after it, of the same run and stream. Matching lines then say `match`.
+             * @default 0
+             */
+            context?: number;
+            /** @description Only entries from this time on, the time included: how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time with its zone. A relative time is fixed when the first request arrives and carried in the `cursor` and `before`; sent again with them it is accepted and the carried time wins. Read oldest first; with `tail`, the newest inside the range. */
+            since?: string;
+            /** @description Only entries before this time, the time excluded. Written as `since` is. With `follow`, the stream ends once this time has passed and everything before it was given. `400` when it is not after `since`. */
+            until?: string;
+            /** @description The page of the newest `tail` (default 100) matching lines older than an earlier answer: that answer's `before`, with the same `job`, `run`, `stream`, `query`, `context`, `since`, `until` and scope. Not with `cursor`, `limit` or `follow`. */
+            before?: string;
+            /**
+             * @description Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{"cursor":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{"error":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100); with a `cursor`, `tail` and `since` are accepted and the cursor wins. With `until`, ends with a cursor frame saying `end` once it has passed. Not with `follow_ms` or `before`.
+             * @default false
+             */
+            follow?: boolean;
+            /** @description Where to resume: the `cursor` of an earlier answer to the same query (`limit` and `follow_ms` may differ). */
+            cursor?: string;
+            /** @description The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. With none of `cursor`, `limit`, `since`, `before` or `tail`, the read is `tail=100`. Not with `cursor` (but with `follow`, where the cursor wins) or `limit`. The whole tail is one document. A part of a long line counts as a line. */
+            tail?: number;
+            /** @description With `since` or `cursor` (or alone, from the oldest kept): at most this many lines (1 to 10000; 1000 when absent), oldest first. */
+            limit?: number;
+            /**
+             * @description The same read, and only when that has nothing to give, wait up to this many milliseconds (at most 60000) for an entry to come.
+             * @default 0
+             */
+            follow_ms?: number;
+        };
+        /** @description The parameters of `GET /v1/logs/fields` as members, each meaning the same. */
+        LogFieldsRequest: {
+            /**
+             * @description The job namespace; `id` is unique within one. Default `""`.
+             * @default
+             */
+            scope?: string;
+            /**
+             * @description Read every scope's jobs, each entry carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.
+             * @default false
+             */
+            all_scopes?: boolean;
+            /** @description Only these jobs: each its name, or its id when it has none (default: every job of the scope). */
+            job?: string[];
+            /** @description Only this run of the name. */
+            run?: number;
+            /**
+             * @description `stdout`, `stderr` or `both`.
+             * @default both
+             * @enum {string}
+             */
+            stream?: "stdout" | "stderr" | "both";
+            /** @description Lines at or after this time: `10m`, `2h` or RFC 3339. */
+            since?: string;
+            /** @description Lines before this time. */
+            until?: string;
+            /** @description Only the fields of the lines this query takes. */
+            query?: string;
+            /** @description From an answer that said `more`: read the rest. */
+            cursor?: string;
         };
     };
     responses: never;
@@ -2004,7 +2095,7 @@ export interface operations {
                     "application/x-ndjson": components["schemas"]["LogsFrame"];
                 };
             };
-            /** @description A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is not one, or is over 512 bytes, is `invalid_query`: the message says what was expected, and `error.at` is the mistake's place in the query as sent, counted in characters from 0, when that is certain. A member a `QUERY` body has and this route does not is `unknown_field`. Error codes: `invalid_request`, `invalid_query`, `unknown_field`, `cursor_query_mismatch`. */
+            /** @description A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is not one, or is over 512 bytes, is `invalid_query`: the message says what was expected, and `error.at` is the mistake's place in the query as sent, counted in characters from 0, when that is certain. Error codes: `invalid_request`, `invalid_query`, `cursor_query_mismatch`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2033,6 +2124,99 @@ export interface operations {
             };
             /** @description The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Kept output could not be read. Nothing past it was given: the same cursor reads it once the disk answers. Error codes: `internal_error`. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time), or the answers being sent hold all the memory they may (`search_busy` too). Error codes: `overloaded`, `retiring`, `search_busy`. */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After": number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readLogsByBody: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Seconds between heartbeats on a stream (or leading spaces on a long one-shot). Out of range or absent: 5. */
+                "Keepalive-Ping-Interval"?: components["parameters"]["keepalive"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogsRequest"];
+            };
+        };
+        responses: {
+            /** @description `LogsPage`, or with `follow=true` a stream of `LogsFrame` lines. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogsPage"];
+                    "application/x-ndjson": components["schemas"]["LogsFrame"];
+                };
+            };
+            /** @description A malformed number, any query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is not one, or is over 512 bytes, is `invalid_query`: the message says what was expected, and `error.at` is the mistake's place in the query as sent, counted in characters from 0, when that is certain. A member the route does not have is `unknown_field`. Error codes: `invalid_request`, `unknown_field`, `invalid_query`, `cursor_query_mismatch`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Missing or wrong bearer token. Error codes: `unauthorized`. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The token may not read logs. Error codes: `forbidden`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The body is over 1 MiB or the server's limit. Error codes: `too_large`. */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2128,6 +2312,95 @@ export interface operations {
             };
             /** @description The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Kept output could not be read: nothing is counted. Error codes: `internal_error`. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Try again: another search is running, the answers being sent hold all the memory they may, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`. */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After": number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readLogFieldsByBody: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogFieldsRequest"];
+            };
+        };
+        responses: {
+            /** @description `LogFields`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogFields"];
+                };
+            };
+            /** @description A malformed or unknown parameter or member, a calculation that is refused, a `query` that is not one (`invalid_query`: `error.at` is the mistake's place in it, counted in characters from 0, when that is certain), or a `cursor` made by other filters or another window (`cursor_query_mismatch`: start again without it). A member the route does not have is `unknown_field`. Error codes: `invalid_request`, `unknown_field`, `invalid_query`, `cursor_query_mismatch`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Missing or wrong bearer token. Error codes: `unauthorized`. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The token may not read logs. Error codes: `forbidden`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The body is over 1 MiB or the server's limit. Error codes: `too_large`. */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

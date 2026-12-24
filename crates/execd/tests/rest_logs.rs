@@ -338,9 +338,9 @@ async fn a_bad_query_is_a_400_and_a_bad_cursor_is_refused() {
         let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
         assert_error(&r, 400, "invalid_request");
     }
-    let r = rest.call("POST", "/v1/logs", &[], b"").await;
+    let r = rest.call("PUT", "/v1/logs", &[], b"").await;
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow"), Some("GET, QUERY"));
+    assert_eq!(r.header("allow"), Some("GET, POST"));
 }
 
 /// `tail=N`: the newest N lines in one document with `more` false, and a cursor after them; a long poll on an

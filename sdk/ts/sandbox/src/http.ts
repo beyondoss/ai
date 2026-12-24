@@ -143,7 +143,7 @@ type BodyRead = Awaited<
 
 /** One HTTP request of this client. */
 export interface Request {
-  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "QUERY";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** A function makes a fresh stream each time the request is sent. */
   body?: string | Uint8Array | (() => ReadableStream<Uint8Array>) | undefined;
   /**
@@ -162,7 +162,7 @@ export interface Request {
 }
 
 /**
- * The log parameters as a `QUERY`'s body: numbers and booleans as such, `job` as a list. A value that is not one stays
+ * The log parameters as a `POST`'s body: numbers and booleans as such, `job` as a list. A value that is not one stays
  * a string, for the endpoint to refuse.
  */
 function queryBody(query: URLSearchParams): string {
@@ -427,14 +427,13 @@ export class HttpTransport implements Transport {
     }
   }
 
-  /** `QUERY v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
+  /** `POST v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
   async openLogs(
     query: URLSearchParams,
     options: { follow: boolean; signal?: AbortSignal },
   ): Promise<JobOpened> {
     return this.beside("v1/logs", new URLSearchParams(), {
       ...options,
-      method: "QUERY",
       body: queryBody(query),
     });
   }
@@ -445,14 +444,13 @@ export class HttpTransport implements Transport {
     query: URLSearchParams,
     options: { body?: string; signal?: AbortSignal },
   ): Promise<JobOpened> {
-    // A read's parameters go in a QUERY's body; aggregations has its own body and keeps them in the URL.
+    // A read's parameters go in the body; aggregations has its own body and keeps them in the URL.
     const read = route === "fields";
     return this.beside(
       `v1/logs/${route}`,
       read ? new URLSearchParams() : query,
       {
         ...options,
-        method: read ? "QUERY" : "POST",
         body: read ? queryBody(query) : options.body,
         follow: false,
       },
@@ -464,7 +462,6 @@ export class HttpTransport implements Transport {
     path: string,
     query: URLSearchParams,
     options: {
-      method: "QUERY" | "POST";
       follow: boolean;
       body: string | undefined;
       signal?: AbortSignal;
@@ -474,7 +471,7 @@ export class HttpTransport implements Transport {
     const own = new URL(this.url).searchParams;
     for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
     const ex = await this.request(url.href, {
-      method: options.method,
+      method: "POST",
       body: options.body,
       deadlineMs: options.follow ? undefined : LOGS_DEADLINE_MS,
       signal: options.signal,

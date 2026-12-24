@@ -1,8 +1,8 @@
-//! `QUERY /v1/logs` and `/v1/logs/fields` (RFC 10008): `GET`'s parameters in a JSON body, for the cursor that no
-//! longer fits a request head. Against the real binary.
+//! `POST /v1/logs` and `/v1/logs/fields`: `GET`'s parameters in a JSON body, for the cursor that no longer
+//! fits a request head. Against the real binary.
 //!
 //! ```sh
-//! cargo test -p beyond-execd --test logs_query
+//! cargo test -p beyond-execd --test logs_post
 //! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -22,7 +22,7 @@ use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-/// The most a `QUERY` body may be (`rest/logs.rs` `QUERY_MAX_BYTES`).
+/// The most a `POST` body may be (`rest/logs.rs` `BODY_MAX_BYTES`).
 const MAX_BODY: usize = 1 << 20;
 /// execd's request head buffer (`http.rs` `HTTP_BUF`).
 const HEAD: usize = 16 * 1024;
@@ -46,7 +46,7 @@ async fn start(a: SocketAddr, name: &str, script: &str) {
 }
 
 async fn query(rest: &Rest, path: &str, body: &Value) -> (u16, Value) {
-    let r = rest.json("QUERY", path, body).await;
+    let r = rest.json("POST", path, body).await;
     (r.status, r.json())
 }
 
@@ -55,27 +55,20 @@ async fn get(rest: &Rest, path: &str) -> (u16, Value) {
     (r.status, r.json())
 }
 
-/// One request over HTTP/2 without TLS: the status, `accept-query` and the body.
-async fn h2(
-    a: SocketAddr,
-    method: &str,
-    path: &str,
-    content_type: Option<&str>,
-    body: Vec<u8>,
-) -> (u16, Option<String>, Value) {
+/// One request over HTTP/2 without TLS: the status and the body.
+async fn h2(a: SocketAddr, method: &str, path: &str, body: Vec<u8>) -> (u16, Value) {
     let sock = TcpStream::connect(a).await.unwrap();
     let (mut sender, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(sock))
             .await
             .unwrap();
     let conn = tokio::spawn(conn);
-    let mut req = hyper::Request::builder()
+    let req = hyper::Request::builder()
         .method(method)
-        .uri(format!("http://execd{path}"));
-    if let Some(ct) = content_type {
-        req = req.header("content-type", ct);
-    }
-    let req = req.body(Full::new(Bytes::from(body))).unwrap();
+        .uri(format!("http://execd{path}"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
     let got = tokio::time::timeout(Duration::from_secs(30), sender.send_request(req))
         .await
         .expect("an h2 head within 30 s")
@@ -83,12 +76,8 @@ async fn h2(
     let (parts, body) = got.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     conn.abort();
-    let accept = parts
-        .headers
-        .get("accept-query")
-        .map(|v| v.to_str().unwrap().to_owned());
     let doc = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (parts.status.as_u16(), accept, doc)
+    (parts.status.as_u16(), doc)
 }
 
 /// The status a `GET` of a path longer than the head buffer is answered with. Only the buffer's worth is sent: execd
@@ -110,7 +99,7 @@ async fn too_long_a_get(a: SocketAddr, path: &str) -> String {
         .to_owned()
 }
 
-/// Read by `QUERY` to the end: how often each job's line came, and the cursor of the first page.
+/// Read by `POST` to the end: how often each job's line came, and the cursor of the first page.
 async fn every_page(rest: &Rest, limit: usize) -> (BTreeMap<String, u32>, String) {
     let mut seen = BTreeMap::new();
     let mut body = json!({ "scope": "s", "limit": limit });
@@ -132,10 +121,10 @@ async fn every_page(rest: &Rest, limit: usize) -> (BTreeMap<String, u32>, String
     }
 }
 
-/// With more running programs than a cursor in a request head can name, `GET`'s second page is `431` and `QUERY`
+/// With more running programs than a cursor in a request head can name, `GET`'s second page is `431` and `POST`
 /// reads every line exactly once; the same for the fields, and over HTTP/2.
 #[tokio::test]
-async fn a_cursor_too_long_for_get_reads_every_line_once_by_query() {
+async fn a_cursor_too_long_for_get_reads_every_line_once_by_post() {
     let (_execd, rest, a) = rig(&[]);
     let mut running = 0;
     for total in [1000, 2000] {
@@ -187,23 +176,16 @@ async fn a_cursor_too_long_for_get_reads_every_line_once_by_query() {
         let (status, doc) = query(&rest, "/v1/logs/fields", &body).await;
         assert_eq!(status, 200, "{doc}");
         let body = json!({ "scope": "s", "limit": 300, "cursor": cursor }).to_string();
-        let (status, _, doc) = h2(
-            a,
-            "QUERY",
-            "/v1/logs",
-            Some("application/json"),
-            body.into(),
-        )
-        .await;
+        let (status, doc) = h2(a, "POST", "/v1/logs", body.into()).await;
         assert_eq!(status, 200, "{doc}");
         assert!(!doc["entries"].as_array().unwrap().is_empty());
     }
 }
 
-/// The same request by `GET` and by `QUERY` has the same answer, a refusal included, and a cursor or a `before`
+/// The same request by `GET` and by `POST` has the same answer, a refusal included, and a cursor or a `before`
 /// from one is read by the other.
 #[tokio::test]
-async fn get_and_query_answer_alike() {
+async fn get_and_post_answer_alike() {
     let (_execd, rest, a) = rig(&[]);
     start(
         a,
@@ -227,7 +209,7 @@ async fn get_and_query_answer_alike() {
     let cursor = page["cursor"].as_str().unwrap().to_owned();
     let (_, tail) = get(&rest, "/v1/logs?scope=s&tail=3").await;
     let before = tail["before"].as_str().unwrap().to_owned();
-    // A cursor from QUERY is the one GET gives, and GET reads on from it.
+    // A cursor from POST is the one GET gives, and GET reads on from it.
     let (_, theirs) = query(&rest, "/v1/logs", &json!({ "scope": "s", "limit": 3 })).await;
     assert_eq!(theirs, page);
 
@@ -388,17 +370,14 @@ async fn get_and_query_answer_alike() {
         ("/v1/logs", "", "invalid_request"),
         ("/v1/logs?scope=s", "{}", "invalid_request"),
     ] {
-        let r = rest.call("QUERY", path, &[JSON], body.as_bytes()).await;
+        let r = rest.call("POST", path, &[JSON], body.as_bytes()).await;
         assert_error(&r, 400, code);
     }
-    let r = rest.call("POST", "/v1/logs", &[], b"").await;
-    assert_error(&r, 405, "method_not_allowed");
-    assert_eq!(r.header("allow"), Some("GET, QUERY"));
 }
 
-/// A body of one byte over the bound is `413`, a body that is not said to be JSON is refused, over both versions.
+/// A body of one byte over the bound is `413`, over both versions.
 #[tokio::test]
-async fn a_body_has_a_bound_and_a_content_type() {
+async fn a_body_has_a_bound() {
     let (_execd, rest, a) = rig(&[]);
     let padded = |len: usize| {
         let mut body = br#"{"scope":"s"}"#.to_vec();
@@ -406,21 +385,21 @@ async fn a_body_has_a_bound_and_a_content_type() {
         body
     };
     for route in ["/v1/logs", "/v1/logs/fields"] {
-        let r = rest.call("QUERY", route, &[JSON], &padded(MAX_BODY)).await;
+        let r = rest.call("POST", route, &[JSON], &padded(MAX_BODY)).await;
         assert_eq!(r.status, 200);
         let r = rest
-            .call_big("QUERY", route, &[JSON], &padded(MAX_BODY + 1))
+            .call_big("POST", route, &[JSON], &padded(MAX_BODY + 1))
             .await;
         assert_error(&r, 413, "too_large");
         for (len, status) in [(MAX_BODY, 200), (MAX_BODY + 1, 413)] {
-            let (got, _, doc) = h2(a, "QUERY", route, Some("application/json"), padded(len)).await;
+            let (got, doc) = h2(a, "POST", route, padded(len)).await;
             assert_eq!(got, status, "{doc}");
         }
     }
 
     // No declared length: the bound holds on what arrives.
     let mut sock = TcpStream::connect(a).await.unwrap();
-    let head = "QUERY /v1/logs HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let head = "POST /v1/logs HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
     sock.write_all(head.as_bytes()).await.unwrap();
     let body = padded(MAX_BODY + 1);
     sock.write_all(format!("{:x}\r\n", body.len()).as_bytes())
@@ -444,32 +423,6 @@ async fn a_body_has_a_bound_and_a_content_type() {
         "{}",
         String::from_utf8_lossy(&raw)
     );
-
-    let r = rest.call("QUERY", "/v1/logs", &[], b"{}").await;
-    assert_error(&r, 400, "invalid_request");
-    let r = rest
-        .call(
-            "QUERY",
-            "/v1/logs",
-            &[("Content-Type", "text/plain")],
-            b"{}",
-        )
-        .await;
-    assert_error(&r, 415, "unsupported_media_type");
-    assert_eq!(r.header("accept-query"), Some("application/json"));
-    let r = rest
-        .call(
-            "QUERY",
-            "/v1/logs",
-            &[("Content-Type", "Application/JSON; charset=utf-8")],
-            b"{}",
-        )
-        .await;
-    assert_eq!(r.status, 200);
-    let (status, _, doc) = h2(a, "QUERY", "/v1/logs", None, b"{}".to_vec()).await;
-    assert_eq!(status, 400, "{doc}");
-    let (status, accept, _) = h2(a, "QUERY", "/v1/logs", Some("text/plain"), b"{}".to_vec()).await;
-    assert_eq!((status, accept.as_deref()), (415, Some("application/json")));
 }
 
 /// A client that leaves part way through its body gives back its place.
@@ -479,7 +432,7 @@ async fn a_client_that_leaves_mid_body_holds_nothing() {
     let answers = async |want: u16| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let r = support::http::send(a, "QUERY", "/v1/logs", &[JSON], b"{}").await;
+            let r = support::http::send(a, "POST", "/v1/logs", &[JSON], b"{}").await;
             if r.status == want {
                 return;
             }
@@ -488,7 +441,7 @@ async fn a_client_that_leaves_mid_body_holds_nothing() {
         }
     };
     let mut sock = TcpStream::connect(a).await.unwrap();
-    let head = "QUERY /v1/logs HTTP/1.1\r\nHost: execd\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"sc";
+    let head = "POST /v1/logs HTTP/1.1\r\nHost: execd\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"sc";
     sock.write_all(head.as_bytes()).await.unwrap();
     answers(503).await;
     drop(sock);
@@ -497,24 +450,20 @@ async fn a_client_that_leaves_mid_body_holds_nothing() {
     assert_eq!(status, 200);
 }
 
-/// `QUERY` is a read wherever `GET` is one: the bearer is asked the same, the probes answer it without one, and a
-/// long poll and a follow are the ones `GET` has.
+/// `POST` is a read wherever `GET` is one: the bearer is asked the same, and a long poll
+/// and a follow are the ones `GET` has.
 #[tokio::test]
-async fn a_query_is_a_read() {
+async fn a_post_is_a_read() {
     let (_execd, _, a) = rig(&[("EXECD_BEARER", "secret")]);
     let anon = Rest::new(a, None);
-    let r = anon.json("QUERY", "/v1/logs", &json!({})).await;
+    let r = anon.json("POST", "/v1/logs", &json!({})).await;
     assert_error(&r, 401, "unauthorized");
-    for path in ["/livez", "/healthz"] {
-        let r = anon.call("QUERY", path, &[], b"").await;
-        assert_eq!(r.status, 200, "{path}");
-    }
 
     let (_execd, rest, a) = rig(&[]);
     start(a, "web", "echo one; exec sleep 600").await;
     let mut follow = rest
         .open(
-            "QUERY",
+            "POST",
             "/v1/logs",
             &[JSON],
             br#"{"scope":"s","follow":true}"#,

@@ -397,7 +397,6 @@ class HttpTransport:
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
         target: _http.Target | None = None,
-        method: str | None = None,
     ) -> _Response | _Refusal:
         """POST ``body``; the response once its head is read, or the refusal a non-2xx answer is."""
         deadline = None
@@ -410,7 +409,7 @@ class HttpTransport:
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
-            target or self._target, self._headers + self._bearer(refresh) + extra, body, method
+            target or self._target, self._headers + self._bearer(refresh) + extra, body
         )
         sock = self._connect(deadline, overdue)
         reader = _http.ResponseReader()
@@ -443,12 +442,7 @@ class HttpTransport:
         resp.close()
         if reader.status == 401 and callable(self._token) and not refresh:
             return self._open_raw(
-                body,
-                timeout_ms,
-                refresh=True,
-                heartbeat_seconds=heartbeat_seconds,
-                target=target,
-                method=method,
+                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds, target=target
             )
         return _Refusal(reader.status, _wire.retry_after_s(reader.headers), err_body)
 
@@ -560,12 +554,12 @@ class HttpTransport:
         return JobOpened(got.status, lines=_Lines(got, silence_ms / 1000), close=got.close)
 
     def logs_open(self, params: list[tuple[str, str]], follow: bool) -> JobOpened:
-        """One ``QUERY /v1/logs`` with these parameters: what the endpoint answered, never retried. With
+        """One ``POST /v1/logs`` with these parameters: what the endpoint answered, never retried. With
         ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
         body."""
         ms = None if follow else LOGS_TIMEOUT_MS
         target = _http.parse_url(_wire.logs_url(self.url, []))
-        got = self._open_raw(_wire.logs_body(params), ms, target=target, method="QUERY")
+        got = self._open_raw(_wire.logs_body(params), ms, target=target)
         if isinstance(got, _Refusal):
             return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
         if not follow:
@@ -582,14 +576,13 @@ class HttpTransport:
     def logs_query(
         self, route: str, params: list[tuple[str, str]], body: bytes | None
     ) -> JobOpened:
-        """One ``/v1/logs/fields`` (a ``QUERY``) or ``/v1/logs/aggregations`` (a ``POST`` of ``body``): the status,
+        """One ``POST`` of ``/v1/logs/fields``, or of ``/v1/logs/aggregations`` with ``body``: the status,
         and the one line is the answer's body."""
-        # A read's parameters go in a QUERY's body; aggregations has its own body and keeps them in the URL.
-        method = None
+        # A read's parameters go in the body; aggregations has its own body and keeps them in the URL.
         if body is None:
-            method, body, params = "QUERY", _wire.logs_body(params), []
+            body, params = _wire.logs_body(params), []
         url = _wire.logs_url(self.url, params, f"v1/logs/{route}")
-        got = self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url), method=method)
+        got = self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url))
         if isinstance(got, _Refusal):
             return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
         try:

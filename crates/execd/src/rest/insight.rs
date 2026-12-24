@@ -1,4 +1,4 @@
-//! `GET`/`QUERY /v1/logs/fields` and `POST /v1/logs/aggregations` (DESIGN.md "Logs"): which fields the lines have, and
+//! `GET`/`POST /v1/logs/fields` and `POST /v1/logs/aggregations` (DESIGN.md "Logs"): which fields the lines have, and
 //! counts of them over time. Both are [`logs_query`]'s [`FieldCatalog`] and [`Aggregator`] as a sink of the one
 //! reader ([`Answer`]): each line is counted as the reader gives it, borrowed, and no text of it is written.
 //!

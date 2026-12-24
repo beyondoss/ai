@@ -71,8 +71,6 @@ mod tests {
     }
 
     const METHODS: [&str; 5] = ["get", "put", "post", "delete", "patch"];
-    /// The paths whose `GET` is also `QUERY`.
-    const QUERY_TOO: [&str; 2] = ["/v1/logs", "/v1/logs/fields"];
 
     /// The document's `(METHOD, path)` pairs under `/v1/` and `/openapi.json`.
     fn documented(doc: &serde_json::Value) -> Vec<(String, String)> {
@@ -103,18 +101,18 @@ mod tests {
     fn the_document_lists_exactly_the_routes_the_router_resolves() {
         let doc = doc();
         let ops = documented(&doc);
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeMap::new();
         for (m, p) in &ops {
             let (op, _) = resolve(m, &concrete(p))
                 .unwrap_or_else(|e| panic!("{m} {p} is documented but the router says {e:?}"));
-            assert!(
-                seen.insert(format!("{op:?}")),
-                "{op:?} is documented twice ({m} {p})"
-            );
+            // One path may take an operation by two methods (the logs reads); two paths never.
+            let at = seen.entry(format!("{op:?}")).or_insert(p);
+            assert_eq!(*at, p, "{op:?} is documented on two paths ({m} {p})");
         }
         let want: BTreeSet<String> = all_ops().into_iter().map(|o| format!("{o:?}")).collect();
         assert_eq!(
-            seen, want,
+            seen.into_keys().collect::<BTreeSet<_>>(),
+            want,
             "an operation the router has and the document lacks"
         );
         // Every other method on a documented path is `405` and its `Allow` is the documented methods.
@@ -123,17 +121,11 @@ mod tests {
             if !path.starts_with("/v1/") {
                 continue;
             }
-            let mut have: BTreeSet<String> = METHODS
+            let have: BTreeSet<String> = METHODS
                 .iter()
                 .filter(|m| item.get(**m).is_some())
                 .map(|m| m.to_uppercase())
                 .collect();
-            // OpenAPI 3.0 has no `query` operation: these paths say it in their `get`'s text.
-            if QUERY_TOO.contains(&path.as_str()) {
-                let get = resolve("GET", &concrete(path)).expect("a GET").0;
-                assert_eq!(resolve("QUERY", &concrete(path)).expect("a QUERY").0, get);
-                have.insert("QUERY".to_owned());
-            }
             for m in ["GET", "PUT", "POST", "DELETE", "PATCH"] {
                 if have.contains(m) {
                     continue;

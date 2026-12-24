@@ -1,4 +1,4 @@
-"""``sandbox.logs()``: the output of the sandbox's jobs as typed entries, read from ``QUERY /v1/logs``.
+"""``sandbox.logs()``: the output of the sandbox's jobs as typed entries, read from ``POST /v1/logs``.
 
 The one promise is that no entry is lost or repeated while the loop runs. A ``follow`` stream is a list of entries
 with ``{"cursor": ".."}`` frames between them, each covering everything before it: entries are handed over only

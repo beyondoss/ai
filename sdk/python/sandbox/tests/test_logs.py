@@ -1,4 +1,4 @@
-"""``sandbox.logs()``: against a server that speaks the wire of ``QUERY /v1/logs`` (pages, ``follow`` frames, cuts),
+"""``sandbox.logs()``: against a server that speaks the wire of ``POST /v1/logs`` (pages, ``follow`` frames, cuts),
 and, without ``follow``, against a real loopback execd."""
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ class Server:
         server = self
 
         class H(BaseHTTPRequestHandler):
-            def do_QUERY(self) -> None:
+            def do_POST(self) -> None:
                 server.get(self)
 
             def log_message(self, *args: object) -> None:

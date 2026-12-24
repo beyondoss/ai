@@ -363,7 +363,7 @@ impl Wire {
                 };
                 let cursor = from.map(|f| kept(&lock(&self.book).cursors, &f));
                 let before = before.as_ref().map(|b| kept(&lock(&self.book).befores, b));
-                // A read on from a place goes by QUERY, a first one by GET.
+                // A read on from a place goes by POST, a first one by GET.
                 if cursor.is_some() || before.is_some() {
                     let mut body = json!({ "scope": scope });
                     let cut = tail.map_or(("limit", u64::from(limit)), |n| ("tail", u64::from(n)));
@@ -380,7 +380,7 @@ impl Wire {
                     if let Some(ms) = follow_ms {
                         body["follow_ms"] = json!(ms);
                     }
-                    Request::json("QUERY", "/v1/logs", &body)
+                    Request::json("POST", "/v1/logs", &body)
                 } else {
                     let on = follow_ms.map_or_else(String::new, |ms| format!("&follow_ms={ms}"));
                     let cut =

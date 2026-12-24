@@ -151,7 +151,7 @@ def logs_url(url: str, params: Sequence[tuple[str, str]], route: str = "v1/logs"
 
 
 def logs_body(params: Sequence[tuple[str, str]]) -> bytes:
-    """The log parameters as a ``QUERY``'s body: numbers and booleans as such, ``job`` as a list. A value that is
+    """The log parameters as a ``POST``'s body: numbers and booleans as such, ``job`` as a list. A value that is
     not one stays a string, for the endpoint to refuse."""
     body: dict[str, object] = {}
     jobs: list[str] = []

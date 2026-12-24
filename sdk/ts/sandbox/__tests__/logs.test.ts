@@ -15,7 +15,7 @@ import {
 } from "../src/index.js";
 import type { LogEntry, Logs, LogsOptions } from "../src/index.js";
 
-// ---- a server that speaks the wire of `QUERY /v1/logs` ------------------------------------------
+// ---- a server that speaks the wire of `POST /v1/logs` ------------------------------------------
 
 const T = "2026-12-22T17:00:00.000000000Z";
 const line = (n: number): LogEntry => ({
@@ -75,7 +75,7 @@ async function server(
         });
         res.end(JSON.stringify({ error: { code, message: `no: ${code}` } }));
       };
-      if (req.method !== "QUERY" || url.pathname !== "/v1/logs") {
+      if (req.method !== "POST" || url.pathname !== "/v1/logs") {
         return fail(404, "not_found");
       }
       const conn: Conn = script.shift() ?? {};
