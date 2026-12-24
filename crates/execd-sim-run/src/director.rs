@@ -214,6 +214,8 @@ struct Director<'p> {
     dying: bool,
     /// What the calls under way must do while a disk point is held.
     due: Vec<Due>,
+    /// The runs execd was seen to accept a stop of (`stop.accepted`), each with the history's length then.
+    accepted: Vec<(String, usize)>,
     addr: SocketAddrV4,
     idle: Held,
     idle_cgroups: BTreeSet<String>,
@@ -388,6 +390,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         },
         dying: false,
         due: Vec::new(),
+        accepted: Vec::new(),
         addr: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
         idle: Held::default(),
         idle_cgroups: BTreeSet::new(),
@@ -818,6 +821,11 @@ impl Director<'_> {
 
     fn arrived(&mut self, a: Arrival) {
         self.heard = Instant::now();
+        if a.point == "stop.accepted"
+            && let Some(run) = self.run_at(&a)
+        {
+            self.accepted.push((run, self.events.len()));
+        }
         let marked = self.job_of(&a).and_then(|m| self.marks.get(&m).cloned());
         let mut candidates = match (a.call.filter(|c| self.calls.contains_key(c)), marked) {
             // The request execd says it is, and the start of the job it names.
@@ -1122,7 +1130,9 @@ impl Director<'_> {
     /// If a disk point is held and call `id` stops or signals a command that runs, note what it must
     /// still do. A call the director holds somewhere else owes nothing while it does.
     fn expect_effect(&mut self, id: u32) {
-        if !self.held.iter().any(|h| disk(&h.point))
+        // A dying execd owes nothing, whatever is still heard from it.
+        if self.dying
+            || !self.held.iter().any(|h| disk(&h.point))
             || self.held.iter().any(|h| h.step == id && !disk(&h.point))
             || self.due.iter().any(|d| d.call == id)
         {
@@ -1174,6 +1184,19 @@ impl Director<'_> {
             let took = due.since.elapsed();
             if !happened && took < Duration::from_millis(PROBE_BOUND_MS) {
                 waiting.push(due);
+                continue;
+            }
+            // A client that left before execd took its request up is owed nothing. A stop execd did
+            // accept is carried out with or without its client.
+            let unanswered = self
+                .calls
+                .get(&due.call)
+                .is_some_and(|c| !c.open && c.answer.is_none());
+            let taken = self
+                .accepted
+                .iter()
+                .any(|(run, at)| *run == due.run && *at >= due.from);
+            if !happened && unanswered && !taken {
                 continue;
             }
             let stops = self
