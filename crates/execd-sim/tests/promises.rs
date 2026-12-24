@@ -670,7 +670,7 @@ fn p3_a_removal_no_sync_let_be_written_takes_the_output() {
 
 #[test]
 fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_status() {
-    let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
+    let back = |refused: bool, steps: &[&str], died: bool, code: i32, gap: bool| {
         let mut h = H::default();
         h.start("r1", None);
         h.wrote("r1", "1\n2\n");
@@ -684,8 +684,8 @@ fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_s
             });
         }
         h.answer(id, Answer::Ok);
-        if wrote {
-            h.point("ledger.append", None);
+        for step in steps {
+            h.point(step, None);
         }
         if died {
             h.events.push(Event::Fault(Fault::KillExecd));
@@ -698,15 +698,19 @@ fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_s
         h.settle(&[("r1", &[])], &[("r1", Some(code))]);
         h
     };
-    back(true, false, true, -1, true).holds();
-    back(false, false, true, -1, true).breaks(P10);
-    back(true, true, true, -1, true).breaks(P10);
-    back(true, false, false, -1, true).breaks(P10);
+    back(true, &[], true, -1, true).holds();
+    back(false, &[], true, -1, true).breaks(P10);
+    back(true, &["ledger.append", "ledger.sync"], true, -1, true).breaks(P10);
+    back(true, &["ledger.rename", "ledger.folding"], true, -1, true).breaks(P10);
+    // Killed at the write itself.
+    back(true, &["ledger.append"], true, -1, true).holds();
+    back(true, &["ledger.write", "ledger.rename"], true, -1, true).holds();
+    back(true, &[], false, -1, true).breaks(P10);
     // Its own status, which its keeper left, is no lie; another is.
-    back(true, false, true, 0, true).holds();
-    back(true, false, true, 7, true).breaks(P10);
-    back(true, true, true, 0, true).breaks(P10);
-    back(true, false, true, -1, false).breaks(P10);
+    back(true, &[], true, 0, true).holds();
+    back(true, &[], true, 7, true).breaks(P10);
+    back(true, &["ledger.append", "ledger.sync"], true, 0, true).breaks(P10);
+    back(true, &[], true, -1, false).breaks(P10);
 }
 
 #[test]
