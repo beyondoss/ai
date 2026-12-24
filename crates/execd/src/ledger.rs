@@ -32,6 +32,10 @@
 //! restart and the server's stop, so a name's next run is never
 //! one that was issued.
 //!
+//! **Who writes.** A thread of the ledger's own, started with the server ([`Ledger::queue`]): a write needs no
+//! thread to be made and never runs on one that serves requests. It is not the sync thread below, so a hung
+//! `fsync` holds no append.
+//!
 //! **What a machine crash can lose.** A change is in the page cache when [`Ledger::save`] returns, and a thread of the
 //! ledger's own `fsync`s it at once: the log's bytes, and the directory when a name in it is new. No answer waits for it
 //! and it holds no lock. One sync runs and at most one more is asked for, however many changes land meanwhile, so a
@@ -565,6 +569,19 @@ pub(crate) struct Ledger {
     sync: Option<mpsc::SyncSender<()>>,
     syncs: Arc<Syncs>,
     aside: std::sync::atomic::AtomicBool,
+    /// The writer thread's queue (`None`: it did not start, or the ledger keeps nothing).
+    writer: Option<mpsc::Sender<Queued>>,
+}
+
+/// One write for the writer thread.
+pub(crate) type Queued = Box<dyn FnOnce() + Send>;
+
+/// The writer thread: each write in the order it was asked for, until the ledger is dropped. A write that panics
+/// drops its answer, which its caller reads as not written.
+fn write_loop(asked: &mpsc::Receiver<Queued>) {
+    for write in asked {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+    }
 }
 
 /// What the ledger, its sync thread and the retry (`jobs::start_ledger_retry`) tell each other.
@@ -693,6 +710,7 @@ impl Ledger {
             sync: None,
             syncs: Arc::default(),
             aside: Default::default(),
+            writer: None,
         }
     }
 
@@ -744,12 +762,27 @@ impl Ledger {
                 }) {
                     syncs.count("cannot start the jobs ledger's sync thread", &e);
                 }
+                // A thread of its own, never the sync's: a write must go through while an `fsync` hangs.
+                let (writer, rx) = mpsc::channel();
+                let writer = match fault::io(At::LedgerWriter, Who::Path(dir), || {
+                    std::thread::Builder::new()
+                        .name("execd-ledger-write".into())
+                        .stack_size(256 << 10)
+                        .spawn(move || write_loop(&rx))
+                }) {
+                    Ok(_) => Some(writer),
+                    Err(e) => {
+                        syncs.count("cannot start the jobs ledger's writer thread", &e);
+                        None
+                    }
+                };
                 Self {
                     dir: Some(dir.to_path_buf()),
                     state: std::sync::Mutex::new(Log::none()),
                     sync: Some(tx),
                     syncs,
                     aside: Default::default(),
+                    writer,
                 }
             }
             Err(e) => {
@@ -774,6 +807,24 @@ impl Ledger {
     /// An ended job's output could not be synced.
     pub(crate) fn output_unsynced(&self, e: &std::io::Error) {
         self.syncs.count("cannot sync an ended job's output", e);
+    }
+
+    /// Have the writer thread run `write`, after the writes already asked of it. Without that thread `write` is
+    /// dropped, never run here: the caller's thread serves requests, and a disk that hangs would hang them all.
+    pub(crate) fn queue(&self, write: Queued) {
+        // A ledger that keeps nothing has no thread, and its writes touch no disk.
+        if self.dir.is_none() {
+            return write();
+        }
+        if let Some(writer) = &self.writer
+            && writer.send(write).is_ok()
+        {
+            return;
+        }
+        let gone = std::io::Error::other("the writer thread is gone");
+        self.syncs.count("cannot save the jobs ledger", &gone);
+        self.syncs.unwritten.store(true, Ordering::Release);
+        self.syncs.failed.notify_one();
     }
 
     /// Ask for the change just written to be synced, off this thread.

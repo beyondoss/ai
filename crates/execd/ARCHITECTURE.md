@@ -681,8 +681,13 @@ Each of the three costs that scales with the table is answered here:
   answers `"saved": false` the same way (`tests/faults.rs`, red under `mut_keep_hides_unsaved`); `remove` still answers as
   it did. A restart while every retry still fails loses the change (`tests/cleanup.rs`, red under
   `mut_ledger_no_retry`; `tests/silent.rs`, red under `mut_start_hides_unsaved`).
-- **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
-  of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
+- **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on the
+  ledger's writer thread, one write per change of a job's life, and the change's own answer awaits it. The thread is started with
+  the server, so a write needs no thread to be made and is never run on a serving one, at the process limit included
+  (`tests/faults.rs`); should it not start, that is logged at error and every write fails (`saved: false`, a keyed start refused).
+  Writes run in the order asked, one at a time (the ledger's lock serialized them already); one asked for is made even if the
+  caller stops waiting, and keeps its turn until done, so at most `DISK_WRITERS` are queued. It is not the sync thread: a write
+  goes through while an `fsync` hangs. What awaiting it keeps is
   the promise the inline write made — when a `start` answers, the file names the job; when a `remove` answers, it does not — and
   what it gives back is everybody else's latency: with every ledger write held 300 ms, an unrelated `GET /livez` waited 601 ms
   before and 0.4 ms after at 256 (1206 -> 0.4 at 1024, 3917 -> 0.4 at 4096). The request that asked still waits for its own
@@ -794,7 +799,7 @@ pass acts on at most 64 jobs (`SWEEP_ACTIONS_MAX`) and wakes itself if it hit th
 in whole seconds (`Phase::Ended.at` is epoch seconds) and follow the wall clock: a clock step moves them.
 
 **Atomic and idempotent.** The decision and the state change are one critical section per job; the filesystem and the ledger are one
-pass **off the runtime thread** (`proc::off_runtime`), one ledger write per sweep, ledger first: the entry stops naming the spool and
+pass **off the runtime thread** (the write on the ledger's writer, the unlinks on a thread of their own), one ledger write per sweep, ledger first: the entry stops naming the spool and
 names the offset, then the spool is unlinked. A crash between the two leaves a spool no entry names, which the next
 start deletes (`Spool::retain`; `a_crash_after_the_ledger_write_leaves_no_spool_behind`, through the `sweep_after_save` seam). A
 second sweep finds nothing held and nothing due (`a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart` compares the ledger
@@ -1976,6 +1981,7 @@ for a signal in one-shot, a late background write possibly lost in one-shot) are
   already running are unaffected, and everything works again, with no descriptor leaked, once the limit clears. With no descriptor
   left to accept with, the accept loop frees its spare descriptor and answers each waiting connection `503` rather than leaving it in the kernel's queue with no answer (`a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`); the soft limit is raised to the hard limit at start (`the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`). The `/proc` scans that run off the runtime
   (`proc::off_runtime`) fall back to running in place when no thread can be created, since `tokio::task::spawn_blocking` panics there.
+  Ledger writes do not: they have a thread of their own from the start.
 
 ### Descriptor exhaustion, the cap on requests in flight, and job output off the runtime
 
