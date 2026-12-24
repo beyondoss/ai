@@ -179,7 +179,7 @@ points! {
     FilesRename "files.rename" EFFECT Blocking "rest/fsops.rs: the write becomes visible";
     FilesUnlink "files.unlink" EFFECT Blocking "rest/fsops.rs: an uncommitted temporary removed";
     FilesDelete "files.delete" EFFECT Blocking "rest/fsops.rs: a delete";
-    UploadApply "upload.apply" EFFECT Blocking "rest/archive/journal.rs: a run of the apply's steps";
+    UploadApply "upload.apply" EFFECT Async "rest/archive/journal.rs: a run of the apply's steps";
     UploadMkdir "upload.journal.mkdir" EFFECT Blocking "rest/archive/journal.rs: the journals' directory";
     UploadCreate "upload.journal.create" EFFECT Blocking "rest/archive/journal.rs: a record written aside";
     UploadWrite "upload.journal.write" WRITE Blocking "rest/archive/journal.rs: its bytes";
