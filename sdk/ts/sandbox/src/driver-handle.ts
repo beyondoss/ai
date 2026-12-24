@@ -44,10 +44,11 @@ export const HANDLE_OPS = [
   "handles_wipe",
 ] as const;
 
+// The protocol's end (DRIVER.md) is the wire's: a lost job's status is -1.
 const endJson = (e: JobEnd): Json => ({
-  exit_code: e.exitCode,
+  exit_code: e.type === "lost" ? -1 : e.exitCode,
   signal: e.signal,
-  status: e.status,
+  status: e.status ?? -1,
   ended_at: e.endedAt === null ? null : e.endedAt.getTime() / 1000,
 });
 

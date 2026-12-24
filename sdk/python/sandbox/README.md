@@ -109,7 +109,8 @@ offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` r
 | `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, name, retain_bytes, stdin, pty, hold, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold=True` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output(offset=, text=, gaps=)`                                                                                              | the output from `offset` (default: the handle's position, or `"seen"`)                                                                                                            |
 | `job.collect(offset=, remove=)`                                                                                                  | `output()` to the end plus the end: a `Collected(end, output, stdout, stderr, dropped)`                                                                                           |
-| `job.wait(timeout=, remove=)`                                                                                                    | the end `JobEnd(exit_code, signal, status, ended_at)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills                        |
+| `job.wait(timeout=, remove=)`                                                                                                    | the end, a `JobEnd`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills                                                          |
+| `job.wait_for_output(str \| re.Pattern, timeout=)`                                                                               | return once the job has printed it (see Waiting for output); never kills                                                                                                          |
 | `job.info()`                                                                                                                     | `JobInfo` (state, command, args, label, end, `started_at`, `ended_at`, offsets, kept, seen); `JobGoneError` once removed or reused                                                |
 | `job.kill(grace_ms=, remove=)` / `job.send_signal("SIGINT")`                                                                     | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                        |
 | `job.remove()`                                                                                                                   | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                 |
@@ -140,6 +141,20 @@ hides it too). A later `keep()` without `notify` removes it. A callback is a hin
 reattach does, with `list`. Times come from the sandbox's records: `info()` has `started_at` and `ended_at`, and a `JobEnd` has the same
 `ended_at`, read from the end's own frame (`None` from an endpoint that does not send one, never the client's clock).
 
+### Waiting for output
+
+```python
+server = sb.jobs.start("npm", ["run", "start"])
+server.wait_for_output(re.compile(r"listening on :\d+\n"), timeout=30)
+```
+
+It searches stdout and stderr, each by itself, from the oldest output still kept, so a line printed before the call counts,
+and it leaves `output()`'s position alone. A string is found however the output is cut into chunks. A compiled pattern is
+matched against output as it arrives, so `$` means the end of what has arrived, and a match longer than 16,384 characters
+may be missed. Only that much is held, however much the job prints. If the job ends first it raises
+`EndedBeforeOutputError` (`code` `ended_before_output`), with `end`, the end of the `output` and `dropped`: when `dropped`
+is above 0 some output was never searched, so the text may have been printed.
+
 ### Terminals
 
 A job started with `pty=Pty(cols, rows)` runs on a terminal and its handle is a `PtyJob` (`AsyncPtyJob` for asyncio). The terminal belongs
@@ -169,8 +184,9 @@ screen = b"".join(c.data for c in view.output()).decode()
 # `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 ```
 
-`exit_code` is `None` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`, not a host number): the sandbox
-is Linux whatever your machine is. A non-zero exit is a result, never an error. `wait(remove=True)` deletes the job once its end
+A `JobEnd` is `JobExited(exit_code, status)`, `JobKilled(signal, status)` or `JobLost` (the sandbox no longer knows how it
+ended), each with `ended_at` and `type`; narrow it with `isinstance`. `exit_code` is `None` unless the shell exited, and
+`signal` is its Linux name (`"SIGKILL"`, not a host number) or `None`: the sandbox is Linux whatever your machine is. A non-zero exit is a result, never an error. `wait(remove=True)` deletes the job once its end
 was handed to you, and only that incarnation; leave it off and the job and its end stay for every other reader until
 `job.remove()`.
 

@@ -64,6 +64,7 @@ export type {
   KillOptions,
   OutputOptions,
   SignalName,
+  WaitForOutputOptions,
   WaitOptions,
 } from "./job.js";
 export { Jobs } from "./jobs.js";
@@ -86,6 +87,7 @@ export type {
   LogsOptions,
   LogStarted,
 } from "./logs.js";
+export { REGEXP_WINDOW } from "./match-output.js";
 
 export type {
   SearchEngine,
@@ -99,6 +101,7 @@ export {
   ConflictError,
   ConnectError,
   DiskFullError,
+  EndedBeforeOutputError,
   EndpointError,
   errorFor,
   InvalidQueryError,

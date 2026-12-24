@@ -1,5 +1,6 @@
 import { concat, utf8 } from "./bytes.js";
 import {
+  EndedBeforeOutputError,
   InvalidRequestError,
   JobGoneError,
   JobRunningError,
@@ -12,6 +13,7 @@ import type { HeldInit, TermCell } from "./held.js";
 import { checkPtySize } from "./job-calls.js";
 import type { JobCalls } from "./job-calls.js";
 import type { Kernel } from "./kernel/kernel.js";
+import { Matcher } from "./match-output.js";
 import { JOB_SIGNALS } from "./transport.js";
 import type {
   AttachOptions,
@@ -32,17 +34,32 @@ export type SignalName =
   | "SIGTERM"
   | "SIGKILL";
 
-/** How a job ended. */
-export interface JobEnd {
-  /** The exit code; `null` when a signal killed the shell. */
-  exitCode: number | null;
-  /** The Linux signal name that killed the shell (`"SIGKILL"`, `"SIGSEGV"`); `null` when it exited. */
-  signal: string | null;
-  /** The shell's status as the wire reports it: the exit code, or 128 plus the signal number. */
-  status: number;
-  /** When the job ended: the time `info` reports, from the end's own frame; `null` from an endpoint that does not say. */
-  endedAt: Date | null;
-}
+/**
+ * How a job ended. `type` narrows it: a job either `exited` with a code, was `killed` by a signal, or was `lost`
+ * (the sandbox no longer knows how it ended, after it restarted or lost the job's keeper).
+ */
+export type JobEnd =
+  & {
+    /** When the job ended: the time `info` reports, from the end's own frame; `null` from an endpoint that does not say. */
+    endedAt: Date | null;
+  }
+  & (
+    | {
+      type: "exited";
+      exitCode: number;
+      signal: null;
+      /** The shell's status as the wire reports it: the exit code, or 128 plus the signal number. */
+      status: number;
+    }
+    | {
+      type: "killed";
+      exitCode: null;
+      /** The Linux signal name that killed the shell (`"SIGKILL"`, `"SIGSEGV"`). */
+      signal: string;
+      status: number;
+    }
+    | { type: "lost"; exitCode: null; signal: null; status: null }
+  );
 
 /** A piece of a job's output. `T` is `Uint8Array`, or `string` with `encoding: "utf8"`. */
 export interface Chunk<T = Uint8Array> {
@@ -85,6 +102,9 @@ export interface WaitOptions {
   onReconnecting?: AttachOptions["onReconnecting"];
   signal?: AbortSignal;
 }
+
+/** Options of {@link Job.waitForOutput}: those of {@link Job.wait}, with nothing to remove. */
+export type WaitForOutputOptions = Omit<WaitOptions, "remove">;
 
 export interface CollectOptions {
   from?: number;
@@ -209,47 +229,60 @@ export function signalName(n: number): string {
   return SIGNAL_NAMES[n] ?? `SIG${n}`;
 }
 
+/** How much of the end of the output {@link EndedBeforeOutputError} carries, in UTF-16 units. */
+const OUTPUT_TAIL = 4096;
+
 const endedAtOf = (s: number | undefined): Date | null =>
   s === undefined || s <= 0 ? null : new Date(s * 1000);
 
-function endOfFrame(f: JobFrame): JobEnd | undefined {
-  if (f.type === "exit") {
+/** execd's status for a job whose end nobody saw: no exit status is negative. */
+const LOST_CODE = -1;
+
+function endOf(
+  status: number,
+  signal: number | undefined,
+  ended: number | undefined,
+): JobEnd {
+  const endedAt = endedAtOf(ended);
+  if (signal !== undefined) {
     return {
-      exitCode: f.code,
-      signal: null,
-      status: f.code,
-      endedAt: endedAtOf(f.ended),
-    };
-  }
-  if (f.type === "signal") {
-    return {
+      type: "killed",
       exitCode: null,
-      signal: signalName(f.signal),
-      status: 128 + f.signal,
-      endedAt: endedAtOf(f.ended),
+      signal: signalName(signal),
+      status,
+      endedAt,
     };
   }
+  return status === LOST_CODE ? lost(endedAt) : {
+    type: "exited",
+    exitCode: status,
+    signal: null,
+    status,
+    endedAt,
+  };
+}
+
+const lost = (endedAt: Date | null): JobEnd => ({
+  type: "lost",
+  exitCode: null,
+  signal: null,
+  status: null,
+  endedAt,
+});
+
+function endOfFrame(f: JobFrame): JobEnd | undefined {
+  if (f.type === "exit") return endOf(f.code, undefined, f.ended);
+  if (f.type === "signal") return endOf(128 + f.signal, f.signal, f.ended);
   return undefined;
 }
 
 /** A job as the wire lists it, in this surface's shape. */
 export function infoOf(w: JobInfoWire): JobInfo {
-  let end: JobEnd | null = null;
-  if (w.code !== null) {
-    end = w.signal !== undefined
-      ? {
-        exitCode: null,
-        signal: signalName(w.signal),
-        status: w.code,
-        endedAt: endedAtOf(w.ended),
-      }
-      : {
-        exitCode: w.code,
-        signal: null,
-        status: w.code,
-        endedAt: endedAtOf(w.ended),
-      };
-  }
+  const end = w.state === "lost"
+    ? lost(endedAtOf(w.ended))
+    : w.code === null
+    ? null
+    : endOf(w.code, w.signal, w.ended);
   return {
     id: w.id,
     state: w.state === "gone" ? "lost" : w.state,
@@ -283,11 +316,12 @@ function offsetOf(name: string, v: number): number {
 function deadline(
   ms: number | undefined,
   outer: AbortSignal | undefined,
+  missed = "the job did not end",
 ): { signal: AbortSignal | undefined; done(): void } {
   if (ms === undefined) return { signal: outer, done: () => {} };
   const c = new AbortController();
   const t = setTimeout(
-    () => c.abort(new TimeoutError(`the job did not end within ${ms} ms`)),
+    () => c.abort(new TimeoutError(`${missed} within ${ms} ms`)),
     ms,
   );
   (t as { unref?: () => void }).unref?.();
@@ -572,6 +606,77 @@ export class Job {
     }
     this.#end = end;
     return end;
+  }
+
+  /**
+   * Resolve once the job has printed `pattern` on stdout or stderr (each is searched by itself, as UTF-8). It reads
+   * from the oldest output still kept, so what was printed before the call counts, and it leaves the handle's
+   * position alone. It never kills the job.
+   *
+   * A string is found however the output is cut into chunks. A `RegExp` is matched against output as it arrives,
+   * so `$` means the end of what has arrived (end a pattern with `\n` to wait for a whole line), and a match
+   * longer than {@link REGEXP_WINDOW} may be missed.
+   *
+   * If the job ends first: {@link EndedBeforeOutputError}, with how it ended and the end of its output; its
+   * `dropped` says when output was lost, and so the pattern may have been printed. `timeoutMs` is
+   * {@link TimeoutError}.
+   */
+  async waitForOutput(
+    pattern: string | RegExp,
+    options: WaitForOutputOptions = {},
+  ): Promise<void> {
+    if (pattern === "") {
+      throw new InvalidRequestError("nothing to wait for: the text is empty");
+    }
+    const what = typeof pattern === "string"
+      ? JSON.stringify(pattern.slice(0, 200))
+      : String(pattern).slice(0, 200);
+    const d = deadline(
+      options.timeoutMs,
+      options.signal,
+      `job ${this.id} did not print ${what}`,
+    );
+    const streams = {
+      stdout: { match: new Matcher(pattern), decoder: new TextDecoder() },
+      stderr: { match: new Matcher(pattern), decoder: new TextDecoder() },
+    };
+    let tail = "";
+    let dropped = 0;
+    let end: JobEnd | undefined;
+    const frames = held(this.calls.transport.jobs, this.#init(0), {
+      mark: this.mark,
+      ...this.#req({ ...options, ...(d.signal ? { signal: d.signal } : {}) }),
+    });
+    try {
+      for await (const f of frames) {
+        if (f.type === "gap") {
+          dropped += f.bytes;
+          for (const s of Object.values(streams)) {
+            s.match.gap();
+            s.decoder = new TextDecoder();
+          }
+        } else if (f.type === "output") {
+          const s = streams[f.stream];
+          const text = s.decoder.decode(f.data, { stream: true });
+          if (s.match.push(text)) return;
+          tail = (tail + text).slice(-OUTPUT_TAIL);
+        } else end = endOfFrame(f) ?? end;
+      }
+    } finally {
+      await frames.return();
+      d.done();
+    }
+    throwIfAborted(d.signal);
+    if (end === undefined) {
+      throw new ProtocolError("the job stream ended before the job's end");
+    }
+    this.#end = end;
+    // A character the output ended in the middle of.
+    for (const s of Object.values(streams)) {
+      const rest = s.decoder.decode();
+      if (rest !== "" && s.match.push(rest)) return;
+    }
+    throw new EndedBeforeOutputError(this.id, what, end, tail, dropped);
   }
 
   /** The job as the sandbox lists it now. {@link JobGoneError} when it is gone or the id names another incarnation. */

@@ -96,6 +96,7 @@ d("the Job handle, against a loopback execd", () => {
     await job.signal("SIGKILL");
     const end = await job.wait();
     expect(end).toEqual({
+      type: "killed",
       exitCode: null,
       signal: "SIGKILL",
       status: 137,

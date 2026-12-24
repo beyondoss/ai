@@ -9,7 +9,7 @@ from typing import Any
 
 from .errors import InvalidRequestError
 from .jobs import AsyncJob, AsyncPtyJob, Job, PtyJob
-from .models import Collected, JobEnd, JobInfo, Notify, Pty
+from .models import Collected, JobEnd, JobInfo, JobLost, Notify, Pty
 
 Result = dict[str, Any]
 
@@ -67,10 +67,12 @@ def _b64(b: bytes) -> str:
 
 
 def _end(e: JobEnd) -> Result:
+    # The protocol's end (DRIVER.md) is the wire's: a lost job's status is -1.
+    lost = isinstance(e, JobLost)
     return {
-        "exit_code": e.exit_code,
+        "exit_code": -1 if lost else e.exit_code,
         "signal": e.signal,
-        "status": e.status,
+        "status": -1 if lost else e.status,
         "ended_at": None if e.ended_at is None else e.ended_at.timestamp(),
     }
 

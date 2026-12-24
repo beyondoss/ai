@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import re
 import threading
 import uuid
 from typing import Any, AsyncIterator, Callable, Generator, Literal, Sequence, overload
@@ -28,6 +29,7 @@ from . import _kernel as K
 from ._held import Term
 from ._job import Shaper, cursor_of, info_of, split_cursor
 from ._jobcalls import AsyncJobCalls, JobCalls
+from ._match import Search
 from .atransport import AsyncJobTransport
 from .errors import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
 from .models import (
@@ -311,6 +313,46 @@ class Job(_Handle):
         end = _ended(shaper)
         self._end = end
         return end
+
+    def wait_for_output(
+        self,
+        pattern: str | re.Pattern[str],
+        timeout: float | None = None,
+        *,
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> None:
+        """Return once the job has printed ``pattern`` on stdout or stderr (each is searched by itself, as UTF-8).
+        It reads from the oldest output still kept, so what was printed before the call counts, and it leaves
+        :attr:`position` alone. It never kills the job.
+
+        A string is found however the output is cut into chunks. A compiled pattern is matched against output as it
+        arrives, so ``$`` means the end of what has arrived (end a pattern with ``\\n`` to wait for a whole
+        line), and a match longer than 16,384 characters may be missed.
+
+        If the job ends first: :class:`~beyond_sandbox.EndedBeforeOutputError`, with how it ended and the end of its
+        output; its ``dropped`` says when output was lost, and so the pattern may have been printed. ``timeout``
+        seconds raises :class:`~beyond_sandbox.TimeoutError`."""
+        search = Search(pattern)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            0,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+            timeout=timeout,
+            term=self._term,
+        )
+        try:
+            for ev in frames:
+                if search.take(ev):
+                    return
+        finally:
+            frames.close()
+        if search.end is not None:
+            self._end = search.end
+        search.finish(self.id)
 
     def info(self) -> JobInfo:
         """The job as the sandbox lists it now; :class:`~beyond_sandbox.JobGoneError` when it is gone or the id
@@ -734,6 +776,36 @@ class AsyncJob(_Handle):
         end = _ended(shaper)
         self._end = end
         return end
+
+    async def wait_for_output(
+        self,
+        pattern: str | re.Pattern[str],
+        timeout: float | None = None,
+        *,
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> None:
+        """As :meth:`Job.wait_for_output`. Cancelling the task detaches too."""
+        search = Search(pattern)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            0,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+            timeout=timeout,
+            term=self._term,
+        )
+        try:
+            async for ev in frames:
+                if search.take(ev):
+                    return
+        finally:
+            await _aclose(frames)
+        if search.end is not None:
+            self._end = search.end
+        search.finish(self.id)
 
     async def info(self) -> JobInfo:
         for w in await self._calls.list(self.scope):

@@ -1,4 +1,6 @@
 /** The error vocabulary of FILES-OVER-EXEC.md section 3.1 (plus `unsupported`, which only a driver reports). */
+import type { JobEnd } from "./job.js";
+
 export type ErrorKind =
   | "not_found"
   | "is_directory"
@@ -140,6 +142,7 @@ function codeOfSentence(said: string): string | undefined {
 
 /** The sandbox sends no hint, so the client says what to do next for the codes where there is something to do. */
 const HINTS: Readonly<Record<string, string>> = {
+  ended_before_output: "Read `end` and `output` to see why the job stopped.",
   job_exists: "Pick another id, or remove the job first.",
   name_taken: "Kill the job that holds the name, or pick another name.",
   key_conflict: "Use a new idempotency key for a different command or id.",
@@ -381,6 +384,54 @@ export class JobRunningError extends ConflictError {
   constructor(detail: string, id: string, options?: { cause?: unknown }) {
     super(detail, options);
     this.id = id;
+  }
+}
+
+const endText = (end: JobEnd): string =>
+  end.type === "exited"
+    ? `exited with code ${end.exitCode}`
+    : end.type === "killed"
+    ? `was killed by ${end.signal}`
+    : "was lost (how it ended is unknown)";
+
+/**
+ * `waitForOutput`: the job ended and the text was not found. `dropped` or a `lost` end mean some output was never
+ * read, so it may have been printed.
+ */
+export class EndedBeforeOutputError extends ConflictError {
+  readonly id: string;
+  /** How the job ended. */
+  readonly end: JobEnd;
+  /** The end of the output that was read, up to 4096 UTF-16 units. */
+  readonly output: string;
+  /** Bytes of output that were lost and so were never searched. */
+  readonly dropped: number;
+
+  constructor(
+    id: string,
+    what: string,
+    end: JobEnd,
+    output: string,
+    dropped: number,
+  ) {
+    const unsure = dropped > 0
+      ? `${what} was not in the output that was still kept, and ${dropped} bytes were dropped, so it may have been printed`
+      : end.type === "lost"
+      ? `${what} was not in the output that was read, and it may have been printed`
+      : undefined;
+    super(
+      unsure === undefined
+        ? `job ${id} ${endText(end)} without printing ${what}`
+        : `job ${id} ${endText(end)}; ${unsure}`,
+    );
+    this.id = id;
+    this.end = end;
+    this.output = output;
+    this.dropped = dropped;
+  }
+
+  override get code(): string {
+    return "ended_before_output";
   }
 }
 

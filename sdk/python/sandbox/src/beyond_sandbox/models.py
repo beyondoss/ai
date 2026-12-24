@@ -317,16 +317,43 @@ class Transfer:
 
 
 @dataclass(frozen=True, slots=True)
-class JobEnd:
-    """How a job ended. ``exit_code`` is None when a signal killed the shell (the name says which: ``signal`` is the
-    Linux name, ``"SIGKILL"``, never a host number); ``status`` is the wire's: the exit code, or 128 + the signal."""
+class JobExited:
+    """The shell exited by itself. ``status`` is the wire's: the exit code."""
 
-    exit_code: int | None
-    signal: str | None
+    exit_code: int
     status: int
     #: When the job ended: the time ``info`` reports, from the end's own frame; None from an endpoint that does
     #: not say.
     ended_at: datetime | None = None
+    signal: None = None
+    type: Literal["exited"] = "exited"
+
+
+@dataclass(frozen=True, slots=True)
+class JobKilled:
+    """A signal killed the shell. ``signal`` is the Linux name, ``"SIGKILL"``, never a host number; ``status`` is
+    128 + its number."""
+
+    signal: str
+    status: int
+    ended_at: datetime | None = None
+    exit_code: None = None
+    type: Literal["killed"] = "killed"
+
+
+@dataclass(frozen=True, slots=True)
+class JobLost:
+    """The sandbox no longer knows how the job ended (it restarted, or lost the job's keeper)."""
+
+    ended_at: datetime | None = None
+    exit_code: None = None
+    signal: None = None
+    status: None = None
+    type: Literal["lost"] = "lost"
+
+
+#: How a job ended. Narrow it with ``isinstance`` or on ``type``.
+JobEnd = Union[JobExited, JobKilled, JobLost]
 
 
 @dataclass(frozen=True, slots=True)
