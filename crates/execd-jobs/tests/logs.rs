@@ -12,8 +12,8 @@ use execd_jobs::logs::{
     gap_cuts, gap_upto, given, in_span, insight_step, item_time, judged_mark, line_is, log_stamp,
     long_part, mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start,
     older_page, over_budget, page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece,
-    retain_admit, rewind_owes, search_stops, tail_holds, tail_reads, tail_start, time_ceil,
-    time_floor, to_come, vanished_owes, window_owes,
+    reads_before, retain_admit, rewind_owes, search_stops, tail_holds, tail_reads, tail_start,
+    time_ceil, time_floor, to_come, vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -294,6 +294,20 @@ fn p3_a_gap_of_unknown_size_is_owed_only_when_something_was_lost() {
 fn p23_a_read_holds_a_bounded_number_of_runs() {
     assert!(!over_budget(LOADED_MAX - 1));
     assert!(over_budget(LOADED_MAX));
+}
+
+/// LG44, `mut_read_ties_unbroken`: two runs queued at one key still have an order.
+#[test]
+fn p23_runs_queued_at_one_key_have_an_order() {
+    let k = Key {
+        time: 5,
+        job: 3,
+        pos: 1,
+        rank: 1,
+    };
+    assert!(reads_before(&k, 0, &k, 1));
+    assert!(!reads_before(&k, 1, &k, 0));
+    assert!(reads_before(&k, 1, &Key { time: 6, ..k }, 0));
 }
 
 /// LG41, `mut_read_piece_whole`: a read alone takes whole pieces; many reads of many runs share the pool; none

@@ -79,6 +79,7 @@ mut_page_forgets_open_line = [] # `before` carries no offsets of a run still wri
 mut_vanished_run_silent = [] # a run gone before it was read is not announced (LG26)
 mut_rewind_always_gaps = [] # a gap is told where nothing was dropped (LG27)
 mut_read_holds_every_run = [] # a read holds output of every run at once (LG20)
+mut_read_ties_unbroken = [] # runs queued at one key have no order: a read may never end (LG44)
 mut_insight_partial_looks_whole = [] # a count cut off by its time budget is answered as whole (LG43)
 mut_long_line_silent = [] # a search leaves out a long line and counts nothing (LG42)
 mut_read_piece_whole = [] # every ring read takes a whole piece, however many reads and runs share the memory (LG41)

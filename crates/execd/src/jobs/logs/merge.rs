@@ -5,7 +5,7 @@ use super::answer::Answer;
 use super::cursor::{Given, Named, query_hash};
 use super::entry::Entry;
 use super::lines::{ERR, OUT, STREAMS};
-use super::order::{Ranked, Span, ZERO, exit_key, started_key};
+use super::order::{Queued, Span, ZERO, exit_key, started_key};
 use super::select::Want;
 use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
@@ -59,7 +59,7 @@ pub(crate) struct Reader {
     /// [`Src::buf`].
     buf: super::source::Buf,
     /// Each job's next entry.
-    pub(super) heap: BinaryHeap<Reverse<Ranked<usize>>>,
+    pub(super) heap: BinaryHeap<Reverse<Queued>>,
     pub(super) cin: Given,
     /// Every entry at or before this key was given (but for the runs the cursor names).
     pub(super) mark: Key,
@@ -284,7 +284,7 @@ impl Reader {
         for (i, s) in self.srcs.iter_mut().enumerate() {
             s.dry = false;
             if let Some((k, _)) = s.next() {
-                self.heap.push(Reverse(Ranked(k, i)));
+                self.heap.push(Reverse(Queued(k, i)));
             }
         }
     }
@@ -295,19 +295,21 @@ impl Reader {
         if self.srcs[keep].loaded() {
             return;
         }
-        let mut loaded: Vec<(Ranked<usize>, usize)> = self
+        let mut loaded: Vec<Queued> = self
             .srcs
             .iter()
             .enumerate()
             .filter(|(i, s)| *i != keep && s.loaded())
-            .map(|(i, s)| (Ranked(s.next().map_or(s.bound.key(), |n| n.0), i), i))
+            .map(|(i, s)| Queued(s.next().map_or(s.bound.key(), |n| n.0), i))
             .collect();
         if !over_budget(loaded.len()) {
             return;
         }
-        loaded.sort_by_key(|&(r, _)| r);
+        loaded.sort_unstable();
         while over_budget(loaded.len()) {
-            let Some((_, i)) = loaded.pop() else { break };
+            let Some(Queued(_, i)) = loaded.pop() else {
+                break;
+            };
             self.srcs[i].release(&self.want);
         }
     }
@@ -425,17 +427,17 @@ impl Reader {
                 return Round::Full;
             }
         }
-        while let Some(Reverse(Ranked(queued, i))) = self.heap.pop() {
+        while let Some(Reverse(Queued(queued, i))) = self.heap.pop() {
             let Some((key, step)) = self.srcs[i].next() else {
                 continue;
             };
             if merge_lt(&queued, &key) {
-                self.heap.push(Reverse(Ranked(key, i)));
+                self.heap.push(Reverse(Queued(key, i)));
                 continue;
             }
             // Nothing from here on is before the end.
             if self.span.ceil.is_some_and(|c| !merge_lt(&key, &c)) && !matches!(step, Step::Lost) {
-                self.heap.push(Reverse(Ranked(key, i)));
+                self.heap.push(Reverse(Queued(key, i)));
                 return Round::Drained;
             }
             // Past a page's end only the context owed to its matches is given.
@@ -503,7 +505,7 @@ impl Reader {
                 self.dirty = true;
             }
             if let Some((k, _)) = self.srcs[i].next() {
-                self.heap.push(Reverse(Ranked(k, i)));
+                self.heap.push(Reverse(Queued(k, i)));
             }
             if matches!(step, Step::Load) && !self.tailing && self.spent() {
                 return Round::Spent;

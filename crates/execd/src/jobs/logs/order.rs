@@ -1,6 +1,8 @@
 //! Where an entry sorts, and what a read is between: the keys of the kernel, as the reader holds them.
 
-use execd_jobs::logs::{EXITED, Key, STARTED, in_span, merge_lt, time_ceil, time_floor};
+use execd_jobs::logs::{
+    EXITED, Key, STARTED, in_span, merge_lt, reads_before, time_ceil, time_floor,
+};
 
 /// The mark before everything.
 pub(super) const ZERO: Key = Key {
@@ -88,6 +90,37 @@ impl<T> Ord for Ranked<T> {
         if merge_lt(&self.0, &o.0) {
             std::cmp::Ordering::Less
         } else if merge_lt(&o.0, &self.0) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }
+}
+
+/// A run as the merge queues it: the key and its place among the read's runs. The order is the kernel's
+/// ([`reads_before`]), which tells apart runs queued at one key.
+#[derive(Clone, Copy)]
+pub(super) struct Queued(pub(super) Key, pub(super) usize);
+
+impl PartialEq for Queued {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+
+impl Eq for Queued {}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        if reads_before(&self.0, self.1, &o.0, o.1) {
+            std::cmp::Ordering::Less
+        } else if reads_before(&o.0, o.1, &self.0, self.1) {
             std::cmp::Ordering::Greater
         } else {
             std::cmp::Ordering::Equal
