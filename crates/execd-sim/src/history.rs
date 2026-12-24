@@ -71,6 +71,9 @@ pub enum Op {
         /// The job runs on a terminal.
         #[serde(default)]
         pty: bool,
+        /// The command writes past its share of the running jobs' output, so its oldest is deleted as it runs.
+        #[serde(default)]
+        overflow: bool,
     },
     /// A command that lives no longer than its request: one-shot, or streamed.
     Exec {

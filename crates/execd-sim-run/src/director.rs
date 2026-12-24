@@ -485,6 +485,19 @@ impl Director<'_> {
             .env("EXECD_BOOT_ID", format!("boot-{}", self.power_losses))
             .env(RUN, &self.machine.sim)
             .stderr(log);
+        let overflows = self.plan.steps.iter().any(|s| {
+            matches!(
+                &s.act,
+                Act::Call {
+                    op: Op::Start { overflow: true, .. },
+                    ..
+                }
+            )
+        });
+        if overflows {
+            // Under one segment of a log: what a job keeps is its newest one or two.
+            command.env("EXECD_JOBS_RUNNING_BYTES", "65536");
+        }
         let mut command = tokio::process::Command::from(command);
         command.kill_on_drop(true);
         let mut child = command.spawn()?;
@@ -679,6 +692,10 @@ impl Director<'_> {
         );
         let mut go = Go {
             input,
+            overflows: matches!(
+                step.and_then(|s| self.plan.call(s)),
+                Some((_, Op::Start { overflow: true, .. }))
+            ),
             ..Go::default()
         };
         for s in &self.plan.steps {

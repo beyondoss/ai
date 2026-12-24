@@ -106,7 +106,17 @@ impl Build {
             run: run.into(),
             key: key.then(|| format!("k-{run}")),
             pty,
+            overflow: false,
         }
+    }
+
+    /// A start whose command writes past its share ([`Op::Start`]'s `overflow`).
+    pub fn overflow_op(&mut self, run: &str) -> Op {
+        let mut op = self.start_op(run, false, false);
+        if let Op::Start { overflow, .. } = &mut op {
+            *overflow = true;
+        }
+        op
     }
 
     /// A job started in setup, running until the plan ends it.
@@ -169,6 +179,10 @@ impl Build {
             K::Start | K::StartKeyed => {
                 let run = self.run();
                 self.start_op(&run, kind == K::StartKeyed, false)
+            }
+            K::StartOverflow => {
+                let run = self.run();
+                self.overflow_op(&run)
             }
             // A job that dies of SIGTERM never reaches the stop's SIGKILL.
             K::Stop | K::StopRemove => Op::Stop {
