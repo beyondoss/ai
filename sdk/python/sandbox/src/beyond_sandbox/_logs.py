@@ -32,6 +32,7 @@ from .errors import (
     TimeoutError,
     TooLargeError,
     TransportError,
+    with_answer,
 )
 from .models import LogEntry, LogExited, LogGap, LogLine, LogReconnecting, LogStarted
 
@@ -182,11 +183,19 @@ def _stopped(error: Any, code: Any) -> SandboxError:
     output up."""
     detail = f"the logs stream stopped: {error}"
     if code == "read_failed":
-        return EndpointError(detail, status=500)
+        failed = EndpointError(detail, status=500)
+        failed._code = "read_failed"
+        return failed
     return ConflictError(detail)
 
 
-def _refused(status: int, body: bytes, connected: bool) -> SandboxError:
+def _refused(status: int, body: bytes, connected: bool, retry_after_s: int = 0) -> SandboxError:
+    """The error of a refused logs request, carrying what the answer said."""
+    text = body.decode("utf-8", "replace")
+    return with_answer(_refusal_class(status, body, connected), status, text, retry_after_s)
+
+
+def _refusal_class(status: int, body: bytes, connected: bool) -> SandboxError:
     code, message = "", body[:400].decode("utf-8", "replace").strip()
     at = None
     try:
@@ -273,7 +282,7 @@ def _fetch(params: Params, busy_ms: int) -> Generator[Any, Any, _Page]:
             break
         yield busy.wait(opened.retry_after_s, body.decode("utf-8", "replace"))
     if opened.status >= 300:
-        raise _refused(opened.status, body, False)
+        raise _refused(opened.status, body, False, opened.retry_after_s)
     v = _object(body)
     entries, more = v.get("entries"), v.get("more")
     if not isinstance(entries, list) or not isinstance(more, bool):
@@ -440,7 +449,7 @@ def _follow(q: Query) -> Op[None]:
                 if _search_busy(opened.status, body):
                     turn_lost = (opened.retry_after_s, body.decode("utf-8", "replace"))
                 elif not connected or k.classify("other", opened.status) != K.Class("retry"):
-                    raise _refused(opened.status, body, connected)
+                    raise _refused(opened.status, body, connected, opened.retry_after_s)
                 else:
                     retry_after_s = opened.retry_after_s
             else:

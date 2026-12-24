@@ -12,6 +12,7 @@ import {
   TimeoutError,
   TooLargeError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
@@ -49,15 +50,14 @@ import {
 /** The response cap: a larger one-shot answer fails with `too_large` (the command ran). */
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
-const DEFAULT_TIMEOUT_MS = 120_000;
+/** The most one page of logs (a `GET`, not a command) may take; a follow has no deadline. */
+const LOGS_DEADLINE_MS = 120_000;
 /** The most a page of logs may be: past the exec cap, since JSON escaping can grow a 4 MiB tail several times. */
 const LOGS_MAX_BYTES = 32 * 1024 * 1024;
 /** The client's deadline is the command's `timeout_ms` plus this, so the endpoint's verdict wins. */
 const DEADLINE_GRACE_MS = 30_000;
 /** The most a frame line may hold before a newline. */
 const MAX_LINE = 1024 * 1024;
-/** What a streamed command sends as `timeout_ms`: the connection is its lifetime. */
-const STREAM_DEADLINE_MS = 2_147_483_647;
 /** The most a timer can hold. */
 const MAX_TIMER_MS = 2_147_483_647;
 const JOB_OP_TIMEOUT_MS = 30_000;
@@ -90,6 +90,10 @@ interface Exchange {
   res: Response;
   /** Release the exchange: stop the deadline and, unless the body is done, abandon it. */
   close(): void;
+  /** What this exchange's deadline was, for the error that reports it. */
+  overdue: string;
+  /** No deadline: only silence on a body that was beating says the connection is dead. */
+  unbounded: boolean;
   timedOut(): boolean;
   /** The caller's {@link AbortSignal} fired (not the client's own deadline). */
   aborted(): boolean;
@@ -99,7 +103,8 @@ interface Body {
   command: string;
   args: string[];
   cwd?: string | undefined;
-  timeoutMs: number;
+  /** Absent: no limit, none is sent and this client sets no deadline of its own. */
+  timeoutMs?: number | undefined;
   stdin?: Uint8Array | undefined;
   stream?: boolean | undefined;
   job?: Record<string, unknown> | undefined;
@@ -142,9 +147,11 @@ export class HttpTransport implements Transport {
     options: RunOptions = {},
   ): Promise<RunResult> {
     const { signal, timeoutMs: t, ...rest } = options;
-    const timeoutMs = t ?? DEFAULT_TIMEOUT_MS;
     await this.proveEnv(rest.env);
-    const ex = await this.post({ command, args, ...rest, timeoutMs }, signal);
+    const ex = await this.post(
+      { command, args, ...rest, timeoutMs: t },
+      signal,
+    );
     try {
       return decodeOutput(
         this.parseObject(await this.readBounded(ex, bodyCap(this.cap))),
@@ -163,8 +170,7 @@ export class HttpTransport implements Transport {
     args: string[],
     options: RunOptions = {},
   ): AsyncGenerator<Frame> {
-    const { signal, timeoutMs: t, ...rest } = options;
-    const timeoutMs = t ?? STREAM_DEADLINE_MS;
+    const { signal, timeoutMs, ...rest } = options;
     await this.proveEnv(rest.env);
     const ex = await this.post({
       command,
@@ -276,8 +282,8 @@ export class HttpTransport implements Transport {
     const payload: Record<string, unknown> = {
       command: body.command,
       args: body.args,
-      timeout_ms: body.timeoutMs,
     };
+    if (body.timeoutMs !== undefined) payload.timeout_ms = body.timeoutMs;
     if (body.cwd !== undefined) payload.cwd = body.cwd;
     if (body.stdin !== undefined) payload.stdin = toBase64(body.stdin);
     if (body.stream) payload.stream = true;
@@ -286,7 +292,12 @@ export class HttpTransport implements Transport {
       payload.env = body.env;
     }
     const json = JSON.stringify(payload);
-    const deadline = Math.min(body.timeoutMs + this.grace, MAX_TIMER_MS);
+    const deadline = body.timeoutMs === undefined
+      ? undefined
+      : Math.min(body.timeoutMs + this.grace, MAX_TIMER_MS);
+    const overdue = deadline === undefined
+      ? undefined
+      : `no answer within timeoutMs ${body.timeoutMs} ms plus ${this.grace} ms grace`;
 
     let refreshed = false;
     for (;;) {
@@ -297,6 +308,7 @@ export class HttpTransport implements Transport {
         refreshed,
         signal,
         body.heartbeatSeconds,
+        overdue,
       );
       if (
         ex.res.ok || ex.res.status !== 401
@@ -325,16 +337,19 @@ export class HttpTransport implements Transport {
       ex.close();
     }
     const msg = `exec endpoint ${this.url} returned ${status}: ${detail}`;
+    const after = retryAfterOf(ex.res);
+    const typed = <E extends SandboxError>(e: E): E =>
+      withAnswer(e, status, detail, after);
     if (status === 401 || status === 403) {
-      throw withStatus(new AuthError(msg), status);
+      throw typed(withStatus(new AuthError(msg), status));
     }
     // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so the
     // excerpt can lack the word "cap" — `over` is then the client's own verdict that the answer
     // was too large (the command ran).
     if (status === 422 && (over || detail.includes("cap"))) {
-      throw withStatus(new TooLargeError(msg), status);
+      throw typed(withStatus(new TooLargeError(msg), status));
     }
-    throw new EndpointError(msg, status);
+    throw typed(new EndpointError(msg, status));
   }
 
   /** `GET v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
@@ -342,22 +357,39 @@ export class HttpTransport implements Transport {
     query: URLSearchParams,
     options: { follow: boolean; signal?: AbortSignal },
   ): Promise<JobOpened> {
-    const url = new URL("v1/logs", this.url);
+    return this.beside("v1/logs", query, options);
+  }
+
+  /** `v1/logs/fields` and `v1/logs/aggregations` (see {@link Transport.queryLogs}). */
+  async queryLogs(
+    route: "fields" | "aggregations",
+    query: URLSearchParams,
+    options: { body?: string; signal?: AbortSignal },
+  ): Promise<JobOpened> {
+    return this.beside(`v1/logs/${route}`, query, {
+      ...options,
+      follow: false,
+    });
+  }
+
+  /** One request to a path beside the exec URL, answered whatever its status and never retried but for a `401`. */
+  private async beside(
+    path: string,
+    query: URLSearchParams,
+    options: { follow: boolean; body?: string; signal?: AbortSignal },
+  ): Promise<JobOpened> {
+    const url = new URL(path, this.url);
     const own = new URL(this.url).searchParams;
     for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
-    const deadline = options.follow ? STREAM_DEADLINE_MS : DEFAULT_TIMEOUT_MS;
-    let ex = await this.send(url.href, null, deadline, false, options.signal);
+    const deadline = options.follow ? undefined : LOGS_DEADLINE_MS;
+    const body = options.body ?? null;
+    let ex = await this.send(url.href, body, deadline, false, options.signal);
     if (ex.res.status === 401 && typeof this.tokenSource === "function") {
       ex.close();
-      ex = await this.send(url.href, null, deadline, true, options.signal);
+      ex = await this.send(url.href, body, deadline, true, options.signal);
     }
     const { status, ok } = ex.res;
-    const opened = {
-      status,
-      retryAfterS: Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10)
-        || 0,
-      detail: "",
-    };
+    const opened = { status, retryAfterS: retryAfterOf(ex.res), detail: "" };
     if (ok && options.follow) {
       if (!isNdjson(ex.res)) {
         ex.close();
@@ -372,11 +404,11 @@ export class HttpTransport implements Transport {
       };
     }
     try {
-      const body = await this.readBounded(ex, LOGS_MAX_BYTES);
+      const answer = await this.readBounded(ex, LOGS_MAX_BYTES);
       return {
         ...opened,
         lines: (async function*() {
-          yield body;
+          yield answer;
         })(),
         close: () => {},
       };
@@ -388,10 +420,11 @@ export class HttpTransport implements Transport {
   private async send(
     url: string,
     json: string | null,
-    deadlineMs: number,
+    deadlineMs: number | undefined,
     refresh: boolean,
     signal?: AbortSignal,
     heartbeatSeconds?: number,
+    overdue: string = `no answer within ${deadlineMs} ms`,
   ): Promise<Exchange> {
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
@@ -415,7 +448,7 @@ export class HttpTransport implements Transport {
       res?.body?.cancel().catch(() => {});
     };
     signal?.addEventListener("abort", onCallerAbort, { once: true });
-    const timer = setTimeout(() => {
+    const timer = deadlineMs === undefined ? undefined : setTimeout(() => {
       timedOut = true;
       ctl.abort();
     }, deadlineMs);
@@ -429,14 +462,18 @@ export class HttpTransport implements Transport {
         method: json === null ? "GET" : "POST",
         headers,
         ...(json === null ? {} : { body: json }),
+        // The endpoint is fixed: following a redirect would replay the command and hand the
+        // configured headers to another origin. The 3xx is the answer, and it is not a success.
+        redirect: "manual",
         signal: ctl.signal,
       });
     } catch (e) {
       detach();
       if (timedOut) {
-        throw new TimeoutError(`exec endpoint ${this.url} timed out`, {
-          cause: e,
-        });
+        throw new TimeoutError(
+          `exec endpoint ${this.url} timed out: ${overdue}`,
+          { cause: e },
+        );
       }
       if (callerAborted) {
         throw new TransportError(`exec endpoint ${this.url}: aborted`, {
@@ -451,6 +488,8 @@ export class HttpTransport implements Transport {
     const response = res;
     return {
       res: response,
+      overdue,
+      unbounded: deadlineMs === undefined,
       timedOut: () => timedOut,
       aborted: () => callerAborted,
       close: () => {
@@ -472,10 +511,25 @@ export class HttpTransport implements Transport {
     if (!reader) return { body: new Uint8Array(0), over: false };
     const chunks: Uint8Array[] = [];
     let n = 0;
+    // A long one-shot answer begins with a space each heartbeat: JSON's own whitespace, not counted against the
+    // cap. Once one came, silence means the connection is dead, where no deadline would otherwise say so.
+    let begun = false;
+    let beating = false;
     try {
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
+        const next = beating && ex.unbounded
+          ? await this.readBeat(reader, silenceMs())
+          : await reader.read();
+        const { done } = next;
+        let value = next.value;
+        if (done || value === undefined) break;
+        if (!begun) {
+          const at = value.findIndex((b) => !isJsonSpace(b));
+          if (at !== 0) beating = true;
+          if (at < 0) continue;
+          begun = true;
+          value = value.subarray(at);
+        }
         if (value.length > cap - n) {
           await reader.cancel().catch(() => {});
           return { body: concat(chunks), over: true };
@@ -489,12 +543,42 @@ export class HttpTransport implements Transport {
     return { body: concat(chunks), over: false };
   }
 
+  /** One read, or {@link TransportError} after `silenceLimit` ms with nothing. */
+  private async readBeat(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    silenceLimit: number,
+  ): Promise<ReadableStreamReadResult<Uint8Array>> {
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          silence = setTimeout(
+            () =>
+              reject(
+                new TransportError(
+                  `exec endpoint ${this.url}: no frame for ${
+                    silenceLimit / 1000
+                  } s; the endpoint stopped sending heartbeats, so the connection is presumed dead`,
+                ),
+              ),
+            silenceLimit,
+          );
+          unref(silence);
+        }),
+      ]);
+    } finally {
+      clearTimeout(silence);
+    }
+  }
+
   private bodyError(ex: Exchange, e: unknown): SandboxError {
     if (e instanceof SandboxError) return e;
     if (ex.timedOut()) {
-      return new TimeoutError(`exec endpoint ${this.url} timed out`, {
-        cause: e,
-      });
+      return new TimeoutError(
+        `exec endpoint ${this.url} timed out: ${ex.overdue}`,
+        { cause: e },
+      );
     }
     if (ex.aborted()) {
       return new TransportError(`exec endpoint ${this.url}: aborted`, {
@@ -565,30 +649,11 @@ export class HttpTransport implements Transport {
             `exec endpoint ${this.url}: a frame exceeded ${MAX_LINE} bytes without a newline`,
           );
         }
-        let silence: ReturnType<typeof setTimeout> | undefined;
         let next: ReadableStreamReadResult<Uint8Array>;
         try {
-          next = await Promise.race([
-            reader.read(),
-            new Promise<never>((_, reject) => {
-              silence = setTimeout(
-                () =>
-                  reject(
-                    new TransportError(
-                      `exec endpoint ${this.url}: no frame for ${
-                        silenceLimit / 1000
-                      } s; the endpoint stopped sending heartbeats, so the connection is presumed dead`,
-                    ),
-                  ),
-                silenceLimit,
-              );
-              unref(silence);
-            }),
-          ]);
+          next = await this.readBeat(reader, silenceLimit);
         } catch (e) {
           throw this.bodyError(ex, e);
-        } finally {
-          clearTimeout(silence);
         }
         if (next.done) {
           if (start < buf.length) {
@@ -643,8 +708,16 @@ export class HttpTransport implements Transport {
 
 /** Let the process exit while a deadline timer is pending (Node and Bun; a no-op elsewhere). */
 function unref(timer: unknown): void {
-  (timer as { unref?: () => void }).unref?.();
+  (timer as { unref?: () => void } | undefined)?.unref?.();
 }
+
+function retryAfterOf(res: Response): number {
+  return Number.parseInt(res.headers.get("retry-after") ?? "", 10) || 0;
+}
+
+/** Space, tab, newline, carriage return: JSON's whitespace. */
+const isJsonSpace = (b: number): boolean =>
+  b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
 
 function isNdjson(res: Response): boolean {
   const ct = res.headers.get("content-type") ?? "";
@@ -751,6 +824,12 @@ export function decodeOutput(
   cap: number,
 ): RunResult {
   const code = v.exit_code;
+  // A long command's `200` is sent before its end, so a refusal of the answer arrives as its body.
+  if (code === undefined && v.error !== undefined) {
+    const said = JSON.stringify(v);
+    if (said.includes("cap")) throw withAnswer(tooLarge(url, cap), 422, said);
+    throw new EndpointError(`exec endpoint ${url}: ${said}`, 200);
+  }
   if (typeof code !== "number" || !Number.isInteger(code)) {
     throw new ProtocolError(
       `exec endpoint ${url} returned unparseable JSON (no integer exit_code)`,
@@ -982,7 +1061,8 @@ class HttpJobs implements JobOps {
       command: spec.command,
       args: spec.args ?? [],
       cwd: spec.cwd,
-      timeoutMs: hold ? STREAM_DEADLINE_MS : JOB_OP_TIMEOUT_MS,
+      // A held start is a stream with no limit; a kept one is a quick answer.
+      timeoutMs: hold ? undefined : JOB_OP_TIMEOUT_MS,
       ...(hold ? { stream: true } : {}),
       job: this.job("start", scope, {
         id,
@@ -992,6 +1072,10 @@ class HttpJobs implements JobOps {
         ...(spec.pty
           ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } }
           : {}),
+        ...(spec.name === undefined ? {} : { name: spec.name }),
+        ...(spec.retainBytes === undefined
+          ? {}
+          : { retain_bytes: spec.retainBytes }),
         ...(spec.idempotencyKey !== undefined
           ? { idempotency_key: spec.idempotencyKey }
           : {}),
@@ -1017,7 +1101,6 @@ class HttpJobs implements JobOps {
       body = {
         command: "true",
         args: [],
-        timeoutMs: STREAM_DEADLINE_MS,
         stream: true,
         job: this.job("attach", o.scope, {
           id: o.id,
@@ -1035,8 +1118,7 @@ class HttpJobs implements JobOps {
         const r = await this.t.readCapped(ex);
         return {
           status,
-          retryAfterS:
-            Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10) || 0,
+          retryAfterS: retryAfterOf(ex.res),
           detail: excerpt(r.body),
           refusal: refusalOf(status, r.body, this.t.url),
           lines: (async function*() {})(),
@@ -1111,6 +1193,8 @@ class HttpJobs implements JobOps {
         started: count(j.started),
         ended: count(j.ended),
         label: typeof j.label === "string" ? j.label : "",
+        ...(typeof j.name === "string" ? { name: j.name } : {}),
+        ...(typeof j.run === "number" ? { run: j.run } : {}),
         ...ptyInfo(j),
         mark: j.mark,
         command: j.command,
@@ -1300,8 +1384,7 @@ class HttpJobs implements JobOps {
         ev: {
           t: "answered",
           status: ex.res.status,
-          retryAfterS:
-            Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10) || 0,
+          retryAfterS: retryAfterOf(ex.res),
           closed: v.closed === true,
           ...(typeof v.written === "number" ? { written: v.written } : {}),
           error: typeof v.error === "string" ? v.error : "",
@@ -1377,6 +1460,9 @@ export interface JobLine {
   pgid?: number;
   /** A `started` frame's terminal size (the shell keeps it; the kernel is told only whether one was echoed). */
   pty?: PtySize;
+  /** A `started` frame's job name and which run of it (the shell keeps them). */
+  name?: string;
+  run?: number;
   /** A final frame's end time (epoch seconds), when the endpoint's frame carries one. */
   ended?: number;
   /** Why the frame is `bad`. */
@@ -1461,6 +1547,8 @@ export function decodeJobLine(line: Uint8Array, sentKey?: string): JobLine {
       },
       pgid: v.started,
       ...(pty === null ? {} : { pty }),
+      ...(typeof v.name === "string" ? { name: v.name } : {}),
+      ...(typeof v.run === "number" ? { run: v.run } : {}),
     };
   }
   const stream = typeof v.stdout === "string"

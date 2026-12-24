@@ -105,6 +105,22 @@ async function keyed(spec: JobSpec): Promise<JobSpec> {
   return { ...spec, idempotencyKey: key };
 }
 
+/** What a start's spec must be before anything is sent. */
+function checkSpec(spec: JobSpec): void {
+  if (spec.pty !== undefined) checkPtySize(spec.pty);
+  if (spec.name !== undefined && !isJobId(spec.name)) {
+    throw new InvalidRequestError(
+      `bad job name ${
+        JSON.stringify(spec.name)
+      }: 1 to 64 characters of [0-9a-z_-]`,
+    );
+  }
+  const keep = spec.retainBytes;
+  if (keep !== undefined && !(Number.isSafeInteger(keep) && keep > 0)) {
+    throw new InvalidRequestError("`retainBytes` must be a positive integer");
+  }
+}
+
 function count(name: string, v: number | undefined, dflt: number): number {
   if (v === undefined) return dflt;
   if (!Number.isInteger(v) || v < 0) {
@@ -140,14 +156,21 @@ export class JobCalls {
   ): Promise<JobStarted> {
     validScope(scope);
     validId(id);
-    if (spec.pty !== undefined) checkPtySize(spec.pty);
+    checkSpec(spec);
     const frames = held(
       this.transport.jobs,
       { flow: "start", scope, id, spec: await keyed(spec), hold: false },
       req,
     );
     for await (const f of frames) {
-      if (f.type === "started") return { pgid: f.pgid, mark: f.mark };
+      if (f.type === "started") {
+        return {
+          pgid: f.pgid,
+          mark: f.mark,
+          ...(f.name === undefined ? {} : { name: f.name }),
+          ...(f.run === undefined ? {} : { run: f.run }),
+        };
+      }
     }
     throw new ProtocolError("the endpoint did not report the job's start");
   }
@@ -165,7 +188,7 @@ export class JobCalls {
   ): AsyncGenerator<JobFrame> {
     validScope(scope);
     validId(id);
-    if (spec.pty !== undefined) checkPtySize(spec.pty);
+    checkSpec(spec);
     yield* held(
       this.transport.jobs,
       { flow: "start", scope, id, spec: await keyed(spec), hold: true },

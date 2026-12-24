@@ -6,6 +6,13 @@ import type { Capabilities, FilesOptions } from "./files.js";
 import { HttpTransport } from "./http.js";
 import type { HttpTransportOptions } from "./http.js";
 import { Jobs } from "./jobs.js";
+import { logCounts, logFields } from "./log-stats.js";
+import type {
+  LogCounts,
+  LogCountsOptions,
+  LogFields,
+  LogFieldsOptions,
+} from "./log-stats.js";
 import { Logs } from "./logs.js";
 import type { LogsOptions } from "./logs.js";
 import type { Frame, RunOptions, RunResult, Transport } from "./transport.js";
@@ -124,6 +131,19 @@ export class Sandbox {
    */
   logs(options?: LogsOptions): Logs {
     return new Logs(this.transport, this.jobs.name, options);
+  }
+
+  /**
+   * The fields of the lines that are JSON objects, their type and commonest values, over the lines {@link logs} would
+   * give for the same filters.
+   */
+  logFields(options?: LogFieldsOptions): Promise<LogFields> {
+    return logFields(this.transport, this.jobs.name, options);
+  }
+
+  /** Counts and other calculations over the lines of the logs, in time buckets (`POST /v1/logs/aggregations`). */
+  logCounts(options: LogCountsOptions): Promise<LogCounts> {
+    return logCounts(this.transport, this.jobs.name, options);
   }
 
   /**

@@ -215,11 +215,12 @@ export class Driver {
           : bytes(req, "stdin_b64");
         const cwd = optStr(req, "cwd");
         const env = optEnv(req);
+        const execTimeout = optCount(req, "timeout_ms");
         const r = await sb.exec(
           str(req, "command"),
           strings(req, "args"),
           {
-            timeoutMs: optCount(req, "timeout_ms") ?? 120_000,
+            ...(execTimeout !== undefined ? { timeoutMs: execTimeout } : {}),
             ...(cwd !== undefined ? { cwd } : {}),
             ...(stdin !== undefined ? { stdin } : {}),
             ...(env !== undefined ? { env } : {}),

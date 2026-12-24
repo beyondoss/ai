@@ -1,4 +1,4 @@
-# @beyond.dev/sandbox
+# @beyond.dev/execd
 
 **Connect to any sandbox that speaks the exec protocol.** This package does **not** create, pause, or
 destroy VMs — lifecycle stays with the platform that gave you the URL (Beyond, E2B with
@@ -7,7 +7,7 @@ read and write files atomically, search, and keep background jobs. No runtime de
 and web streams, on Node 18+ and Bun.
 
 ```ts
-import { Sandbox } from "@beyond.dev/sandbox";
+import { Sandbox } from "@beyond.dev/execd";
 
 const sb = await Sandbox.connect({
   url: process.env.EXEC_URL!,
@@ -46,7 +46,8 @@ Transport  run, stream, jobs                           raw exec; replace it with
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
    `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal). One protocol, no versions: every endpoint is `execd`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
-   a `401`, retrying that request once. That is the only retry the package makes.
+   a `401`, retrying that request once. That is the only retry the package makes. It never follows a
+   redirect: that would replay the command, and your headers, at another address.
 2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything but the transport, so a helper
    you write has the same powers. `Files` looks at the sandbox once, in ONE `sh -c` round trip on the first operation that
    needs it (`read`, `list`, `search` — a write needs nothing and never probes): `rg` or GNU `grep` or busybox `grep`;
@@ -65,7 +66,7 @@ a pipeline, run a **fixed** script and pass variables as `$1`, `$2`:
 ```ts
 await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
 // or Files.sh for the same argv shape:
-import { sh } from "@beyond.dev/sandbox";
+import { sh } from "@beyond.dev/execd";
 await transport.run("sh", sh("find \"$1\" -name \"$2\"", [dir, "*.ts"]));
 ```
 
@@ -83,8 +84,17 @@ as text in one place (`text()` in `src/bytes.ts`).
 | `read(path, { offset, max })`                               | windows of 96 KiB; a missing file is `not_found`, never an empty file                                                                                      |
 | `write(path, bytes \| string)`                              | temp file beside the target, `mv -f`; keeps mode; writes through symlinks; refuses a directory                                                             |
 | `writeIfUnchanged(path, data, expectedMtime)`               | `null` means "must not exist"; `conflict` otherwise. Two round trips, not a lock                                                                           |
+| `delete(path, { recursive })`                               | a file, link or directory; a directory with entries needs `recursive`, else `conflict` (code `directory_not_empty`); a missing path is `not_found`         |
 | `mkdir(path)`, `list(path, { includeHidden, limit })`       | `mkdir -p`; entries `{ name, kind, size }`                                                                                                                 |
 | `search({ pattern, root, literal, ignoreCase, glob, ... })` | context, limits, long-line windows; `capabilities().searchEngine` says which engine ran, and the engines differ in regex dialect and `.gitignore` handling |
+
+Each command a file operation runs has a limit of its own, 120 s.
+
+### Time limits
+
+A command has no time limit unless you set one (`timeoutMs`), in `exec`, `stream` and jobs alike. A command that reaches
+its limit is a result (exit code 124), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
+connection is noticed without one.
 
 ### Bulk copy
 
@@ -118,19 +128,20 @@ detaches and never kills (a job belongs to the sandbox; `sb.stream` is the one t
 stay byte offsets), `dropped` is how many bytes were lost just before it (`gaps: "error"` throws `OutputLostError`
 instead), and `stream` is `"pty"` for a terminal.
 
-| call                                                                                                                | what it does                                                                                                                                                                           |
-| ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
-| `job.output({ from, encoding, gaps, signal })`                                                                      | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
-| `job.collect({ from, remove })`                                                                                     | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
-| `job.wait({ timeoutMs, remove, signal })`                                                                           | the end `{ exitCode, signal, status, endedAt }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                               |
-| `job.info()`                                                                                                        | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
-| `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                            | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
-| `job.remove()`                                                                                                      | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
-| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                           | positional stdin; a handle from `get` asks the sandbox where it is first                                                                                                               |
-| `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                    | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
-| `job.cursor` / `sb.jobs.resume(cursor)`                                                                             | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
-| `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                    | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
+| call                                                                                                                                   | what it does                                                                                                                                                                           |
+| -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, name, retainBytes, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
+| `job.output({ from, encoding, gaps, signal })`                                                                                         | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
+| `job.collect({ from, remove })`                                                                                                        | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
+| `job.wait({ timeoutMs, remove, signal })`                                                                                              | the end, a `JobEnd`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                                                           |
+| `job.waitForOutput(text \| RegExp, { timeoutMs, signal })`                                                                             | resolve once the job has printed it (see Waiting for output); never kills                                                                                                              |
+| `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
+| `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
+| `job.remove()`                                                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin; a handle from `get` asks the sandbox where it is first                                                                                                               |
+| `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                                       | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
+| `job.cursor` / `sb.jobs.resume(cursor)`                                                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
+| `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                                       | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
 
 #### Held jobs
 
@@ -163,6 +174,20 @@ later `keep()` without `notify` removes it. A callback is a hint: a receiver lea
 with `list`. The token is sent once and is held by no handle. Times come from the sandbox's records: `info()` has
 `startedAt` and `endedAt`, and a `JobEnd` has the same `endedAt`, read from the end's own frame (`null` from an endpoint that does not send one, never the client's clock).
 
+#### Waiting for output
+
+```ts
+const server = await sb.jobs.start("npm", ["run", "start"]);
+await server.waitForOutput(/listening on :\d+\n/, { timeoutMs: 30_000 });
+```
+
+It searches stdout and stderr, each by itself, from the oldest output still kept, so a line printed before the call
+counts, and it leaves `output()`'s position alone. A string is found however the output is cut into chunks. A `RegExp` is
+matched against output as it arrives, so `$` means the end of what has arrived, and a match longer than 16,384 characters
+(`REGEXP_WINDOW`) may be missed. Only that much is held, however much the job prints. If the job ends first it throws
+`EndedBeforeOutputError` (`code` `ended_before_output`), with `end`, the end of the `output` and `dropped`: when `dropped`
+is above 0 some output was never searched, so the text may have been printed.
+
 #### Terminals
 
 A job started with `pty: { cols, rows }` runs on a terminal and its handle is a `PtyJob`. The terminal belongs to the sandbox, so
@@ -193,7 +218,9 @@ for await (const c of view.output({ encoding: "utf8" })) screen += c.data;
 // `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 ```
 
-`exitCode` is `null` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`): the sandbox is Linux
+A `JobEnd` is `{ type: "exited", exitCode, status }`, `{ type: "killed", signal, status }` or `{ type: "lost" }` (the
+sandbox no longer knows how it ended), each with `endedAt`; check `type` and the compiler knows which fields are set.
+`exitCode` is `null` unless the shell exited, and `signal` is its Linux name (`"SIGKILL"`) or `null`: the sandbox is Linux
 whatever your machine is. A non-zero exit is a result, never an error. `wait({ remove: true })` deletes the job once its
 end was handed to you, and only that incarnation; leave it off and the job and its end stay for every other reader until
 `job.remove()`.
@@ -260,7 +287,30 @@ for await (const e of logs) await handle(e);
 await save(logs.cursor);
 ```
 
+`name` names a job, so `logs()` can ask for it; a running job holds its name (a second is `conflict`, code `name_taken`),
+and `info.run` counts the runs of it. `retainBytes` is how much of the job's output the sandbox keeps (at least 8 MiB).
+
+`sb.logFields(filters)` says what fields those lines have, with their most common values, and
+`sb.logCounts({ start, end, calculations, breakdowns, granularitySeconds, query })` counts them over time. When an answer
+says `more`, pass its `cursor` back.
+
+```ts
+const counts = await sb.logCounts({
+  start: new Date(Date.now() - 3_600_000),
+  end: new Date(),
+  calculations: [{ op: "count" }],
+  breakdowns: ["level"],
+});
+```
+
+Job names, `retainBytes`, `logFields` and `logCounts` need an `execd` that has them; one that ignores names is
+`not_offered` and the job is stopped, but one that ignores `retainBytes` cannot be told apart.
+
 ### Errors
+
+Every failure also has a `code` (the sandbox's own, such as `name_taken` or `directory_not_empty`, else the `kind`), a
+`hint` when there is something to say, and `retryable`: true only when the sandbox did nothing (429, 503) or the
+connection was never made. `retryAfterS` is the `Retry-After` it sent.
 
 Every failure is a `SandboxError` with `kind` and `detail`, using the spec's vocabulary: `not_found`, `is_directory`,
 `not_a_directory`, `permission_denied`, `io` (a command ran and failed), `invalid_query`, `conflict`, `too_large` (the answer
@@ -281,6 +331,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
   forms are `sb.transport.jobs.read(scope, id, offset, max)`, `kill(scope, ids, ...)`, and so on. The scope is
   `Sandbox.connect({ scope })` or `sb.jobs.scope(name)` (default `"default"`).
 - `JobInfo` is the handle surface's (`state`, `end`, `startedAt`); the wire's shape is `JobInfoWire`, from `sb.transport.jobs.list`.
+- `exec` and `stream` have no default time limit: a custom transport gets no `timeoutMs` when the caller set none.
 - `JobOps.startHeld` and `JobOps.attach` are one op, `JobOps.open`: one request, answered with its status, never retried. A custom transport implements it; the client kernel decides what the status means.
 - `Transport.jobs` (`JobOps`) has `keep`, `seen`, `resize`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
@@ -289,7 +340,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 ## Bring your own transport
 
 ```ts
-import { Files, type Transport } from "@beyond.dev/sandbox";
+import { Files, type Transport } from "@beyond.dev/execd";
 
 const overSsh: Pick<Transport, "run"> = {
   async run(command, args, { stdin, timeoutMs } = {}) {

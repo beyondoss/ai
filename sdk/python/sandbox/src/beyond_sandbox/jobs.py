@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import re
 import threading
 import uuid
 from typing import Any, AsyncIterator, Callable, Generator, Literal, Sequence, overload
@@ -28,6 +29,7 @@ from . import _kernel as K
 from ._held import Term
 from ._job import Shaper, cursor_of, info_of, split_cursor
 from ._jobcalls import AsyncJobCalls, JobCalls
+from ._match import Search
 from .atransport import AsyncJobTransport
 from .errors import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
 from .models import (
@@ -312,6 +314,46 @@ class Job(_Handle):
         self._end = end
         return end
 
+    def wait_for_output(
+        self,
+        pattern: str | re.Pattern[str],
+        timeout: float | None = None,
+        *,
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> None:
+        """Return once the job has printed ``pattern`` on stdout or stderr (each is searched by itself, as UTF-8).
+        It reads from the oldest output still kept, so what was printed before the call counts, and it leaves
+        :attr:`position` alone. It never kills the job.
+
+        A string is found however the output is cut into chunks. A compiled pattern is matched against output as it
+        arrives, so ``$`` means the end of what has arrived (end a pattern with ``\\n`` to wait for a whole
+        line), and a match longer than 16,384 characters may be missed.
+
+        If the job ends first: :class:`~beyond_sandbox.EndedBeforeOutputError`, with how it ended and the end of its
+        output; its ``dropped`` says when output was lost, and so the pattern may have been printed. ``timeout``
+        seconds raises :class:`~beyond_sandbox.TimeoutError`."""
+        search = Search(pattern)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            0,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+            timeout=timeout,
+            term=self._term,
+        )
+        try:
+            for ev in frames:
+                if search.take(ev):
+                    return
+        finally:
+            frames.close()
+        if search.end is not None:
+            self._end = search.end
+        search.finish(self.id)
+
     def info(self) -> JobInfo:
         """The job as the sandbox lists it now; :class:`~beyond_sandbox.JobGoneError` when it is gone or the id
         names another incarnation."""
@@ -459,6 +501,8 @@ class Jobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> PtyJob: ...
@@ -475,6 +519,8 @@ class Jobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         stdin: bool = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
@@ -490,6 +536,8 @@ class Jobs:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         label: str = "",
+        name: str | None = None,
+        retain_bytes: int | None = None,
         stdin: bool = False,
         pty: Pty | None = None,
         hold: bool = False,
@@ -502,6 +550,8 @@ class Jobs:
         :class:`~beyond_sandbox.KeyConflictError`). An id that exists is :class:`~beyond_sandbox.JobExistsError`; a
         full disk is :class:`~beyond_sandbox.DiskFullError`. ``stdin=True`` keeps stdin open for ``job.stdin``;
         ``pty`` runs it on a terminal (its output is one stream, ``"pty"``) and returns a :class:`PtyJob`.
+        ``name`` names the job for ``logs()`` (a running job holds it: a second is a ``ConflictError``);
+        ``retain_bytes`` is how much of its output the sandbox keeps.
 
         ``hold=True`` ties the job to this handle's connection until :meth:`Job.keep`: if the connection drops first
         (the process ends, the network is cut), the sandbox kills the job's group (wire ``hold: true``). The connection
@@ -516,6 +566,8 @@ class Jobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -537,6 +589,8 @@ class Jobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -723,6 +777,36 @@ class AsyncJob(_Handle):
         self._end = end
         return end
 
+    async def wait_for_output(
+        self,
+        pattern: str | re.Pattern[str],
+        timeout: float | None = None,
+        *,
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> None:
+        """As :meth:`Job.wait_for_output`. Cancelling the task detaches too."""
+        search = Search(pattern)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            0,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+            timeout=timeout,
+            term=self._term,
+        )
+        try:
+            async for ev in frames:
+                if search.take(ev):
+                    return
+        finally:
+            await _aclose(frames)
+        if search.end is not None:
+            self._end = search.end
+        search.finish(self.id)
+
     async def info(self) -> JobInfo:
         for w in await self._calls.list(self.scope):
             if w.id == self.id:
@@ -804,6 +888,8 @@ class AsyncJobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> AsyncPtyJob: ...
@@ -820,6 +906,8 @@ class AsyncJobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         stdin: bool = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
@@ -835,6 +923,8 @@ class AsyncJobs:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         label: str = "",
+        name: str | None = None,
+        retain_bytes: int | None = None,
         stdin: bool = False,
         pty: Pty | None = None,
         hold: bool = False,
@@ -851,6 +941,8 @@ class AsyncJobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -872,6 +964,8 @@ class AsyncJobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,

@@ -1,4 +1,6 @@
 /** The error vocabulary of FILES-OVER-EXEC.md section 3.1 (plus `unsupported`, which only a driver reports). */
+import type { JobEnd } from "./job.js";
+
 export type ErrorKind =
   | "not_found"
   | "is_directory"
@@ -23,6 +25,8 @@ export class SandboxError extends Error {
   readonly detail: string;
   /** The HTTP status, for errors that came from a non-2xx answer. */
   status: number | undefined = undefined;
+  /** @internal What the answer said (see {@link withAnswer}). */
+  wire: WireFields | undefined = undefined;
 
   constructor(kind: ErrorKind, detail: string, options?: { cause?: unknown }) {
     super(`${kind}: ${detail}`, options);
@@ -30,6 +34,140 @@ export class SandboxError extends Error {
     this.kind = kind;
     this.detail = detail;
   }
+
+  /**
+   * A stable name of what went wrong, to branch on: the sandbox's own code when it answered with one (`job_exists`,
+   * `name_taken`, ...), else this error's {@link kind}.
+   */
+  get code(): string {
+    return this.wire?.code ?? inherited(this)?.code ?? this.kind;
+  }
+
+  /** What to do next, when there is something to say. */
+  get hint(): string | undefined {
+    return this.wire?.hint ?? inherited(this)?.hint ?? hintFor(this.code);
+  }
+
+  /**
+   * Whether sending the same request again is safe and may work: the sandbox said it did nothing (`429`, `503`), or
+   * the connection was never made. `false` when the outcome is unknown, so a command is never run twice on this word.
+   */
+  get retryable(): boolean {
+    const status = this.wire?.status;
+    if (status !== undefined) return status === 429 || status === 503;
+    return inherited(this)?.retryable ?? false;
+  }
+
+  /** The server's `Retry-After`, whole seconds; 0 when it sent none. */
+  get retryAfterS(): number {
+    return this.wire?.retryAfterS ?? inherited(this)?.retryAfterS ?? 0;
+  }
+}
+
+/** What a refusal's answer said, as the error carries it. */
+export interface WireFields {
+  status: number;
+  code: string | undefined;
+  hint: string | undefined;
+  retryAfterS: number;
+}
+
+/** The error this one was made from (`cause`), whose fields it keeps. */
+function inherited(e: SandboxError): SandboxError | undefined {
+  return e.cause instanceof SandboxError ? e.cause : undefined;
+}
+
+/**
+ * `error`, carrying what the answer with this status and body said: its `code` (`/v1` puts it in `error.code`, the
+ * RPC in `code`, and for the rest the RPC's sentence, which is its contract, names it), a `hint` and `Retry-After`.
+ */
+export function withAnswer<E extends SandboxError>(
+  error: E,
+  status: number,
+  body: string,
+  retryAfterS = 0,
+): E {
+  let code: string | undefined;
+  let hint: string | undefined;
+  let said = "";
+  let v: unknown;
+  try {
+    v = JSON.parse(body);
+  } catch {
+    said = body.trim();
+  }
+  if (typeof v === "object" && v !== null) {
+    const inner = "error" in v ? v.error : undefined;
+    const holder = typeof inner === "object" && inner !== null ? inner : v;
+    if ("code" in holder && typeof holder.code === "string") code = holder.code;
+    if ("hint" in holder && typeof holder.hint === "string") hint = holder.hint;
+    if (typeof inner === "string") said = inner;
+  }
+  code ??= codeOfSentence(said);
+  if (code === undefined && status === 401) code = "unauthorized";
+  error.wire = { status, code, hint, retryAfterS };
+  return error;
+}
+
+/** The RPC's refusal sentences (execd's `Refused` table), each with the `/v1` code of the same refusal. */
+const SENTENCES: readonly (readonly [string, string])[] = [
+  ["no such job", "job_not_found"],
+  ["bad job id", "invalid_job_id"],
+  ["bad job name", "invalid_job_name"],
+  ["pty: ", "invalid_pty"],
+  ["bad idempotency key", "invalid_idempotency_key"],
+  ["retain_bytes: an integer", "invalid_retain_bytes"],
+  ["retain_bytes: the running jobs", "retain_over_budget"],
+  ["a running job has the name", "name_taken"],
+  ["unsupported signal", "unsupported_signal"],
+  ["refused notify", "invalid_notify"],
+  ["the key was used", "key_conflict"],
+  ["the job exists", "job_exists"],
+  ["stdin is closed", "stdin_closed"],
+  ["the job has no stdin", "no_stdin"],
+  ["the terminal hung up", "terminal_hung_up"],
+  ["the job has no terminal", "no_terminal"],
+  ["the job has ended", "job_ended"],
+  ["the terminal's keeper is not reading", "terminal_stalled"],
+  ["the job has not started yet", "job_starting"],
+  ["write too large", "too_large"],
+  ["too many writes", "too_many_writes"],
+  ["no pseudo-terminal is free", "no_terminal_free"],
+];
+
+function codeOfSentence(said: string): string | undefined {
+  if (said === "gap") return "gap";
+  return SENTENCES.find(([start]) => said.startsWith(start))?.[1];
+}
+
+/** The sandbox sends no hint, so the client says what to do next for the codes where there is something to do. */
+const HINTS: Readonly<Record<string, string>> = {
+  ended_before_output: "Read `end` and `output` to see why the job stopped.",
+  job_exists: "Pick another id, or remove the job first.",
+  name_taken: "Kill the job that holds the name, or pick another name.",
+  key_conflict: "Use a new idempotency key for a different command or id.",
+  retain_over_budget: "Ask for fewer retainBytes, or remove running jobs.",
+  invalid_retain_bytes: "retainBytes is at least 8 MiB.",
+  directory_not_empty: "Delete it with recursive set.",
+  job_not_found: "The job was removed or never started: list the jobs.",
+  stdin_closed: "Start the job with stdin open, and write before closing it.",
+  no_stdin: "Start the job with stdin open.",
+  gap: "Send the bytes from `written` first.",
+  disk_full: "Free disk space in the sandbox.",
+  too_large: "The command ran. Narrow its output instead of running it again.",
+  too_many_writes: "Wait for earlier writes, then send it again.",
+  no_terminal_free: "Wait, then send it again.",
+  search_busy: "Another log search is running: try again.",
+  overloaded: "Wait for Retry-After, then send it again.",
+  retiring: "Wait for Retry-After, then send it again.",
+  unauthorized: "Check the token.",
+  auth: "Check the token.",
+  transport: "The outcome is unknown: check what happened before retrying.",
+  timeout: "The outcome is unknown: check what happened before retrying.",
+};
+
+function hintFor(code: string): string | undefined {
+  return Object.hasOwn(HINTS, code) ? HINTS[code] : undefined;
 }
 
 /** `error`, saying which HTTP status it came from (`0`: none did). */
@@ -52,7 +190,15 @@ export class TransportError extends SandboxError {
  * The connection was never made: refused, no route, or the name did not resolve. Nothing was sent, so
  * nothing happened. A {@link TransportError}: a catch of that keeps working.
  */
-export class ConnectError extends TransportError {}
+export class ConnectError extends TransportError {
+  override get retryable(): boolean {
+    return true;
+  }
+
+  override get hint(): string | undefined {
+    return "Nothing was sent: check the URL, then send it again.";
+  }
+}
 
 /** The request deadline passed (not a command's own exit 124). */
 export class TimeoutError extends SandboxError {
@@ -238,6 +384,54 @@ export class JobRunningError extends ConflictError {
   constructor(detail: string, id: string, options?: { cause?: unknown }) {
     super(detail, options);
     this.id = id;
+  }
+}
+
+const endText = (end: JobEnd): string =>
+  end.type === "exited"
+    ? `exited with code ${end.exitCode}`
+    : end.type === "killed"
+    ? `was killed by ${end.signal}`
+    : "was lost (how it ended is unknown)";
+
+/**
+ * `waitForOutput`: the job ended and the text was not found. `dropped` or a `lost` end mean some output was never
+ * read, so it may have been printed.
+ */
+export class EndedBeforeOutputError extends ConflictError {
+  readonly id: string;
+  /** How the job ended. */
+  readonly end: JobEnd;
+  /** The end of the output that was read, up to 4096 UTF-16 units. */
+  readonly output: string;
+  /** Bytes of output that were lost and so were never searched. */
+  readonly dropped: number;
+
+  constructor(
+    id: string,
+    what: string,
+    end: JobEnd,
+    output: string,
+    dropped: number,
+  ) {
+    const unsure = dropped > 0
+      ? `${what} was not in the output that was still kept, and ${dropped} bytes were dropped, so it may have been printed`
+      : end.type === "lost"
+      ? `${what} was not in the output that was read, and it may have been printed`
+      : undefined;
+    super(
+      unsure === undefined
+        ? `job ${id} ${endText(end)} without printing ${what}`
+        : `job ${id} ${endText(end)}; ${unsure}`,
+    );
+    this.id = id;
+    this.end = end;
+    this.output = output;
+    this.dropped = dropped;
+  }
+
+  override get code(): string {
+    return "ended_before_output";
   }
 }
 

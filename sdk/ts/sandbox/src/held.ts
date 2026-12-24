@@ -1,5 +1,6 @@
 import {
   AuthError,
+  ConflictError,
   ConnectError,
   DiskFullError,
   EndpointError,
@@ -13,6 +14,7 @@ import {
   SessionEndedError,
   TimeoutError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import type { SandboxError } from "./errors.js";
@@ -71,8 +73,12 @@ function faultError(
   status: number,
   detail: string,
   id: string,
+  retryAfterS: number,
 ): SandboxError {
-  return withStatus(faultClass(fault, status, detail, id), status);
+  const error = withStatus(faultClass(fault, status, detail, id), status);
+  return status === 0
+    ? error
+    : withAnswer(error, status, detail, retryAfterS);
 }
 
 /** The error class of each of the kernel's faults. One to one. */
@@ -87,8 +93,13 @@ function faultClass(
     case "job_gone":
       return new JobGoneError(`job ${id}: ${said}`, id);
     case "job_exists":
-      return said.includes("key_conflict")
-        ? new KeyConflictError(`job ${id}: ${said}`, id)
+      // A `409` on a start: the sentence says which conflict it is.
+      if (said.includes("key_conflict")) {
+        return new KeyConflictError(`job ${id}: ${said}`, id);
+      }
+      return said.includes("a running job has the name")
+          || said.includes("retain_bytes:")
+        ? new ConflictError(`job ${id}: ${said}`)
         : new JobExistsError(`job ${id} exists: ${said}`, id);
     case "disk_full":
       return new DiskFullError(said);
@@ -312,15 +323,38 @@ export async function* held(
               sinceMs: Date.now() - a.sinceMs,
             });
             break;
-          case "started":
+          case "started": {
+            const asked = init.flow === "start" ? init.spec.name : undefined;
+            if (asked !== undefined && line?.name === undefined) {
+              // An endpoint that does not echo the name ignored it: the job would be unfindable by it.
+              await ops.kill(init.scope, [init.id], {
+                remove: true,
+                graceMs: DEFAULT_KILL_GRACE_MS,
+              }).catch(() => {});
+              throw new NotOfferedError(
+                "the endpoint ignores job names: the job was stopped",
+              );
+            }
+            if (asked !== undefined && line?.name !== asked) {
+              // A replayed start: the job the key names has another name, and is left alone.
+              throw new KeyConflictError(
+                `job ${init.id}: the idempotency key started it as ${
+                  JSON.stringify(line?.name)
+                }, not ${JSON.stringify(asked)}`,
+                init.id,
+              );
+            }
             yield {
               type: "started",
               pgid: line?.pgid ?? 0,
               mark: a.mark,
               ...(a.stdin ? { stdin: true } : {}),
               ...(line?.pty === undefined ? {} : { pty: line.pty }),
+              ...(line?.name === undefined ? {} : { name: line.name }),
+              ...(line?.run === undefined ? {} : { run: line.run }),
             };
             break;
+          }
           case "attached":
             yield { type: "attached", mark: a.mark, from: a.from };
             break;
@@ -380,6 +414,7 @@ export async function* held(
               a.status,
               a.fault === "protocol" && wasFrame ? (line?.note ?? "") : refused,
               init.id,
+              conn?.retryAfterS ?? 0,
             );
           case "finish":
           case "detached":

@@ -2,7 +2,7 @@
 
 Pure parsing and command building, plus the operations themselves as sans-IO generators
 (see :mod:`beyond_sandbox._drive`): :func:`probe`, :func:`stat`, :func:`read`, :func:`write`,
-:func:`write_if_unchanged`, :func:`mkdir`, :func:`list_dir` and :func:`search`.
+:func:`write_if_unchanged`, :func:`delete`, :func:`mkdir`, :func:`list_dir` and :func:`search`.
 """
 
 from __future__ import annotations
@@ -16,16 +16,18 @@ from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 from . import _scripts
-from ._drive import Op, Run
+from ._drive import HELPER_TIMEOUT_MS, Op, Run
 from .errors import (
     ConflictError,
     InvalidQueryError,
+    InvalidRequestError,
     IoError,
     NotADirectoryError,
     NotFoundError,
     SandboxError,
     TimeoutError,
     classify_stderr,
+    with_answer,
 )
 from .models import Capabilities, Entry, ExecResult, Hit, Kind, SearchResult, Stat
 
@@ -228,7 +230,22 @@ def write_if_unchanged(path: str, data: bytes, expected_mtime: float | None) -> 
     yield from write(path, data)
 
 
-# ---- mkdir -----------------------------------------------------------------------------------------
+# ---- delete and mkdir -----------------------------------------------------------------------------------------
+
+
+def delete(path: str, recursive: bool = False) -> Op[None]:
+    """Delete a file, link or directory (section 5.5b). A directory that has entries needs ``recursive``."""
+    if not path:
+        raise InvalidRequestError("`path` must not be empty")
+    r = yield Run("sh", sh(_scripts.DELETE, path, "r" if recursive else ""))
+    if r.exit_code == 0:
+        return
+    if r.exit_code == 124:
+        raise TimeoutError(f"delete {path}: command exceeded its timeout of {HELPER_TIMEOUT_MS} ms")
+    if "directory not empty" in r.stderr_text.lower():
+        error = ConflictError(f"delete {path}: directory not empty (pass recursive)")
+        raise with_answer(error, 409, '{"code":"directory_not_empty"}')
+    raise fail(f"delete {path}", r)
 
 
 def mkdir(path: str) -> Op[None]:

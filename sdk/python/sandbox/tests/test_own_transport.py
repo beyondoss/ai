@@ -40,14 +40,14 @@ class LocalTransport:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = 120_000,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
     ) -> ExecResult:
         self.calls.append((command, None if stdin is None else len(stdin)))
         try:
             p = subprocess.run(
                 [command, *args], cwd=cwd, input=stdin or b"", capture_output=True,
-                timeout=timeout_ms / 1000,
+                timeout=None if timeout_ms is None else timeout_ms / 1000,
             )  # fmt: skip
         except FileNotFoundError as e:
             return ExecResult(127, b"", str(e).encode())
@@ -85,7 +85,7 @@ class AsyncLocalTransport:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = 120_000,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
     ) -> ExecResult:
         proc = await asyncio.create_subprocess_exec(

@@ -15,9 +15,12 @@ from .models import (
     Chunk,
     JobEnd,
     JobEndFrame,
+    JobExited,
     JobGap,
     JobInfo,
     JobInfoWire,
+    JobKilled,
+    JobLost,
     JobOutput,
     Pty,
 )
@@ -41,21 +44,27 @@ def _at(seconds: int | None) -> datetime | None:
     return None if not seconds else datetime.fromtimestamp(seconds, tz=timezone.utc)
 
 
+#: execd's status for a job whose end nobody saw: no exit status is negative.
+_LOST_CODE = -1
+
+
+def _end(status: int, signal: int | None, ended: int | None) -> JobEnd:
+    at = _at(ended)
+    if signal is not None:
+        return JobKilled(signal_name(signal), status, at)
+    return JobLost(at) if status == _LOST_CODE else JobExited(status, status, at)
+
+
 def end_of(frame: JobEndFrame) -> JobEnd:
-    at = _at(frame.ended)
-    if frame.signal is not None:
-        return JobEnd(None, signal_name(frame.signal), frame.code, at)
-    return JobEnd(frame.code, None, frame.code, at)
+    return _end(frame.code, frame.signal, frame.ended)
 
 
 def info_of(w: JobInfoWire) -> JobInfo:
     end: JobEnd | None = None
-    if w.code is not None:
-        end = (
-            JobEnd(None, signal_name(w.signal), w.code, _at(w.ended))
-            if w.signal is not None
-            else JobEnd(w.code, None, w.code, _at(w.ended))
-        )
+    if w.state == "lost":
+        end = JobLost(_at(w.ended))
+    elif w.code is not None:
+        end = _end(w.code, w.signal, w.ended)
     return JobInfo(
         id=w.id,
         state="lost" if w.state == "gone" else w.state,
@@ -73,6 +82,8 @@ def info_of(w: JobInfoWire) -> JobInfo:
         seen=w.seen,
         output_end=w.output_end,
         output_start=w.output_start,
+        name=w.name,
+        run=w.run,
     )
 
 

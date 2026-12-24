@@ -1,35 +1,56 @@
 name: Release TypeScript SDK
-# Publishes @beyond.dev/sandbox to npm when a tag `sdk/ts/vX.Y.Z` is pushed. The tag drives the version.
-# Trusted publishing (OIDC): no npm token is stored.
-permissions:
-  id-token: write # Required for OIDC
-  contents: read
+# Stages @beyond.dev/execd on npm when a tag `sdk/ts/vX.Y.Z` is pushed. The tag drives the version.
+# Dependencies run only in `build`, which cannot publish. `publish` runs no dependency: it uploads the
+# tarball `build` made, by trusted publishing (OIDC), so no npm token is stored.
+permissions: {}
 on:
   push:
     tags: ["sdk/ts/v*"]
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v4
-      - name: install:ts
-        run: mise run install:ts
-      - name: set version
-        run: |
-          VERSION=${GITHUB_REF_NAME#sdk/ts/v}
-          npm version "$VERSION" --no-git-tag-version --allow-same-version -w @beyond.dev/sandbox
+    defaults:
+      run:
         working-directory: sdk/ts
-      - name: check:ts
-        run: mise run check:ts
-      - name: build:ts
-        run: mise run build:ts
-      - name: upgrade npm
-        # OIDC trusted publishing requires npm >= 11.5.1; node LTS ships npm 10.
-        run: npm install -g npm@latest
-      - name: publish @beyond.dev/sandbox
-        run: npm publish --access public
-        working-directory: sdk/ts/sandbox
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the tag is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - name: set version
+        run: npm version "${GITHUB_REF_NAME#sdk/ts/v}" --no-git-tag-version --allow-same-version -w @beyond.dev/execd
+      - run: npm run typecheck -w @beyond.dev/execd
+      - run: npm run build -w @beyond.dev/execd
+      - run: npm pack --ignore-scripts -w @beyond.dev/execd
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: sdk/ts/*.tgz
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      # This Node ships npm 11.21.3; trusted publishing needs 11.5.1 or later.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # Staged, not live: a maintainer approves each version on npm with two-factor.
+      - run: npm stage publish ./*.tgz --access public --ignore-scripts
