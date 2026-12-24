@@ -165,7 +165,9 @@ async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     )
     .await;
     assert!(none.lines().is_empty() && none.events("exited").is_empty());
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A follow gets the lines of a running job as they are written, then its `exited`, and ends when the receiver does.
@@ -196,7 +198,9 @@ async fn a_follow_follows_a_running_job() {
     assert_eq!(lines, ["a", "b", "c"]);
     assert_eq!(got.events("started").len(), 1);
     drop(rx);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A query execd refuses is an error before any frame: a cursor it never gave, a stream it does not know.
@@ -226,7 +230,9 @@ async fn a_refused_query_is_an_error() {
         })
         .unwrap_err();
     assert_eq!((e.status, e.code), (400, Some("cursor_query_mismatch")));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The library's entries carry the job's mark, so the same id started again (unnamed, both run 0) is told apart;
@@ -279,5 +285,7 @@ async fn an_id_started_again_has_another_mark() {
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     }
     assert_ne!(marks[0], marks[1]);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

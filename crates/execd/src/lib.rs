@@ -13,7 +13,7 @@
 //! let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
 //! let server = execd::serve(listener, execd::Options::new("/work"))?;
 //! println!("exec endpoint at http://{}/", server.local_addr());
-//! server.shutdown().await;
+//! server.shutdown(std::time::Instant::now() + execd::STOP_DEADLINE).await;
 //! # Ok(())
 //! # }
 //! ```
@@ -117,10 +117,14 @@ pub use spool::remove_stale_jobs_dirs;
 /// `SIGKILL` (the `grace_ms` default of a job `kill`).
 pub const JOB_STOP_GRACE: Duration = Duration::from_millis(300);
 
+/// The longest of [`STOP_DEADLINE`] a shutdown gives the spawns under way: a stuck one must leave
+/// the rest of the stop its time.
+const BIRTHS_GRACE: Duration = Duration::from_secs(1);
+
 /// The whole of a stop, from its start: ending the jobs, recording their ends, syncing their output and the
 /// ledger. Under the 5 s a sandbox's supervisor gives before `SIGKILL`; what is not saved by then is as after a
 /// crash.
-const STOP_DEADLINE: Duration = Duration::from_millis(3500);
+pub const STOP_DEADLINE: Duration = Duration::from_millis(3500);
 
 /// The spec's heartbeat: a stream silent for this long gets `{}` (streaming).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(execd_wire::HEARTBEAT_MS);
@@ -808,20 +812,25 @@ impl Handle {
     /// A stop (`SIGTERM`, `SIGINT`): stop accepting, drop every open connection and end every process
     /// group, a job's included, with or without a ledger (S6): jobs get `SIGTERM`, then `SIGKILL`
     /// after `JOB_STOP_GRACE`; a command's group is killed. The ledger keeps every job with its end and
-    /// output, within `STOP_DEADLINE`, and the next execd adopts none. Returns how many groups it ended.
-    pub async fn shutdown(self) -> usize {
-        self.shutdown_for(job_kernel::Stop::Term).await
+    /// output, and the next execd adopts none. Returns how many groups it ended.
+    ///
+    /// The whole stop comes out of `by` ([`STOP_DEADLINE`] from now is what execd's own binary gives; a
+    /// host that does other work before this gives what is left of its supervisor's patience). Every group
+    /// is ended however near or past `by` is, and the call returns soon after it: what was not saved by
+    /// then is as after a crash.
+    pub async fn shutdown(self, by: std::time::Instant) -> usize {
+        self.shutdown_for(job_kernel::Stop::Term, by.into()).await
     }
 
     /// A restart (`SIGHUP`): as a stop, except that a job's group is left running and kept in the
     /// ledger when there is one (`Options::state_dir`), for the next execd to adopt (S3, S4), and
     /// killed when there is not. Returns how many groups it killed.
     pub async fn restart(self) -> usize {
-        self.shutdown_for(job_kernel::Stop::Hup).await
+        let by = tokio::time::Instant::now() + STOP_DEADLINE;
+        self.shutdown_for(job_kernel::Stop::Hup, by).await
     }
 
-    async fn shutdown_for(self, stop: job_kernel::Stop) -> usize {
-        let by = tokio::time::Instant::now() + STOP_DEADLINE;
+    async fn shutdown_for(self, stop: job_kernel::Stop, by: tokio::time::Instant) -> usize {
         self.ctx.stopping.store(true, Ordering::Release);
         self.ctx
             .restarting
@@ -833,7 +842,12 @@ impl Handle {
         } else {
             Vec::new()
         };
+        // The groups there are end first, so a stuck spawn delays nobody's end. A child whose spawn is
+        // under way is in no group yet: the set is closed, so it ends as it enters ([`proc::Groups`]),
+        // and the wait is for that, and for its job's row to be saved below.
         let killed = ended.len() + self.ctx.groups.shutdown(stop);
+        let born_by = by.min(tokio::time::Instant::now() + BIRTHS_GRACE);
+        let _ = tokio::time::timeout_at(born_by, proc::births_over()).await;
         let record = self
             .ctx
             .groups
@@ -842,12 +856,17 @@ impl Handle {
         if record && stop == job_kernel::Stop::Term {
             jobs::record_stopped(&self.ctx, by).await;
         } else {
-            self.ctx.save_jobs().await;
+            let save = self.ctx.save_jobs();
+            let _ = tokio::time::timeout_at(jobs::at_least_once(by), save).await;
         }
         if stop == job_kernel::Stop::Term {
             jobs::release_stopped(ended, by).await;
         }
-        self.ctx.spool.clean();
+        // Off the runtime: a disk that does not answer must not hold the caller past `by`. What is left is
+        // removed by the next start.
+        let ctx = self.ctx.clone();
+        let cleaned = proc::off_runtime(move || ctx.spool.clean());
+        let _ = tokio::time::timeout_at(jobs::at_least_once(by), cleaned).await;
         self.reaper.cancel();
         killed
     }

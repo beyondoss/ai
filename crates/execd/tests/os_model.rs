@@ -4,11 +4,11 @@
 //! ## What it checks
 //!
 //! The OS actor: a job's processes exit at any moment (a leader and one descendant), the reaper
-//! collects them (one atomic pass, as `proc::sweep` holds `SPAWNING` exclusively), the group's number
+//! collects them (one atomic pass, as `proc::sweep` holds `REAPING` exclusively), the group's number
 //! is free once its last member is collected, and a foreign process group may then take the number
 //! and give it up again. A signal is two steps: the kernel decides (`Ev::Signal`, or `Ev::Stop` for
 //! `kill`/`wipe`) and the shell delivers later, by number, with any interleaving between (the pump
-//! drain, the grace wait). Delivery is one atomic step, as `proc::signal_job` holds `SPAWNING` shared.
+//! drain, the grace wait). Delivery is one atomic step, as `proc::signal_job` holds `REAPING` shared.
 //!
 //! Every decision is the REAL kernel's: `State`/`step` for the job's life, `Held::{insert, freed}`
 //! for the ledger a spawn and a reaper pass keep, `may_deliver` for the check a delivery makes.
@@ -151,8 +151,8 @@ impl Model for Os {
         let mut s = last.clone();
         match a {
             A::Spawn(j) => {
-                // `proc::spawn`: the group exists, and is held, under the exclusion that keeps the
-                // reaper out; then the supervisor reports the spawn.
+                // `proc::spawn`: the group exists, and is held, before a pass can collect the child (it
+                // knows no pid that is not in the table); then the supervisor reports the spawn.
                 s.owner = Owner::Job(j, 2, 0);
                 s.held.insert(P, j as u64 + 1);
                 kernel::step(&mut s.jobs[j], Ev::Spawned { pgid: P });

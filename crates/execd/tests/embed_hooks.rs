@@ -35,7 +35,9 @@ async fn an_unknown_job_op_is_a_400_without_a_hook() {
     .await;
     assert_eq!(a.status, 400);
     assert!(a.json()["error"].as_str().unwrap().contains("frobnicate"));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -78,7 +80,9 @@ async fn the_hook_answers_an_unknown_op_and_only_that() {
         seen.lock().unwrap()[0].1,
         json!({ "op": "frobnicate", "arg": 7 })
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -103,7 +107,9 @@ async fn an_unauthenticated_request_never_reaches_the_hook() {
         200
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 async fn until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -168,7 +174,9 @@ async fn jobs_alive_counts_held_and_kept_jobs_until_they_end() {
     assert!(bumped(&mut rx).await);
     until("the removal", || server.activity().jobs_alive == 0).await;
     drop(sock);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The change counter moves at a held job's start and again at its end, with nothing else in flight.
@@ -196,5 +204,7 @@ async fn a_held_jobs_start_and_end_each_bump_the_view() {
     until("the job to end", || server.activity().jobs_alive == 0).await;
     assert!(bumped(&mut rx).await, "end");
     drop(sock);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

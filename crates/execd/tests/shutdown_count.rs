@@ -55,7 +55,12 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     assert_eq!(post(addr, &[], &req).await.status, 200);
     let _: u32 = support::number_in(&pidfile).await;
-    assert_eq!(server.shutdown().await, 1);
+    assert_eq!(
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await,
+        1
+    );
     points.release("end.release");
 }
 
@@ -82,9 +87,12 @@ async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     let starting = tokio::spawn(async move { post(addr, &[], &req).await });
     points.reached("start.before_spawn", 1).await;
-    tokio::time::timeout(Duration::from_secs(5), server.shutdown())
-        .await
-        .expect("the shutdown waited for a start that can no longer spawn");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server.shutdown(std::time::Instant::now() + execd::STOP_DEADLINE),
+    )
+    .await
+    .expect("the shutdown waited for a start that can no longer spawn");
     points.release("start.before_spawn");
     let _ = starting.await;
     // No process of the job is left: nothing on the host runs `sleep 31415`.
