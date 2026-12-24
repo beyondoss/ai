@@ -27,7 +27,7 @@ import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
-import { after, duration, unref } from "./time.js";
+import { after, duration } from "./time.js";
 import {
   type FileRoutes,
   type Frame,
@@ -646,7 +646,6 @@ export class HttpTransport implements Transport {
               ),
             silenceLimit,
           );
-          unref(silence);
         }),
       ]);
     } finally {
@@ -1699,6 +1698,7 @@ class HttpJobs implements JobOps {
       request = { method: "GET" };
     }
     request.heartbeatSeconds = hb;
+    if (o.signal !== undefined) request.signal = o.signal;
     const ex = await this.t.call(path, request);
     const status = ex.res.status;
     if (status === 405) {

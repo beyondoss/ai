@@ -22,7 +22,7 @@ import { decodeJobLine } from "./http.js";
 import type { JobLine } from "./http.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { Fault, KEvent, KState } from "./kernel/kernel.js";
-import { unref } from "./time.js";
+import { pause } from "./time.js";
 import type {
   AttachOptions,
   JobFrame,
@@ -135,19 +135,9 @@ function faultClass(
   }
 }
 
-/** Wait `ms`, or until `abort` settles. */
 /** A final frame's end time, when the endpoint said one: absent stays absent. */
 const endedOf = (l: { ended?: number } | undefined): { ended?: number } =>
   l?.ended === undefined ? {} : { ended: l.ended };
-
-const sleep = (ms: number, abort: Promise<void>): Promise<void> =>
-  Promise.race([
-    new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, ms);
-      unref(t);
-    }),
-    abort,
-  ]);
 
 /** Frames in order, `started` first for a start and the last `exit` or `signal`. Closing detaches. */
 export async function* held(
@@ -192,16 +182,10 @@ export async function* held(
   let conn: JobOpened | undefined;
   // The caller's abort is a `Close` event: the kernel detaches, the stream is released, the iteration ends.
   let aborted = req.signal?.aborted === true;
-  let wake: () => void = () => {};
-  const abortP = new Promise<void>((resolve) => {
-    wake = resolve;
-  });
   const onAbort = (): void => {
     aborted = true;
     conn?.close();
-    wake();
   };
-  if (aborted) wake();
   req.signal?.addEventListener("abort", onAbort, { once: true });
   let lines: AsyncIterator<Uint8Array> | undefined;
   let line: JobLine | undefined;
@@ -216,7 +200,10 @@ export async function* held(
   /** Send `open` and report its answer as an event. */
   const send = async (open: Parameters<JobOps["open"]>[0]): Promise<KEvent> => {
     try {
-      conn = await ops.open(open);
+      // The abort reaches a request still waiting for its answer, or its socket would hold the process up.
+      conn = await ops.open(
+        req.signal === undefined ? open : { ...open, signal: req.signal },
+      );
     } catch (e) {
       if (e instanceof ConnectError) {
         refused = e.detail;
@@ -387,7 +374,7 @@ export async function* held(
             ev = { t: "exitTaken" };
             break;
           case "sleep":
-            await sleep(a.untilMs - Date.now(), abortP);
+            await pause(a.untilMs - Date.now(), req.signal);
             // The wait ends with the handle's latest size, so a size set while the stream was down is the
             // one the reattach sends, and then with the tick.
             if (term === undefined) ev = { t: "tick" };

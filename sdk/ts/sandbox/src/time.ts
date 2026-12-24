@@ -13,17 +13,9 @@ export function duration(name: string, ms: number): number {
   return ms;
 }
 
-/** Let the process exit while this timer is pending (Node and Bun; a no-op elsewhere). */
-export function unref(handle: unknown): void {
-  if (typeof handle === "object" && handle !== null && "unref" in handle) {
-    const { unref } = handle;
-    if (typeof unref === "function") unref.call(handle);
-  }
-}
-
 /**
- * Calls `run` after `ms`, however long that is, and never for `Infinity`. The timer does not keep the process up.
- * Returns the cancel.
+ * Calls `run` after `ms`, however long that is, and never for `Infinity`. The timer keeps the process up, since
+ * someone is waiting for what it bounds: cancel it as soon as they are not. Returns the cancel.
  */
 export function after(ms: number, run: () => void): () => void {
   if (ms === Infinity) return () => {};
@@ -33,8 +25,24 @@ export function after(ms: number, run: () => void): () => void {
       () => left > LONGEST_TIMER_MS ? arm(left - LONGEST_TIMER_MS) : run(),
       Math.min(left, LONGEST_TIMER_MS),
     );
-    unref(timer);
   };
   arm(ms);
   return () => clearTimeout(timer);
+}
+
+/**
+ * Wait `ms`, or until `signal` aborts. The process stays up for as long as someone waits, and no longer: an abort
+ * clears the timer.
+ */
+export function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+    if (signal?.aborted) done();
+  });
 }

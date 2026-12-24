@@ -234,7 +234,14 @@ export type JobFrame =
 
 /** One request of a held job (see {@link JobOps.open}). */
 export type JobOpen =
-  & { scope: string; id: string; heartbeatSeconds?: number; silenceMs: number }
+  & {
+    scope: string;
+    id: string;
+    heartbeatSeconds?: number;
+    silenceMs: number;
+    /** Cuts the request while it waits for its answer. The caller closes an answered stream itself. */
+    signal?: AbortSignal;
+  }
   & (
     | { op: "start"; spec: JobSpec; hold: boolean }
     | { op: "attach"; offset: number; mark: string; output?: boolean }

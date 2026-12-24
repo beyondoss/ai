@@ -13,7 +13,7 @@ import {
 import type { SandboxError } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { WEvent, WFault } from "./kernel/kernel.js";
-import { unref } from "./time.js";
+import { pause } from "./time.js";
 import type { StdinWritten } from "./transport.js";
 
 /**
@@ -35,12 +35,6 @@ export interface Sent {
 const WRITE_MAX = 128 * 1024;
 
 const randomDraw = (): number => Math.floor(Math.random() * 0x1_0000_0000);
-
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    unref(t);
-  });
 
 function faultError(
   fault: WFault,
@@ -120,7 +114,7 @@ export async function writeStdin(
           break;
         }
         case "sleep":
-          await sleep(a.untilMs - Date.now());
+          await pause(a.untilMs - Date.now());
           ev = { t: "tick" };
           break;
         case "done":
