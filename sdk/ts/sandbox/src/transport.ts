@@ -30,6 +30,9 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 
+/** Options of a stream: a stream takes no stdin, so it cannot be given any. */
+export type StreamOptions = Omit<RunOptions, "stdin"> & { stdin?: never };
+
 /**
  * What a command did: its exit code and the bytes it wrote. A command killed by signal S has
  * `exitCode` 128+S, a command that hit its timeout has `exitCode` 124 with stderr ending
@@ -477,7 +480,7 @@ export interface Transport {
   stream(
     command: string,
     args: string[],
-    options?: RunOptions,
+    options?: StreamOptions,
   ): AsyncIterable<Frame>;
 
   /** The sandbox's jobs. */

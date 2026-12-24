@@ -15,7 +15,13 @@ import type {
 } from "./log-stats.js";
 import { Logs } from "./logs.js";
 import type { LogsOptions } from "./logs.js";
-import type { Frame, RunOptions, RunResult, Transport } from "./transport.js";
+import type {
+  Frame,
+  RunOptions,
+  RunResult,
+  StreamOptions,
+  Transport,
+} from "./transport.js";
 
 /**
  * What {@link Sandbox.exec} returns: the command's output as **bytes**, plus the same decoded as
@@ -26,7 +32,7 @@ export interface ExecResult extends RunResult {
   stderrText: string;
 }
 
-/** Options of {@link Sandbox.exec} and {@link Sandbox.stream}; `stdin` may be text. */
+/** Options of {@link Sandbox.exec}; `stdin` may be text. */
 export interface ExecOptions extends Omit<RunOptions, "stdin"> {
   stdin?: Uint8Array | string;
 }
@@ -152,7 +158,7 @@ export class Sandbox {
   stream(
     command: string,
     args: string[] = [],
-    options: RunOptions = {},
+    options: StreamOptions = {},
   ): AsyncIterable<Frame> {
     return this.transport.stream(command, args, options);
   }

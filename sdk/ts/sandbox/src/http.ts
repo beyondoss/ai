@@ -19,7 +19,7 @@ import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
-import { after, duration } from "./time.js";
+import { after, duration, unref } from "./time.js";
 import {
   type FileRoutes,
   type Frame,
@@ -44,6 +44,7 @@ import {
   type RunResult,
   silenceMs,
   type StdinWritten,
+  type StreamOptions,
   type Survivor,
   type Transport,
 } from "./transport.js";
@@ -181,8 +182,12 @@ export class HttpTransport implements Transport {
   async *stream(
     command: string,
     args: string[],
-    options: RunOptions = {},
+    options: StreamOptions = {},
   ): AsyncGenerator<Frame> {
+    // The type forbids it; a caller without types is told before anything runs.
+    if (options.stdin !== undefined) {
+      throw new InvalidRequestError("a stream takes no stdin: use `run`");
+    }
     const ex = await this.startExec(command, args, options, true);
     try {
       if (!isNdjson(ex.res)) {
@@ -284,8 +289,7 @@ export class HttpTransport implements Transport {
       await this.proveV1();
       body.env = env;
     }
-    // A stream takes no stdin.
-    if (stdin !== undefined && !stream) body.stdin = toBase64(stdin);
+    if (stdin !== undefined) body.stdin = toBase64(stdin);
     if (timeoutMs !== undefined) duration("timeoutMs", timeoutMs);
     // `Infinity` is no limit: none is sent. The document takes a whole number.
     if (timeoutMs !== undefined && timeoutMs !== Infinity) {
@@ -809,11 +813,6 @@ const isOwned = (b: Uint8Array): b is Uint8Array<ArrayBuffer> =>
 function asHeaders(h: object): Record<string, string> {
   const entries: [string, unknown][] = Object.entries(h);
   return Object.fromEntries(entries.map(([k, v]) => [k, String(v)]));
-}
-
-/** Let the process exit while a deadline timer is pending (Node and Bun; a no-op elsewhere). */
-function unref(timer: unknown): void {
-  (timer as { unref?: () => void } | undefined)?.unref?.();
 }
 
 function retryAfterOf(res: Response): number {
@@ -1743,7 +1742,7 @@ function withEnded(
 
 /** A non-negative integer of the wire: a byte count or an offset. */
 const wireCount = (v: unknown): v is number =>
-  Number.isSafeInteger(v) && (v as number) >= 0;
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** A 32-bit signed integer of the wire. */
 const int32 = (v: unknown): v is number =>
@@ -1758,14 +1757,17 @@ const NEVER_CONNECTED = new Set([
   "EHOSTUNREACH",
 ]);
 
+/** What a runtime's `fetch` says about a connection it could not make. */
+interface NetworkError {
+  code: string;
+  cause: unknown;
+  errors: unknown[];
+  message: string;
+}
+
 function neverConnected(e: unknown, depth = 0): boolean {
   if (typeof e !== "object" || e === null || depth > 4) return false;
-  const { code, cause, errors, message } = e as {
-    code?: unknown;
-    cause?: unknown;
-    errors?: unknown;
-    message?: unknown;
-  };
+  const { code, cause, errors, message }: Unchecked<NetworkError> = e;
   if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
   // A runtime that names the code only in its message; `bad port` is fetch refusing a port it will not
   // connect to (1, among others): nothing was sent.

@@ -98,7 +98,8 @@ async function keyed(spec: JobSpec): Promise<JobSpec> {
     validKey(spec.idempotencyKey);
     return spec;
   }
-  const c = (globalThis as { crypto?: Crypto }).crypto;
+  // Absent on some runtimes, whatever the types say.
+  const c: Crypto | undefined = globalThis.crypto;
   const key = c?.randomUUID
     ? c.randomUUID()
     : (await import("node:crypto")).randomUUID();

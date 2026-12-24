@@ -13,6 +13,7 @@ import {
 import type { SandboxError } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { WEvent, WFault } from "./kernel/kernel.js";
+import { unref } from "./time.js";
 import type { StdinWritten } from "./transport.js";
 
 /**
@@ -35,7 +36,7 @@ const randomDraw = (): number => Math.floor(Math.random() * 0x1_0000_0000);
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
     const t = setTimeout(resolve, ms);
-    (t as { unref?: () => void }).unref?.();
+    unref(t);
   });
 
 function faultError(

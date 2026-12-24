@@ -705,7 +705,7 @@ export class Job {
 
   /** Send one signal to the group, with no grace. `true` if the job was running and was signalled. */
   async signal(name: SignalName): Promise<boolean> {
-    if (!(JOB_SIGNALS as string[]).includes(name)) {
+    if (!JOB_SIGNALS.includes(name)) {
       throw new InvalidRequestError(
         `unknown signal ${JSON.stringify(name)}: one of ${
           JOB_SIGNALS.join(", ")

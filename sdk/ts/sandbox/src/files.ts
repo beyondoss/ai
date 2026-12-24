@@ -121,7 +121,8 @@ function count(name: string, v: number | undefined, dflt: number): number {
 
 async function randomHex64(): Promise<string> {
   const bytes = new Uint8Array(8);
-  const c = (globalThis as { crypto?: Crypto }).crypto;
+  // Absent on some runtimes, whatever the types say.
+  const c: Crypto | undefined = globalThis.crypto;
   if (c?.getRandomValues) c.getRandomValues(bytes);
   else (await import("node:crypto")).randomFillSync(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");

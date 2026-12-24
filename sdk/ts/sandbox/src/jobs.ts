@@ -47,6 +47,8 @@ export interface JobStartOptions {
 export interface PtyStartOptions extends JobStartOptions {
   /** Run under a pseudo-terminal of this size. Output arrives as stream `"pty"`. */
   pty: PtySize;
+  /** A terminal job's stdin is always open. */
+  stdin?: true;
 }
 
 const randomId = (): string => {
@@ -96,6 +98,11 @@ export class Jobs {
     args: string[] = [],
     options: JobStartOptions & { pty?: PtySize } = {},
   ): Promise<Job> {
+    if (options.pty !== undefined && options.stdin === false) {
+      throw new InvalidRequestError(
+        "a terminal job's stdin is always open: leave `stdin` out",
+      );
+    }
     const id = options.id ?? randomId();
     const spec: JobSpec = {
       command,

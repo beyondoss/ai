@@ -120,14 +120,16 @@ export class Handles {
           ...(cwd !== undefined ? { cwd } : {}),
           ...(label !== undefined ? { label } : {}),
           ...(env !== undefined ? { env } : {}),
-          ...(flag(req, "stdin") ? { stdin: true } : {}),
           ...(flag(req, "hold") ? { hold: true } : {}),
           ...(key !== undefined ? { idempotencyKey: key } : {}),
         };
         const args = Array.isArray(req.args) ? (req.args as string[]) : [];
         const j = pty !== undefined
           ? await view().start(str(req, "command"), args, { ...o, pty })
-          : await view().start(str(req, "command"), args, o);
+          : await view().start(str(req, "command"), args, {
+            ...o,
+            ...(flag(req, "stdin") ? { stdin: true } : {}),
+          });
         this.#keep(req, j);
         return {
           id: j.id,

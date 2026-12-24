@@ -9,6 +9,8 @@ import { NotOfferedError, ProtocolError } from "./errors.js";
 import { bodyOf, Busy, filtersOf, isSearchBusy, refused } from "./logs.js";
 import type { LogsOptions } from "./logs.js";
 import type { Transport } from "./transport.js";
+import { isObject, type Operations, type Schemas } from "./v1.js";
+import type { Unchecked } from "./v1.js";
 
 export interface LogFieldsOptions extends
   Pick<
@@ -29,22 +31,7 @@ export interface LogFieldsOptions extends
 }
 
 /** One calculation over the lines: `count` needs no field, the others name one. */
-export interface LogCalculation {
-  op:
-    | "count"
-    | "count_distinct"
-    | "sum"
-    | "avg"
-    | "max"
-    | "min"
-    | "p50"
-    | "p75"
-    | "p90"
-    | "p95"
-    | "p99"
-    | "p999";
-  field?: string;
-}
+export type LogCalculation = Schemas["LogCalculation"];
 
 export interface LogCountsOptions
   extends Pick<LogsOptions, "allScopes" | "busyTimeoutMs" | "signal">
@@ -64,52 +51,62 @@ export interface LogCountsOptions
   cursor?: string;
 }
 
+type Fields = Schemas["LogFields"];
+type Counts = Schemas["LogAggregation"];
+type Series = Counts["series"][number];
+type Capped = NonNullable<Counts["capped"]>;
+
+/** The members both answers have: one renamed in either fails here. */
+type ReachName =
+  | "reaches_from"
+  | "more"
+  | "cursor"
+  | "counted_until"
+  | "skipped_long_lines"
+  | "unread_long_lines";
+type Reach = Pick<Fields, ReachName> & Pick<Counts, ReachName>;
+
 /** What both answers say about what they could not read. */
 export interface LogReach {
   /** Where the kept output begins when older output was dropped, else null. */
-  reachesFrom: string | null;
+  reachesFrom: Reach["reaches_from"];
   /** Not every line was counted: send `cursor` for the rest. */
-  more: boolean;
-  cursor: string | null;
+  more: NonNullable<Reach["more"]>;
+  cursor: NonNullable<Reach["cursor"]> | null;
   /** With `more`: the time of the newest line counted. */
-  countedUntil: string | null;
+  countedUntil: NonNullable<Reach["counted_until"]> | null;
   /** Lines over 1 MiB a `query` left out without searching them. */
-  skippedLongLines: number;
+  skippedLongLines: NonNullable<Reach["skipped_long_lines"]>;
   /** Lines over 64 KiB whose fields were not read. */
-  unreadLongLines: number;
+  unreadLongLines: NonNullable<Reach["unread_long_lines"]>;
 }
 
-export interface LogField {
-  name: string;
-  type: "string" | "number" | "boolean" | "mixed";
-  count: number;
-  values: { value: string; count: number }[];
-  /** Not every value was counted. */
-  capped: boolean;
-}
+export type LogField = Fields["fields"][number];
 
-export interface LogFields extends LogReach {
-  fields: LogField[];
-  /** Some field names were left out. */
-  capped: boolean;
-}
+/** `capped`: some field names were left out. */
+export interface LogFields
+  extends LogReach, Pick<Fields, "fields" | "capped">
+{}
 
 export interface LogSeries {
-  calculation: LogCalculation;
-  group: Record<string, string>;
+  calculation: Series["calculation"];
+  group: Series["group"];
   /** One per timestamp. */
-  values: number[];
-  total: number | null;
+  values: Series["values"];
+  total: NonNullable<Series["total"]> | null;
 }
 
-export interface LogCounts extends LogReach {
-  periodStart: string;
-  periodEnd: string;
-  granularitySeconds: number;
-  timestamps: string[];
+export interface LogCounts extends LogReach, Pick<Counts, "timestamps"> {
+  periodStart: Counts["period_start"];
+  periodEnd: Counts["period_end"];
+  granularitySeconds: Counts["granularity"];
   series: LogSeries[];
   /** Present only when a cap was reached. */
-  capped: { linesDropped: number; entries: boolean; values: boolean } | null;
+  capped: {
+    linesDropped: Capped["lines_dropped"];
+    entries: Capped["entries"];
+    values: Capped["values"];
+  } | null;
 }
 
 export async function logFields(
@@ -118,12 +115,21 @@ export async function logFields(
   options: LogFieldsOptions = {},
 ): Promise<LogFields> {
   const q = filtersOf(scope, options);
-  if (options.cursor !== undefined) q.set("cursor", options.cursor);
-  const v = await ask(transport, "fields", q, undefined, options);
+  const cursor: keyof NonNullable<
+    Operations["readLogFields"]["parameters"]["query"]
+  > = "cursor";
+  if (options.cursor !== undefined) q.set(cursor, options.cursor);
+  const v: Unchecked<Fields> = await ask(
+    transport,
+    "fields",
+    q,
+    undefined,
+    options,
+  );
   return {
-    ...reach(v),
-    fields: list(v["fields"], "fields").map(field),
-    capped: bool(v["capped"], "capped"),
+    ...reach(v, v),
+    fields: list(v.fields, "fields").map(field),
+    capped: bool(v.capped, "capped"),
   };
 }
 
@@ -132,37 +138,53 @@ export async function logCounts(
   scope: string,
   options: LogCountsOptions,
 ): Promise<LogCounts> {
+  type Query = NonNullable<
+    Operations["aggregateLogs"]["parameters"]["query"]
+  >;
   const q = new URLSearchParams();
-  if (options.allScopes) q.set("all_scopes", "true");
-  else q.set("scope", scope);
+  const name: keyof Query = options.allScopes ? "all_scopes" : "scope";
+  q.set(name, options.allScopes ? "true" : scope);
   const iso = (t: string | Date): string =>
     t instanceof Date ? t.toISOString() : t;
-  // `undefined` members are not sent.
-  const body = JSON.stringify({
+  const body: Schemas["LogAggregationRequest"] = {
     start: iso(options.start),
     end: iso(options.end),
-    granularity: options.granularitySeconds,
-    query: options.query,
-    calculations: options.calculations,
-    breakdowns: options.breakdowns,
-    cursor: options.cursor,
-  });
-  const v = await ask(transport, "aggregations", q, body, options);
-  const capped = v["capped"];
+  };
+  if (options.granularitySeconds !== undefined) {
+    body.granularity = options.granularitySeconds;
+  }
+  if (options.query !== undefined) body.query = options.query;
+  if (options.calculations !== undefined) {
+    body.calculations = options.calculations;
+  }
+  if (options.breakdowns !== undefined) body.breakdowns = options.breakdowns;
+  if (options.cursor !== undefined) body.cursor = options.cursor;
+  const v: Unchecked<Counts> = await ask(
+    transport,
+    "aggregations",
+    q,
+    JSON.stringify(body),
+    options,
+  );
+  let capped: LogCounts["capped"] = null;
+  if (v.capped !== undefined) {
+    const c: Unchecked<Capped> = obj(v.capped, "capped");
+    capped = {
+      linesDropped: num(c.lines_dropped, "capped"),
+      entries: bool(c.entries, "capped"),
+      values: bool(c.values, "capped"),
+    };
+  }
   return {
-    ...reach(v),
-    periodStart: str(v["period_start"], "period_start"),
-    periodEnd: str(v["period_end"], "period_end"),
-    granularitySeconds: num(v["granularity"], "granularity"),
-    timestamps: list(v["timestamps"], "timestamps").map((t) =>
+    ...reach(v, v),
+    periodStart: str(v.period_start, "period_start"),
+    periodEnd: str(v.period_end, "period_end"),
+    granularitySeconds: num(v.granularity, "granularity"),
+    timestamps: list(v.timestamps, "timestamps").map((t) =>
       str(t, "timestamps")
     ),
-    series: list(v["series"], "series").map(series),
-    capped: capped === undefined ? null : {
-      linesDropped: num(obj(capped, "capped")["lines_dropped"], "capped"),
-      entries: bool(obj(capped, "capped")["entries"], "capped"),
-      values: bool(obj(capped, "capped")["values"], "capped"),
-    },
+    series: list(v.series, "series").map(series),
+    capped,
   };
 }
 
@@ -211,9 +233,6 @@ const unreadable = (
 ): ProtocolError =>
   new ProtocolError(`unreadable logs answer: \`${what}\``, options);
 
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 function obj(v: unknown, what: string): Record<string, unknown> {
   if (!isObject(v)) throw unreadable(what);
   return v;
@@ -246,71 +265,81 @@ const maybe = (v: unknown, what: string): string | null =>
 const counted = (v: unknown, what: string): number =>
   v === undefined ? 0 : num(v, what);
 
-function reach(v: Record<string, unknown>): LogReach {
+function reach(
+  v: Unchecked<Reach>,
+  also: Unchecked<Pick<Reach, "more">>,
+): LogReach {
   return {
-    reachesFrom: maybe(v["reaches_from"], "reaches_from"),
-    more: v["more"] === true,
-    cursor: maybe(v["cursor"], "cursor"),
-    countedUntil: maybe(v["counted_until"], "counted_until"),
-    skippedLongLines: counted(v["skipped_long_lines"], "skipped_long_lines"),
-    unreadLongLines: counted(v["unread_long_lines"], "unread_long_lines"),
+    reachesFrom: maybe(v.reaches_from, "reaches_from"),
+    more: also.more === true,
+    cursor: maybe(v.cursor, "cursor"),
+    countedUntil: maybe(v.counted_until, "counted_until"),
+    skippedLongLines: counted(v.skipped_long_lines, "skipped_long_lines"),
+    unreadLongLines: counted(v.unread_long_lines, "unread_long_lines"),
   };
 }
 
-const FIELD_TYPES = ["string", "number", "boolean", "mixed"] as const;
+/** Every type and calculation of the document: one added or removed there fails the typecheck here. */
+const FIELD_TYPES: Record<LogField["type"], true> = {
+  string: true,
+  number: true,
+  boolean: true,
+  mixed: true,
+};
+const OPS: Record<LogCalculation["op"], true> = {
+  count: true,
+  count_distinct: true,
+  sum: true,
+  avg: true,
+  max: true,
+  min: true,
+  p50: true,
+  p75: true,
+  p90: true,
+  p95: true,
+  p99: true,
+  p999: true,
+};
+
+const isFieldType = (v: unknown): v is LogField["type"] =>
+  typeof v === "string" && Object.hasOwn(FIELD_TYPES, v);
+const isOp = (v: unknown): v is LogCalculation["op"] =>
+  typeof v === "string" && Object.hasOwn(OPS, v);
 
 function field(v: unknown): LogField {
-  const f = obj(v, "fields");
-  const type = FIELD_TYPES.find((t) => t === f["type"]);
-  if (type === undefined) throw unreadable("fields.type");
+  const f: Unchecked<LogField> = obj(v, "fields");
+  if (!isFieldType(f.type)) throw unreadable("fields.type");
   return {
-    name: str(f["name"], "fields.name"),
-    type,
-    count: num(f["count"], "fields.count"),
-    values: list(f["values"], "fields.values").map((x) => {
-      const o = obj(x, "fields.values");
+    name: str(f.name, "fields.name"),
+    type: f.type,
+    count: num(f.count, "fields.count"),
+    values: list(f.values, "fields.values").map((x) => {
+      const o: Unchecked<LogField["values"][number]> = obj(x, "fields.values");
       return {
-        value: str(o["value"], "fields.values"),
-        count: num(o["count"], "fields.values"),
+        value: str(o.value, "fields.values"),
+        count: num(o.count, "fields.values"),
       };
     }),
-    capped: bool(f["capped"], "fields.capped"),
+    capped: bool(f.capped, "fields.capped"),
   };
 }
 
-const OPS: readonly LogCalculation["op"][] = [
-  "count",
-  "count_distinct",
-  "sum",
-  "avg",
-  "max",
-  "min",
-  "p50",
-  "p75",
-  "p90",
-  "p95",
-  "p99",
-  "p999",
-];
-
 function series(v: unknown): LogSeries {
-  const s = obj(v, "series");
-  const calculation = obj(s["calculation"], "series.calculation");
-  const op = OPS.find((o) => o === calculation["op"]);
-  if (op === undefined) throw unreadable("series.calculation");
-  const name = calculation["field"];
-  const group: Record<string, string> = {};
-  for (const [k, x] of Object.entries(obj(s["group"], "series.group"))) {
+  const s: Unchecked<Series> = obj(v, "series");
+  const c: Unchecked<LogCalculation> = obj(s.calculation, "series.calculation");
+  if (!isOp(c.op)) throw unreadable("series.calculation");
+  const calculation: LogCalculation = { op: c.op };
+  if (c.field !== undefined) {
+    calculation.field = str(c.field, "series.calculation");
+  }
+  const group: Series["group"] = {};
+  for (const [k, x] of Object.entries(obj(s.group, "series.group"))) {
     group[k] = str(x, "series.group");
   }
   return {
-    calculation: name === undefined
-      ? { op }
-      : { op, field: str(name, "series.calculation") },
+    calculation,
     group,
-    values: list(s["values"], "series.values").map((x) =>
-      num(x, "series.values")
-    ),
-    total: s["total"] === undefined ? null : num(s["total"], "series.total"),
+    values: list(s.values, "series.values").map((x) => num(x, "series.values")),
+    total: s.total === undefined ? null : num(s.total, "series.total"),
   };
 }

@@ -21,6 +21,7 @@ export type {
   RunOptions,
   RunResult,
   StdinWritten,
+  StreamOptions,
   Survivor,
   Transport,
 } from "./transport.js";

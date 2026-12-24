@@ -27,55 +27,22 @@ import {
 import { Kernel } from "./kernel/kernel.js";
 import { duration } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
-
-interface LogBase {
-  /** When it happened, RFC 3339 with nanoseconds. */
-  t: string;
-  /** The job's name, or its id when it has none. */
-  job: string;
-  /** Which run of the name; 0 for an unnamed job. */
-  run: number;
-  /** With `allScopes` only. */
-  scope?: string;
-}
+import { isObject, type Operations, type Schemas } from "./v1.js";
+import type { Unchecked } from "./v1.js";
 
 /** A line of output. */
-export interface LogLine extends LogBase {
-  type: "line";
-  stream: "stdout" | "stderr";
-  /** Where its first byte is in the job's output. */
-  offset: number;
-  /** The text, exactly as written. */
-  line: string;
-  /** The line's level and message, when it has them. */
-  level?: string;
-  message?: string;
-  /** A part of a line longer than 64 KiB; the next part continues it. */
-  partial?: boolean;
-  /** With `context`: `true` on the lines that matched. */
-  match?: boolean;
-}
-
+export type LogLine = Schemas["LogLine"];
 /** A run started. */
-export interface LogStarted extends LogBase {
-  type: "started";
-}
-
+export type LogStarted = Schemas["LogStarted"];
 /** A run ended. */
-export interface LogExited extends LogBase {
-  type: "exited";
-  /** The exit code (128 + `signal` when a signal killed it). */
-  code: number;
-  signal?: number;
-}
-
+export type LogExited = Schemas["LogExited"];
 /** Output that is missing here: `bytes` of it, when the sandbox knows (not for a program that was removed). */
-export interface LogGap extends LogBase {
-  type: "gap";
-  bytes?: number;
-}
+export type LogGap = Schemas["LogGap"];
 
-export type LogEntry = LogLine | LogStarted | LogExited | LogGap;
+export type LogEntry = Schemas["LogEntry"];
+
+/** The query of `GET /v1/logs`: a parameter renamed or removed in the document fails the typecheck where it is set. */
+type Query = NonNullable<Operations["readLogs"]["parameters"]["query"]>;
 
 export interface LogsOptions {
   /** What to match, such as `level:>=warn -path:/health`. */
@@ -294,7 +261,7 @@ export class Logs implements AsyncIterable<LogEntry> {
         put(q, "tail", o.tail);
       } else put(q, "cursor", resume);
       put(q, "limit", pageLimit(remaining));
-      q.set("follow", "true");
+      put(q, "follow", true);
 
       let opened: JobOpened | undefined;
       let retryAfterS = 0;
@@ -397,10 +364,11 @@ export class Logs implements AsyncIterable<LogEntry> {
 
 export function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
   const q = new URLSearchParams();
-  if (o.allScopes) q.set("all_scopes", "true");
-  else q.set("scope", scope);
+  if (o.allScopes) put(q, "all_scopes", true);
+  else put(q, "scope", scope);
+  const job: keyof Query = "job";
   for (const j of typeof o.job === "string" ? [o.job] : o.job ?? []) {
-    q.append("job", j);
+    q.append(job, j);
   }
   put(q, "run", o.run);
   put(q, "stream", o.stream);
@@ -413,8 +381,8 @@ export function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
 
 function put(
   q: URLSearchParams,
-  key: string,
-  value: string | number | undefined,
+  key: keyof Query,
+  value: string | number | boolean | undefined,
 ): void {
   if (value !== undefined) q.set(key, String(value));
 }
@@ -548,7 +516,7 @@ async function fetchPage(
 
 function pageOf(opened: JobOpened, body: Uint8Array, o: LogsOptions): Page {
   if (opened.status >= 300) throw refused(opened, body, false, o.query);
-  const v = json(body);
+  const v: Unchecked<Schemas["LogsPage"]> = json(body);
   if (!Array.isArray(v.entries) || typeof v.more !== "boolean") {
     throw new ProtocolError("unreadable logs answer: no `entries` or `more`");
   }
@@ -577,29 +545,114 @@ function json(bytes: Uint8Array): Record<string, unknown> {
       { cause: e },
     );
   }
-  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+  if (!isObject(v)) {
     throw new ProtocolError("unreadable logs answer: not an object");
   }
-  return v as Record<string, unknown>;
+  return v;
 }
 
+const isString = (v: unknown): v is string => typeof v === "string";
+const isNumber = (v: unknown): v is number => typeof v === "number";
+const isBoolean = (v: unknown): v is boolean => typeof v === "boolean";
+
+const unreadableEntry = (v: unknown): ProtocolError =>
+  new ProtocolError(
+    `unreadable log entry: ${JSON.stringify(v)?.slice(0, 200)}`,
+  );
+
+/** A member that must be there. */
+function need<T>(v: unknown, is: (v: unknown) => v is T, entry: unknown): T {
+  if (!is(v)) throw unreadableEntry(entry);
+  return v;
+}
+
+/** A member that may be absent, and is its type when it is not. */
+function may<T>(
+  v: unknown,
+  is: (v: unknown) => v is T,
+  entry: unknown,
+): T | undefined {
+  return v === undefined || v === null ? undefined : need(v, is, entry);
+}
+
+/**
+ * One entry, member by member: what the document names and nothing else. An entry of a type this client does not know
+ * cannot be given to a caller as a {@link LogEntry}, so it is `protocol`, as it has always been.
+ */
 function entryOf(v: unknown): LogEntry {
-  const e = v as Record<string, unknown> | null;
-  const ok = e !== null && typeof e === "object" && typeof e.t === "string"
-    && typeof e.job === "string" && typeof e.run === "number"
-    && (e.type === "started"
-      || (e.type === "line" && typeof e.line === "string"
-        && typeof e.offset === "number"
-        && (e.stream === "stdout" || e.stream === "stderr"))
-      || (e.type === "exited" && typeof e.code === "number")
-      || (e.type === "gap"
-        && (e.bytes === undefined || typeof e.bytes === "number")));
-  if (!ok) {
-    throw new ProtocolError(
-      `unreadable log entry: ${JSON.stringify(v)?.slice(0, 200)}`,
-    );
+  if (!isObject(v)) throw unreadableEntry(v);
+  switch (v.type) {
+    case "line": {
+      const e: Unchecked<Schemas["LogLine"]> = v;
+      const stream = e.stream;
+      if (stream !== "stdout" && stream !== "stderr") throw unreadableEntry(v);
+      const out: LogLine = {
+        type: "line",
+        t: need(e.t, isString, v),
+        job: need(e.job, isString, v),
+        run: need(e.run, isNumber, v),
+        stream,
+        offset: need(e.offset, isNumber, v),
+        line: need(e.line, isString, v),
+      };
+      const partial = may(e.partial, isBoolean, v);
+      if (partial !== undefined) out.partial = partial;
+      const level = may(e.level, isString, v);
+      if (level !== undefined) out.level = level;
+      const message = may(e.message, isString, v);
+      if (message !== undefined) out.message = message;
+      const match = may(e.match, isBoolean, v);
+      if (match !== undefined) out.match = match;
+      const cut = may(e.context_cut, isBoolean, v);
+      if (cut !== undefined) out.context_cut = cut;
+      const scope = may(e.scope, isString, v);
+      if (scope !== undefined) out.scope = scope;
+      return out;
+    }
+    case "started": {
+      const e: Unchecked<Schemas["LogStarted"]> = v;
+      const out: LogStarted = {
+        type: "started",
+        t: need(e.t, isString, v),
+        job: need(e.job, isString, v),
+        run: need(e.run, isNumber, v),
+      };
+      const scope = may(e.scope, isString, v);
+      if (scope !== undefined) out.scope = scope;
+      return out;
+    }
+    case "exited": {
+      const e: Unchecked<Schemas["LogExited"]> = v;
+      const out: LogExited = {
+        type: "exited",
+        t: need(e.t, isString, v),
+        job: need(e.job, isString, v),
+        run: need(e.run, isNumber, v),
+        code: need(e.code, isNumber, v),
+      };
+      const signal = may(e.signal, isNumber, v);
+      if (signal !== undefined) out.signal = signal;
+      const scope = may(e.scope, isString, v);
+      if (scope !== undefined) out.scope = scope;
+      return out;
+    }
+    case "gap": {
+      const e: Unchecked<Schemas["LogGap"]> = v;
+      const out: LogGap = {
+        type: "gap",
+        t: need(e.t, isString, v),
+        job: need(e.job, isString, v),
+        run: need(e.run, isNumber, v),
+      };
+      const bytes = may(e.bytes, isNumber, v);
+      if (bytes !== undefined) out.bytes = bytes;
+      const scope = may(e.scope, isString, v);
+      if (scope !== undefined) out.scope = scope;
+      return out;
+    }
+    default:
+      throw unreadableEntry(v);
   }
-  return e as unknown as LogEntry;
 }
 
 interface LogFrame {
@@ -617,21 +670,26 @@ interface LogFrame {
 function frameOf(line: Uint8Array): LogFrame {
   if (line.length === 0) return {};
   const v = json(line);
-  if (v.error !== undefined) return { error: v.error, code: v.code };
+  const failed: Unchecked<Schemas["LogsErrorFrame"]> = v;
+  if (failed.error !== undefined) {
+    return { error: failed.error, code: failed.code };
+  }
   if (v.type !== undefined) return { entry: entryOf(v) };
+  const frame: Unchecked<Schemas["LogsCursorFrame"]> = v;
   return {
-    cursor: optional(v.cursor),
-    before: optional(v.before),
-    more: v.more === true,
-    end: v.end === true,
-    skipped: count(v.skipped_long_lines),
+    cursor: optional(frame.cursor),
+    before: optional(frame.before),
+    more: frame.more === true,
+    end: frame.end === true,
+    skipped: count(frame.skipped_long_lines),
   };
 }
 
 /** `code` and `message` of an error, whether it is a sentence or an object. */
 function errorParts(error: unknown): { code: string; message: string } {
   if (typeof error === "string") return { code: "", message: error };
-  const e = (error ?? {}) as Record<string, unknown>;
+  const e: Unchecked<Schemas["Error"]["error"]> =
+    isObject<Schemas["Error"]["error"]>(error) ? error : {};
   return {
     code: typeof e.code === "string" ? e.code : "",
     message: typeof e.message === "string" ? e.message : "",
@@ -674,10 +732,11 @@ function refusal(
   let parts = { code: "", message: text(body.subarray(0, 400)).trim() };
   let at: unknown;
   try {
-    const v = json(body);
+    const v: Unchecked<Schemas["Error"]> = json(body);
     if (v.error !== undefined) {
       parts = errorParts(v.error);
-      at = (v.error as { at?: unknown } | null)?.at;
+      // A query's mistake is placed by `error.at`, which the document's `Error` does not name.
+      if (isObject<{ at: number }>(v.error)) at = v.error.at;
     }
   } catch {
     // not JSON: the body's first bytes are the message

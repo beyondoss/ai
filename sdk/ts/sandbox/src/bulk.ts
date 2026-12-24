@@ -335,7 +335,8 @@ export async function upload(
     try {
       let offset = 0;
       for (;;) {
-        const bytes = cur.value as Uint8Array;
+        if (cur.done) throw new IoError("upload aborted");
+        const bytes = cur.value;
         const last = next.done === true;
         if (bytes.length > 0) {
           await runChecked(
