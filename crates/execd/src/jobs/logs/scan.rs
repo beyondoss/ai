@@ -539,7 +539,7 @@ impl Reader {
         let mut at: Vec<(u64, u64, [Option<u64>; 2])> = Vec::with_capacity(self.srcs.len());
         for (i, src) in self.srcs.iter_mut().enumerate() {
             let (base, end, sealed, unseen, last_ns, newest_ns, output) = {
-                let j = locked(&src.cell);
+                let mut j = locked(&src.cell);
                 let output = j.output.clone();
                 src.over = j.k.ended();
                 j.stamp_end();
