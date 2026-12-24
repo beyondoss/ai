@@ -1581,7 +1581,7 @@ fn left(dir: &Path) -> Option<bool> {
 pub(crate) fn verdict_left(dir: &Path) -> io::Result<Option<Verdict>> {
     let look = || -> io::Result<Option<Verdict>> {
         let mut found = None;
-        for entry in fault::io(At::KeeperVerdict, Who::Path(dir), || std::fs::read_dir(dir))? {
+        for entry in fault::io(At::VerdictRead, Who::Path(dir), || std::fs::read_dir(dir))? {
             let name = entry?.file_name();
             let Some((word, end)) = name.to_str().and_then(|n| n.split_once('.')) else {
                 continue;

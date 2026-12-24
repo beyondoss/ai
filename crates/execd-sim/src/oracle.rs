@@ -118,12 +118,14 @@ struct Index<'h> {
 }
 
 /// The points the output keeper reaches itself: a death at one is the keeper's, not execd's.
-const KEEPER_POINTS: [&str; 5] = [
+const KEEPER_POINTS: [&str; 7] = [
     "keeper.exec",
+    "keeper.verdict",
     "log.create",
     "log.header",
     "log.append",
     "log.unlink",
+    "term.status",
 ];
 
 impl<'h> Index<'h> {
@@ -303,14 +305,21 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether a power cut before event `now` found `run`'s ended row on the disk.
+    /// Whether the first power cut after `run` wrote found its ended row on the disk. Only that one counts:
+    /// a row that first cut did not find was written by the boot after it, and says what the cut took.
     fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
-        self.losses.iter().filter(|l| **l < now).any(|l| {
-            self.seen.iter().any(|(at, w)| {
-                at > l
-                    && matches!(w, Witness::DurableEnded { runs } if runs.iter().any(|r| r == run))
-            })
-        })
+        let wrote = self
+            .seen
+            .iter()
+            .find(|(_, w)| matches!(w, Witness::Wrote { run: r, .. } if r == run));
+        let Some(cut) = wrote.and_then(|(at, _)| self.losses.iter().find(|l| *l > at)) else {
+            return false;
+        };
+        let found = self.seen.iter().find_map(|(at, w)| match w {
+            Witness::DurableEnded { runs } if at > cut => Some(runs),
+            _ => None,
+        });
+        *cut < now && found.is_some_and(|runs| runs.iter().any(|r| r == run))
     }
 
     /// Whether `run` came back lost from a death that found its start unanswered: execd died between the claim

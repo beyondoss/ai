@@ -1252,6 +1252,27 @@ fn p3_a_job_lost_in_its_start_promises_no_output() {
 }
 
 #[test]
+fn p3_a_row_written_after_a_cut_owes_no_output_at_the_next() {
+    // `rows`: whether the first and the second cut found the ended row on the disk.
+    let cuts = |rows: [bool; 2]| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n");
+        for row in rows {
+            h.power_loss();
+            h.saw(Witness::DurableEnded {
+                runs: row.then(|| "r1".into()).into_iter().collect(),
+            });
+        }
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    cuts([false, true]).holds();
+    cuts([true, true]).breaks(P3);
+}
+
+#[test]
 fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
     // `before`: what the job wrote before the death; `served`: whether the log had already given it.
     let dies = |point: &str, before: bool, served: bool| {
@@ -1274,7 +1295,13 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
         h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
         h
     };
-    for point in ["keeper.exec", "log.create", "log.header"] {
+    for point in [
+        "keeper.exec",
+        "keeper.verdict",
+        "log.create",
+        "log.header",
+        "term.status",
+    ] {
         dies(point, true, false).holds();
         // A job the dead keeper never held.
         dies(point, false, false).breaks(P3);
@@ -1283,6 +1310,7 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
     }
     // execd died, not the keeper.
     dies("ledger.append", true, false).breaks(P3);
+    dies("verdict.read", true, false).breaks(P3);
 }
 
 #[test]

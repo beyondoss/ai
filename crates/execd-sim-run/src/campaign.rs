@@ -682,6 +682,7 @@ const LATE: &[&str] = &[
     "spool.remove",
     "sync.thread",
     "tree.unlink",
+    "verdict.read",
     "lane.thread",
     "path.waiting",
 ];
