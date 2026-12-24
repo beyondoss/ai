@@ -962,19 +962,34 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
     let jobs = tempfile::tempdir().unwrap();
     let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
     let a = SocketAddr::V4(e.addr);
-    for (i, script) in [
-        "echo up; sleep 100; sleep 100",
-        "echo up; sleep 100",
-        "echo up; exec sleep 100",
-        "echo up; read x",
+    for (i, (script, sleeps)) in [
+        ("sleep 100; sleep 100", true),
+        ("sleep 100", true),
+        ("exec sleep 100", true),
+        ("read x", false),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("i{i}");
-        let started = term(a, &id, script, 80, 24).await;
+        let script = format!("printf 'up %s;' $$; {script}");
+        let started = term(a, &id, &script, 80, 24).await;
         assert_eq!(started["fenced"], json!(true), "{started}");
-        read_until(a, &id, "up").await;
+        let said = read_until(a, &id, ";").await;
+        // `sh` catches SIGINT, and a child it is still starting has its handler until it is the program: one
+        // sent in between is taken by the shell and the program never hears it, at any terminal.
+        if sleeps {
+            let session = said
+                .split_once("up ")
+                .and_then(|(_, rest)| rest.split(';').next())
+                .and_then(|pid| pid.parse().ok())
+                .expect("the shell's pid");
+            let began = std::time::Instant::now();
+            while !runs_in(session, "sleep") {
+                assert!(began.elapsed().as_secs() < 10, "{script}: no sleep");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
         let (s, v) = raw(
             a,
             json!({"op":"signal","scope":"s","ids":[id],"signal":"SIGINT"}),
@@ -988,6 +1003,19 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
             "{script}: {v}"
         );
     }
+}
+
+/// Whether a process of `session` is the program `name`.
+fn runs_in(session: u32, name: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|p| {
+        let stat = std::fs::read_to_string(p.path().join("stat")).unwrap_or_default();
+        // `pid (name) state ppid pgrp session`
+        let Some((head, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        head.split_once('(').is_some_and(|(_, n)| n == name)
+            && rest.split(' ').nth(3) == Some(&session.to_string())
+    })
 }
 
 /// The simulator tells whose work a point is from this: a keeper's output is its job's.

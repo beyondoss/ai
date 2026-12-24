@@ -80,6 +80,7 @@ impl Reader {
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
     pub(super) fn checkpoint(&mut self) {
         self.since = Instant::now();
+        (self.read, self.again) = (0, 0);
         self.asked = self.cursor_mark();
         let w = &self.want;
         for s in &mut self.srcs {
