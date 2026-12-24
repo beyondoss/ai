@@ -21,7 +21,7 @@
  * 12. `upload` onto a file is `archive_conflict`; the contract says `not_a_directory`.
  * 13. `download` of a tree holding an unreadable file ends as a cut transfer (`protocol`); the contract says
  *    `permission_denied`.
- * 14. `upload` to a read-only file system is `permission_denied` (the message says why); the contract says `io`.
+ * 14. `write` or `upload` to a read-only file system is `permission_denied` (the message says why); the contract says `io`.
  */
 import type { Transfer } from "./bulk.js";
 import { utf8 } from "./bytes.js";
@@ -168,7 +168,12 @@ export async function read(
   }
 }
 
-/** Differences 1, 8 and 10. */
+function onReadOnlyDisk(e: unknown): e is PermissionDeniedError {
+  return e instanceof PermissionDeniedError
+    && e.detail.includes("read-only file system");
+}
+
+/** Differences 1, 8, 10 and 14. */
 export async function write(
   sb: Sandbox,
   path: string,
@@ -187,6 +192,7 @@ export async function write(
   try {
     await sb.files.write(path, data);
   } catch (e) {
+    if (onReadOnlyDisk(e)) throw new IoError(e.detail);
     if (!(e instanceof InvalidRequestError)) throw e;
     if (e.detail.includes("not a regular")) {
       throw new PermissionDeniedError(e.detail);
@@ -212,10 +218,7 @@ export async function upload(
   try {
     return await sb.upload(sources, path);
   } catch (e) {
-    if (
-      e instanceof PermissionDeniedError
-      && e.detail.includes("read-only file system")
-    ) throw new IoError(e.detail);
+    if (onReadOnlyDisk(e)) throw new IoError(e.detail);
     if (
       e instanceof ArchiveConflictError
       && (await lookup(sb, path))?.kind === "file"

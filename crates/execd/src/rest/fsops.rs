@@ -914,7 +914,15 @@ impl Staged {
         if existing.is_some()
             && let Err(e) = nix::unistd::access(&target, nix::unistd::AccessFlags::W_OK)
         {
-            return Err(fs_err(&e.into()).into());
+            // The kernel answers for the file's owner and mode before it looks at the mount. On a read-only one no
+            // change of either would help, so that is what is said.
+            let on = nix::sys::statvfs::statvfs(&target).map(|s| s.flags());
+            let read_only = on.is_ok_and(|f| f.contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
+            return Err(if read_only {
+                FsErr::ReadOnly.into()
+            } else {
+                fs_err(&e.into()).into()
+            });
         }
         let parent = target.parent().unwrap_or(Path::new("/"));
         // A valid target can already use every byte of NAME_MAX. Keep the
