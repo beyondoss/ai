@@ -470,3 +470,129 @@ async fn a_start_held_on_the_disk_leaves_the_other_thread_serving() {
     points.release("spool.create");
     assert_eq!(start.await.unwrap(), 200);
 }
+
+/// Execd answers, and lists its jobs, while a start is held at `what`.
+async fn serves_and_lists(addr: SocketAddr, what: &str) {
+    serves(addr, what).await;
+    let list = json!({ "command": "", "job": { "op": "list", "scope": "s" } });
+    // A hang is the failure, not a slow answer.
+    let a = tokio::time::timeout(
+        Duration::from_secs(20),
+        support::http::post(addr, &[], &list),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("list is not answered while {what} is held"));
+    assert_eq!(a.status, 200);
+}
+
+/// The request that starts a job.
+fn job_start() -> Value {
+    json!({ "command": "true", "job": { "op": "start", "scope": "s", "id": "j" } })
+}
+
+/// Start a job with `settings`, hold it at `point`, and have execd answer others meanwhile. Red where the call
+/// there is on the one thread that serves.
+async fn a_start_held_at_holds_no_request(point: &str, settings: &[(&str, &str)]) {
+    let points = Points::new();
+    let e = Execd::start(settings, &[points.env()]);
+    let addr = SocketAddr::V4(e.addr);
+    points.hold(point);
+    let start = tokio::spawn(async move { support::http::post(addr, &[], &job_start()).await });
+    points
+        .until("the start to be held", |p| p.held(point) >= 1)
+        .await;
+    serves_and_lists(addr, point).await;
+    points.release(point);
+    assert_eq!(start.await.unwrap().status, 200);
+}
+
+#[tokio::test]
+async fn a_start_held_at_its_spool_directory_holds_no_request() {
+    a_start_held_at_holds_no_request("spool.mkdir", &[]).await;
+}
+
+#[tokio::test]
+async fn a_start_held_at_its_spool_room_holds_no_request() {
+    a_start_held_at_holds_no_request("spool.create", &[]).await;
+}
+
+/// With a ledger the keeper spawns the job, and the point is in the task.
+#[tokio::test]
+async fn a_start_held_at_its_kept_spawn_holds_no_request() {
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path().to_str().unwrap();
+    a_start_held_at_holds_no_request("proc.spawn", &[("EXECD_STATE_DIR", state)]).await;
+}
+
+/// A client that leaves while its job's spool is being made leaves no spool behind.
+#[tokio::test]
+async fn a_spool_made_for_a_client_that_has_left_is_removed() {
+    let points = Points::new();
+    let jobs = tempfile::tempdir().unwrap();
+    let at = jobs.path().to_str().unwrap();
+    let e = Execd::start(&[("EXECD_JOBS_DIR", at)], &[points.env()]);
+    let addr = SocketAddr::V4(e.addr);
+    let spools = || {
+        std::fs::read_dir(jobs.path())
+            .unwrap()
+            .flatten()
+            .flat_map(|server| std::fs::read_dir(server.path()).unwrap().flatten())
+            .filter(|e| e.path().is_dir())
+            .count()
+    };
+
+    points.hold("spool.create");
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = body(&job_start());
+    client
+        .write_all(&request("POST", "/exec", &[], &body))
+        .await
+        .unwrap();
+    points
+        .until("the start to be held", |p| p.held("spool.create") >= 1)
+        .await;
+    // The start has been dropped once its row is gone, so the row is listed while it is under way.
+    let list = json!({ "command": "", "job": { "op": "list", "scope": "s" } });
+    let listed = support::http::post(addr, &[], &list).await.json()["jobs"].clone();
+    assert_ne!(listed, json!([]), "a start under way is not listed");
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while support::http::post(addr, &[], &list).await.json()["jobs"] != json!([]) {
+        assert!(Instant::now() < deadline, "the start was not called off");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    points.release("spool.create");
+    until("the spool to be removed", || spools() == 0).await;
+}
+
+/// Starts held on a hung jobs directory leave threads to spawn with: a command that needs no spool still runs.
+#[tokio::test]
+async fn starts_held_on_the_disk_leave_commands_spawning() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    points.hold("spool.create");
+    let starts: Vec<_> = (0..AT_ONCE)
+        .map(|i| {
+            let start = json!({ "command": "true", "job": { "op": "start", "scope": "s", "id": format!("j{i}") } });
+            tokio::spawn(async move { support::http::post(addr, &[], &start).await.status })
+        })
+        .collect();
+    points
+        .until("half of them to be held", |p| {
+            p.held("spool.create") >= AT_ONCE / 2
+        })
+        .await;
+    let command = json!({ "command": "true" });
+    // A hang is the failure, not a slow answer.
+    let a = tokio::time::timeout(
+        Duration::from_secs(20),
+        support::http::post(addr, &[], &command),
+    )
+    .await
+    .expect("a command waited behind the starts held on the disk");
+    assert_eq!(a.status, 200);
+    points.release("spool.create");
+    for start in starts {
+        assert_eq!(start.await.unwrap(), 200);
+    }
+}

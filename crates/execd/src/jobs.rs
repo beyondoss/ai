@@ -3270,14 +3270,19 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     };
     // The job's output goes where the kernel says (S1): a log in its spool, which its keeper writes and which
     // outlives execd. A terminal's keeper writes its own (`kernel::sinks`).
-    let mut piped_output = false;
+    // The spool's directory, where the job's pipes have a keeper write there.
+    let mut piped_output = None;
     let mut keeper_out = false;
     let mut spool_dir = None;
     if kernel::output_sink(Kind::Job) == Dest::Spool {
-        match Spool::create(spool_base(ctx), &mark) {
-            Ok(sp) => {
+        let (base, theirs) = (spool_base(ctx).clone(), mark.clone());
+        let made = proc::on_disk(move || Spool::create(&base, &theirs))
+            .await
+            .unwrap_or_else(|| Err(std::io::Error::other("the making of the spool panicked")));
+        match made.map(|fresh| fresh.take()) {
+            Ok(Some((sp, dir))) => {
                 if kernel::sinks(locked(&cell).k.term).err {
-                    piped_output = true;
+                    piped_output = Some(dir);
                 } else {
                     keeper_out = true;
                 }
@@ -3286,6 +3291,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 j.spool_dir = spool_dir.clone();
                 j.output = output::Output::new(sp).shared();
             }
+            // Only [`Fresh::take`] empties one.
+            Ok(None) => {}
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                 crate::log_warn!("cannot make a job's spool: {e}");
@@ -3309,12 +3316,13 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     let mut piped = false;
     // With a ledger the job outlives this execd, so the keeper of its pipes starts it too and is its parent
     // (`crate::kept`).
-    let mut keep = false;
-    if piped_output {
+    let mut keep = None;
+    let logged = piped_output.is_some() || keeper_out;
+    if let Some(dir) = piped_output {
         if ctx.jobs.ledger.enabled() {
-            keep = true;
+            keep = Some(dir);
         } else {
-            match pipe_output(ctx, &cell, &mark).await {
+            match pipe_output(ctx, &cell, &mark, &dir).await {
                 Ok((w_out, w_err)) => {
                     cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
                     piped = true;
@@ -3343,16 +3351,18 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 }
             }
         }
-        _ => match match keep.then_some(()) {
-            Some(()) => match start_kept(ctx, &cell, &cmd, job.stdin_open, &mark, join).await {
-                Ok(k) => Ok(Lead::Kept(k)),
-                Err(pipes::Refused::Spawn(e)) => Err(e),
-                Err(pipes::Refused::Output(e)) => {
-                    ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
-                    crate::log_warn!("cannot give a job's output to its keeper: {e}");
-                    return spool_failure(&e).resp();
+        _ => match match keep {
+            Some(dir) => {
+                match start_kept(ctx, &cell, &cmd, job.stdin_open, &mark, &dir, join).await {
+                    Ok(k) => Ok(Lead::Kept(k)),
+                    Err(pipes::Refused::Spawn(e)) => Err(e),
+                    Err(pipes::Refused::Output(e)) => {
+                        ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                        crate::log_warn!("cannot give a job's output to its keeper: {e}");
+                        return spool_failure(&e).resp();
+                    }
                 }
-            },
+            }
             None => proc::spawn(&mut cmd, join).await.map(Lead::Proc),
         } {
             Ok(lead) => lead,
@@ -3419,7 +3429,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     let unsaved = crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written);
 
     // The keeper has made the log by now: it answered for the pipes, or said the terminal is ready.
-    if piped_output || keeper_out {
+    if logged {
         output::follow(ctx, &cell).await;
     }
     match lead {
@@ -3759,15 +3769,13 @@ async fn pipe_output(
     ctx: &Arc<Ctx>,
     cell: &JobCell,
     mark: &str,
+    dir: &OwnedFd,
 ) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     let keeper = pipe_keeper(ctx).await?;
-    let dir = spool_base(ctx)
-        .open_dir(mark)
-        .map_err(std::io::Error::from)?;
     let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
     locked(cell).keeper = Some(keeper.name.clone());
     let limit = tell_limit(ctx, cell);
-    keeper.assign(mark, &dir, limit, run_as).await
+    keeper.assign(mark, dir, limit, run_as).await
 }
 
 /// Have the keeper of the jobs' pipes start `cmd`, its output in a log of the spool, in `join`'s cgroup.
@@ -3777,13 +3785,11 @@ async fn start_kept(
     cmd: &std::process::Command,
     stdin_open: bool,
     mark: &str,
+    dir: &OwnedFd,
     join: fence::Join,
 ) -> Result<KeptLead, pipes::Refused> {
     use pipes::Refused::{Output, Spawn};
     let keeper = pipe_keeper(ctx).await.map_err(Output)?;
-    let dir = spool_base(ctx)
-        .open_dir(mark)
-        .map_err(|e| Output(e.into()))?;
     let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
     let mut spec = Spec::of(cmd, join.reset_oom, run_as).map_err(Spawn)?;
     let (input, stdin) = (|| -> std::io::Result<_> {
@@ -3795,7 +3801,12 @@ async fn start_kept(
         Ok((r, Some(tokio::process::ChildStdin::from_std(w)?)))
     })()
     .map_err(Spawn)?;
-    fault::io(At::ProcSpawn, Who::Execd, || Ok::<_, std::io::Error>(())).map_err(Spawn)?;
+    // The keeper spawns it: this is the job's spawn as this process knows it.
+    fault::io_async(At::ProcSpawn, Who::Execd, || {
+        std::future::ready(Ok::<_, std::io::Error>(()))
+    })
+    .await
+    .map_err(Spawn)?;
     locked(cell).keeper = Some(keeper.name.clone());
     let limit = tell_limit(ctx, cell);
     let kept = keeper
