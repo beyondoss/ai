@@ -376,11 +376,12 @@ impl<'h> Index<'h> {
 
     /// Whether `run`'s removal was answered and its row never written, and execd ended before event `now`: the
     /// one way a removed job comes back (ARCHITECTURE.md, "What a machine crash keeps"). The append was
-    /// refused, no later write of the ledger succeeded, and execd died. Its output went with the removal.
+    /// refused, or every sync was and with it the table's rewrite, no later write of the ledger succeeded, and
+    /// execd died. Its output went with the removal.
     fn removal_not_saved(&self, run: &str, now: usize) -> bool {
         let events = &self.h.events;
         self.calls.iter().any(|c| {
-            if !(matches!(c.op, Op::Remove { run: r } if r == run) && c.ok()) {
+            if !(self.removes(c, run) && c.ok()) {
                 return false;
             }
             let refused = events.iter().enumerate().find_map(|(at, e)| match e {
@@ -392,6 +393,11 @@ impl<'h> Index<'h> {
                         matches!(fault, PointFault::FailStays | PointFault::FullStays),
                     ))
                 }
+                Event::Injected {
+                    point,
+                    fault: PointFault::FailStays | PointFault::FullStays,
+                    ..
+                } if point == "fsync" => Some((at.max(c.sent), true)),
                 _ => None,
             });
             refused.is_some_and(|(at, stays)| {

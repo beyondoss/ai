@@ -642,6 +642,33 @@ fn p3_a_removal_never_answered_leaves_a_told_gap_only_where_execd_was_killed() {
 }
 
 #[test]
+fn p3_a_removal_no_sync_let_be_written_takes_the_output() {
+    let back = |fault: PointFault, remove: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n");
+        h.exited("r1", 0);
+        let id = h.send(Op::Stop {
+            run: "r1".into(),
+            remove,
+        });
+        h.events.push(Event::Injected {
+            id,
+            point: "fsync".into(),
+            fault,
+        });
+        h.answer(id, Answer::Stopped { survivors: vec![] });
+        h.events.push(Event::Fault(Fault::RestartExecd));
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    back(PointFault::FullStays, true).holds();
+    back(PointFault::Full, true).breaks(P3);
+    back(PointFault::FullStays, false).breaks(P3);
+}
+
+#[test]
 fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_status() {
     let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
         let mut h = H::default();
