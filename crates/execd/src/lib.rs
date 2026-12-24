@@ -848,6 +848,9 @@ impl Handle {
         let killed = ended.len() + self.ctx.groups.shutdown(stop);
         let born_by = by.min(tokio::time::Instant::now() + BIRTHS_GRACE);
         let _ = tokio::time::timeout_at(born_by, proc::births_over()).await;
+        // Before the last save and the exit: a removal's files are not gone with its row left behind.
+        let _ =
+            tokio::time::timeout_at(jobs::at_least_once(by), self.ctx.jobs.seal_removals()).await;
         let record = self
             .ctx
             .groups
@@ -858,6 +861,10 @@ impl Handle {
         } else {
             let save = self.ctx.save_jobs();
             let _ = tokio::time::timeout_at(jobs::at_least_once(by), save).await;
+        }
+        {
+            use fault::{At, Who};
+            fault::point(At::StopSaved, Who::Execd).await;
         }
         if stop == job_kernel::Stop::Term {
             jobs::release_stopped(ended, by).await;

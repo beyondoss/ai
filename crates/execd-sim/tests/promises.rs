@@ -624,6 +624,24 @@ fn p3_an_end_told_moves_only_where_the_cut_took_it() {
 }
 
 #[test]
+fn p3_a_removal_never_answered_leaves_a_told_gap_only_where_execd_was_killed() {
+    let cut = |fault| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.send(Op::Remove { run: "r1".into() });
+        h.events.push(Event::Fault(fault));
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    cut(Fault::KillExecd).holds();
+    cut(Fault::PowerLoss).holds();
+    cut(Fault::RestartExecd).breaks(P3);
+}
+
+#[test]
 fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
     let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
         let mut h = H::default();

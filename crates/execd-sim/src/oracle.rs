@@ -111,6 +111,8 @@ struct Index<'h> {
     restarted_only: bool,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
+    /// Where execd was killed, or lost its power: it finished nothing first, as a graceful restart does.
+    killed: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
     files: BTreeMap<(u32, &'h str), &'h str>,
 }
@@ -124,6 +126,7 @@ impl<'h> Index<'h> {
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
         let mut deaths = Vec::new();
+        let mut killed = Vec::new();
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -173,6 +176,7 @@ impl<'h> Index<'h> {
                     otherwise = true;
                     if *fault == PointFault::Die {
                         deaths.push(at);
+                        killed.push(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -182,6 +186,9 @@ impl<'h> Index<'h> {
                     otherwise |= !restart;
                     if fault.loses_power() {
                         losses.push(at);
+                    }
+                    if fault.ends_execd() {
+                        killed.push(at);
                     }
                     if fault.ends_execd() || *fault == Fault::RestartExecd {
                         deaths.push(at);
@@ -209,6 +216,7 @@ impl<'h> Index<'h> {
             faulted,
             restarted_only: restarted && !otherwise,
             deaths,
+            killed,
             files,
         }
     }
@@ -337,6 +345,16 @@ impl<'h> Index<'h> {
                             })
                     })
             })
+        })
+    }
+
+    /// Whether a removal of `run` that was never answered was cut before event `now` by execd being killed: its
+    /// files may be gone and its row still there (ARCHITECTURE.md, "What a machine crash keeps").
+    fn removal_halved(&self, run: &str, now: usize) -> bool {
+        self.calls.iter().any(|c| {
+            c.answer.is_none()
+                && self.removes(c, run)
+                && self.killed.iter().any(|k| (c.sent..now).contains(k))
         })
     }
 
@@ -842,7 +860,7 @@ fn served_right(
                     || ix.lost_unsaved(run, at)
                     || (from > asked
                         && chunks.iter().all(|k| k.data.is_empty())
-                        && ix.removal_not_saved(run, at))
+                        && (ix.removal_not_saved(run, at) || ix.removal_halved(run, at)))
                     || (from > asked
                         && chunks.iter().all(|k| k.data.is_empty())
                         && ix.keeper_died_at_a_header(run))

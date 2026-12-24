@@ -70,6 +70,7 @@ points! {
     StartSaved "start.saved" STEP Blocking "jobs.rs: spawned and saved, no supervisor yet";
     StopAccepted "stop.accepted" STEP Async "jobs.rs: a stop is accepted, nothing signalled";
     StopSignalled "stop.signalled" STEP Async "jobs.rs: a stop's SIGTERM is sent";
+    StopSaved "stop.saved" STEP Async "lib.rs: a stop of execd has saved the table and not yet left";
     StopAnswer "stop.answer" STEP Async "jobs.rs: a kill's processes are gone, the answer not made";
     PatchAnswer "patch.answer" STEP Async "jobs.rs: a patch is applied, the answer not made";
     AttachLookup "attach.lookup" STEP Async "jobs.rs: an attach has looked its job up, not locked it";
@@ -87,6 +88,8 @@ points! {
     UploadFailed "upload.failed" STEP Async "rest/archive/journal.rs: a step failed, nothing retired";
     UploadStageRetired "upload.stage_retired" STEP Blocking "rest/archive/journal.rs: the stage is renamed away, the record there";
     UploadRetired "upload.retired" STEP Blocking "rest/archive/journal.rs: an upload is over";
+    RemoveTake "remove.take" STEP Async "jobs.rs: a removal is about to take its jobs out of the table";
+    RemoveSave "remove.save" STEP Async "jobs.rs: jobs are taken out of the table, their row not yet saved";
     RetentionSaved "retention.saved" STEP Blocking "jobs.rs: the retention's ledger write is done, its unlinks not";
     LedgerFolding "ledger.folding" STEP Blocking "ledger.rs: a fold has renamed the table, not the log";
     LedgerSynced "ledger.synced" STEP Blocking "ledger.rs: the ledger's changes so far are on the disk";
