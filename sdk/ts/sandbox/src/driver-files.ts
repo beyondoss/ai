@@ -23,7 +23,7 @@
  *    `permission_denied`.
  * 14. `search` is not offered, so its cells are not in the matrix: `Files.search` is execd's one engine, and the
  *    contract's cells need the sandbox's own (grep dialects and ignore rules, `rg`'s CRLF handling).
- * 15. `upload` to a read-only file system is `permission_denied` (the message says why); the contract says `io`.
+ * 15. `write` or `upload` to a read-only file system is `permission_denied` (the message says why); the contract says `io`.
  */
 import type { Transfer } from "./bulk.js";
 import { utf8 } from "./bytes.js";
@@ -172,7 +172,12 @@ export async function read(
   }
 }
 
-/** Differences 1, 8 and 10. */
+function onReadOnlyDisk(e: unknown): e is PermissionDeniedError {
+  return e instanceof PermissionDeniedError
+    && e.detail.includes("read-only file system");
+}
+
+/** Differences 1, 8, 10 and 15. */
 export async function write(
   sb: Sandbox,
   path: string,
@@ -191,6 +196,7 @@ export async function write(
   try {
     await sb.files.write(path, data);
   } catch (e) {
+    if (onReadOnlyDisk(e)) throw new IoError(e.detail);
     if (!(e instanceof InvalidRequestError)) throw e;
     if (e.detail.includes("not a regular")) {
       throw new PermissionDeniedError(e.detail);
@@ -206,7 +212,7 @@ function absolute(path: string): void {
   }
 }
 
-/** Differences 11, 12 and 14. */
+/** Differences 11, 12 and 15. */
 export async function upload(
   sb: Sandbox,
   sources: string | string[],
@@ -216,10 +222,7 @@ export async function upload(
   try {
     return await sb.upload(sources, path);
   } catch (e) {
-    if (
-      e instanceof PermissionDeniedError
-      && e.detail.includes("read-only file system")
-    ) throw new IoError(e.detail);
+    if (onReadOnlyDisk(e)) throw new IoError(e.detail);
     if (
       e instanceof ArchiveConflictError
       && (await lookup(sb, path))?.kind === "file"

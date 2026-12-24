@@ -327,3 +327,25 @@ fn assert_error_keys(a: &support::http::Answer, partial: &mut u32) {
         }
     }
 }
+
+/// The mount is read-only, not the disk under it: the kernel then answers for the file's mode first (`EACCES`).
+#[tokio::test]
+async fn put_over_a_file_with_no_write_bit_on_a_read_only_mount_blames_the_mount() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let disk = Disk::mount(256, 1024);
+    let f = disk.path().join("f");
+    std::fs::write(&f, b"before").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let ok = Command::new("sudo")
+        .args(["-n", "mount", "-o", "remount,bind,ro"])
+        .arg(disk.path())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "`sudo -n mount -o remount,bind,ro` failed");
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let a = r.call("PUT", &files(&f), &[], b"after").await;
+    assert_error(&a, 403, "permission_denied");
+    assert_eq!(a.json()["error"]["message"], "read-only file system");
+    assert_eq!(std::fs::read(&f).unwrap(), b"before");
+}
