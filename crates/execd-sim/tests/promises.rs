@@ -730,6 +730,13 @@ fn p10_across_a_power_loss() {
     h.power_loss();
     h.settle(&[("r1", &[])], &[]);
     h.holds();
+    // The cut falls while the answer is on its way, so it is read after: the row was on no disk.
+    let mut h = H::default();
+    let id = h.send(start("r1", None));
+    h.power_loss();
+    h.answer(id, started("r1"));
+    h.settle(&[("r1", &[])], &[]);
+    h.holds();
     // On the disk: a change the sync covered, and a keyed start's claim.
     assert!(gone(None, true, true).broke(P10));
     assert!(gone(Some("k"), false, true).broke(P10));

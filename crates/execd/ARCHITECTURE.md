@@ -1807,6 +1807,8 @@ each and a job's `trap` running on each.
   instance (`tail::Hub`), with the 5 s tick as the backstop for a watch that cannot be made, so an idle fenced job costs no
   wake-ups and an end follows the last exit by the kernel's notification, not a scan. `fenced` reads the job's own record, so
   a job adopted after a restart whose cgroup is gone reports `false` from then on and falls back to the scan.
+  Where the kernel refuses the write to `cgroup.kill`, `Fence::kill` sends `SIGKILL` to each member in `cgroup.procs`
+  instead: a cgroup nobody names has no other way to be emptied.
   **Removal never waits on the caller's thread** (`Fence::kill_and_remove`): one `rmdir` is tried at once, and a cgroup
   that is still busy (a dying member) is retried for about a second on a thread of its own. This matters because a
   one-shot's lease is dropped on the runtime's only thread. A give-up is logged with the job's mark, and the next

@@ -416,10 +416,31 @@ impl Fence {
             Ok(()) => {}
             // A cgroup that is gone holds nothing.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => crate::log_error!(
-                "cannot kill what runs in a job's cgroup dir={} error={e}",
-                self.dir.display()
-            ),
+            Err(e) => {
+                crate::log_error!(
+                    "cannot kill what runs in a job's cgroup dir={} error={e}",
+                    self.dir.display()
+                );
+                self.kill_each();
+            }
+        }
+    }
+
+    /// Where the kernel refuses the cgroup's own kill: each member by its pid, and again for what forked
+    /// meanwhile. An orphaned cgroup is nobody's to kill by any other road.
+    fn kill_each(&self) {
+        for _ in 0..KILL_PASSES {
+            let members = self.members();
+            if members.is_empty() {
+                return;
+            }
+            for pid in members.into_iter().filter_map(|p| i32::try_from(p).ok()) {
+                // Already gone is as good.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
         }
     }
 
@@ -456,6 +477,10 @@ impl Fence {
         }
     }
 }
+
+/// How often [`Fence::kill_each`] reads the members again: a bound on a program that forks as fast as it is
+/// killed.
+const KILL_PASSES: u32 = 16;
 
 /// Removals still waiting on their own threads.
 static REMOVING: AtomicUsize = AtomicUsize::new(0);
