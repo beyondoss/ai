@@ -339,10 +339,7 @@ export class HttpTransport implements Transport {
     }
     // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so `over` is then the
     // client's own verdict that the answer was too large (the command ran).
-    if (
-      status === 422
-      && (over || errorOf(text(body)).code === "output_too_large")
-    ) {
+    if (status === 422 && (over || detail.includes("cap"))) {
       throw typed(withStatus(new TooLargeError(msg), status));
     }
     throw typed(new EndpointError(msg, status));
