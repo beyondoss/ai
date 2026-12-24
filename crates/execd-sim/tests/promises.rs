@@ -554,6 +554,28 @@ fn p12_a_later_request_does_not_hold_back_an_earlier_one() {
     after(true).breaks(P12);
 }
 
+/// An upload locks the directory it unpacks into. A name outside it is refused and was never locked.
+#[test]
+fn p12_an_upload_does_not_lock_a_file_outside_where_it_unpacks() {
+    let overtaken = |path: &str| {
+        let mut h = H::default();
+        let upload = h.send(Op::Upload {
+            files: vec![(path.into(), "u".into())],
+        });
+        h.queued(upload);
+        let delete = h.send(Op::Delete { path: path.into() });
+        h.queued(delete);
+        h.granted(delete);
+        h.answer(delete, Answer::Ok);
+        h.granted(upload);
+        h.answer(upload, Answer::Ok);
+        h.settle(&[], &[]);
+        h
+    };
+    overtaken("d/f").breaks(P12);
+    assert!(!overtaken("/proc/version").judge().broke(P12));
+}
+
 #[test]
 fn p1_across_a_power_loss() {
     let lost = |row: Option<i32>| {

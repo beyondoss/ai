@@ -1481,6 +1481,17 @@ impl Director<'_> {
                 for held in let_go {
                     let _ = held.word.send("go".into());
                 }
+                // Nor is one still to come held at it: no other step would let it go before calm.
+                let late: Vec<u32> = self
+                    .armed
+                    .iter()
+                    .filter(|(_, (of, p, f))| of == step && p == point && *f == PointFault::Hold)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for inject in late {
+                    self.armed.remove(&inject);
+                    self.notes.unreached.push((*step, point.clone()));
+                }
                 Ok(true)
             }
             Act::Client { client, does } => {

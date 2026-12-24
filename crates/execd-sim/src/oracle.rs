@@ -2311,7 +2311,12 @@ fn p12_order(ix: &Index<'_>, v: &mut Verdict) {
         .filter_map(|c| {
             let files = match c.op {
                 Op::Write { path, .. } | Op::Delete { path } => vec![ix.file(c.id, path)],
-                Op::Upload { files } => files.iter().map(|(p, _)| ix.file(c.id, p)).collect(),
+                // An upload locks where it unpacks: a name outside that is refused, never locked.
+                Op::Upload { files } => files
+                    .iter()
+                    .filter(|(p, _)| !p.starts_with('/'))
+                    .map(|(p, _)| ix.file(c.id, p))
+                    .collect(),
                 _ => return None,
             };
             Some((c, files))
