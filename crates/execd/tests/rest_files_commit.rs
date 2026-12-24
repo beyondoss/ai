@@ -491,3 +491,42 @@ async fn a_cut_download_over_h2_is_an_error_not_a_short_body() {
     );
     conn.abort();
 }
+
+/// An upload over HTTP/2 whose sender cancels the stream half way, as a proxy does when its client goes away, leaves
+/// the old file and no temp file. With no declared length, only the end of the stream says the body was whole. Many
+/// times over: hyper before 1.10 raced the end of the body against the end of the request.
+#[tokio::test]
+async fn an_upload_cancelled_over_h2_keeps_the_old_file() {
+    let e = Execd::start(&[], &[]);
+    let f = e.dir.path().join("f");
+    std::fs::write(&f, b"old").unwrap();
+    let sock = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    let (client, conn) = h2::client::handshake(sock).await.unwrap();
+    tokio::spawn(conn);
+    for round in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let req = hyper::Request::put(format!("http://{}/v1/files?path={}", e.addr, f.display()))
+            .body(())
+            .unwrap();
+        let mut ready = client.clone().ready().await.unwrap();
+        let (_answer, mut body) = ready.send_request(req, false).unwrap();
+        // More than execd gathers before it opens the temp file.
+        body.send_data(bytes::Bytes::from(vec![b'n'; 512 << 10]), false)
+            .unwrap();
+        while names(e.dir.path()) == ["f"] {
+            assert!(Instant::now() < deadline, "the upload never began");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        body.send_reset(h2::Reason::CANCEL);
+        while names(e.dir.path()) != ["f"] {
+            assert!(Instant::now() < deadline, "the temp file stayed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let kept = std::fs::read(&f).unwrap();
+        assert_eq!(
+            kept.len(),
+            3,
+            "round {round}: half an upload replaced the file"
+        );
+    }
+}
