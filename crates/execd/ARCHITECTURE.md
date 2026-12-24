@@ -1151,7 +1151,9 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
   writes later is read and dropped, not `SIGPIPE`. `shell_exit` with a live group is preceded by the same read without the
   verdict (`S`).
 - **Start.** The keeper answers each assignment before the job is spawned: one it cannot take (its descriptor limit) fails the
-  start. A replacement for a keeper that ended starts off the runtime, one for all the starts that wait. It runs in a session of
+  start. It holds five descriptors for each running program, so it raises its own soft `RLIMIT_NOFILE` to the hard one
+  (`raise_nofile`), whatever execd's is, and starts each program with the soft limit it was itself given. Out of them all
+  the same, the start is `503` (`Refused::Full`, `overloaded`): a program that ends gives its own back. A replacement for a keeper that ended starts off the runtime, one for all the starts that wait. It runs in a session of
   its own, so a signal to execd's process group does not reach it, and it logs with a write whose failure is ignored.
 - **A restart never waits for the disk.** `S` is answered at once (`b`: held, not lost). Everything the server's start asks of
   old keepers shares one bound of 1 s; an ended job whose keeper has not answered is finished once the server serves, before
@@ -2023,7 +2025,7 @@ for a signal in one-shot, a late background write possibly lost in one-shot) are
   and the bytes at it are the bytes written), and other jobs, one-shot and streaming are unaffected.
   Output written after space returns is retained again.
 - **No descriptors, no processes.** A command that cannot be spawned is an ordinary result on one-shot (`exit_code` 126 with the
-  reason) and streaming (a `stderr` frame, then 126); a job that cannot start is `500` and leaves no job behind. `/livez` and the jobs
+  reason) and streaming (a `stderr` frame, then 126); a job that cannot start is `500` (out of descriptors `503`) and leaves no job behind. `/livez` and the jobs
   already running are unaffected, and everything works again, with no descriptor leaked, once the limit clears. With no descriptor
   left to accept with, the accept loop frees its spare descriptor and answers each waiting connection `503` rather than leaving it in the kernel's queue with no answer (`a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`); the soft limit is raised to the hard limit at start (`the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`).
 - **Nothing blocking runs on a thread that serves, a thread to be had or not.** What blocks (a `/proc` scan, a disk, a
@@ -2084,7 +2086,7 @@ change, and what it enforces now:
    goes red when the `0` arm is removed), `N` is N. Worst case: at the limit a client is refused
    though descriptors remain, which is deliberate: a refusal is answerable in 1 s, an unanswered
    connection is not.
-4. **Spawn** (unchanged): no descriptor for a command's pipes is `exit_code` 126 one-shot, `500` for a
+4. **Spawn**: no descriptor for a command's pipes is `exit_code` 126 one-shot, `503` for a
    job start, never a hang (`tests/faults.rs`).
 
 **The soft limit** is raised to the hard limit at start (`main.rs:86` `raise_open_file_limit`):

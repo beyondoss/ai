@@ -73,6 +73,8 @@ pub(crate) enum Refused {
     TooLarge,
     TooManyWrites,
     NoPty,
+    /// No descriptor is left for one more program: another that ends gives its own back.
+    Full,
     /// The disk is full; the sentence says for what.
     DiskFull(&'static str),
     /// A start that could not run, with the reason (no job is left behind).
@@ -112,7 +114,7 @@ impl Refused {
             | Self::Starting => 409,
             Self::TooLarge => 413,
             Self::TooManyWrites => 429,
-            Self::NoPty | Self::Stalled { .. } => 503,
+            Self::NoPty | Self::Full | Self::Stalled { .. } => 503,
             Self::DiskFull(_) => 507,
             Self::StartFailed(_) | Self::Failed | Self::Unreadable => 500,
         }
@@ -149,6 +151,7 @@ impl Refused {
             Self::TooLarge => "too_large",
             Self::TooManyWrites => "too_many_writes",
             Self::NoPty => "no_terminal_free",
+            Self::Full => "overloaded",
             Self::DiskFull(_) => "disk_full",
             Self::StartFailed(_) => "spawn_failed",
             Self::Failed | Self::Unreadable => "internal_error",
@@ -195,6 +198,9 @@ impl Refused {
             Self::TooLarge => "write too large".into(),
             Self::TooManyWrites => "too many writes waiting on this job".into(),
             Self::NoPty => "no pseudo-terminal is free".into(),
+            Self::Full => {
+                "too many programs are running: no file descriptor is free for one more".into()
+            }
             Self::DiskFull(why) => (*why).into(),
             Self::StartFailed(why) => why.clone(),
             Self::Failed => "the answer could not be written".into(),
@@ -214,7 +220,7 @@ impl Refused {
     pub(crate) fn retry_after(&self) -> Option<u32> {
         matches!(
             self,
-            Self::TooManyWrites | Self::NoPty | Self::Starting | Self::Stalled { .. }
+            Self::TooManyWrites | Self::NoPty | Self::Full | Self::Starting | Self::Stalled { .. }
         )
         .then_some(1)
         .filter(|_| !cfg!(feature = "mut_retry_after_dropped"))
@@ -415,6 +421,11 @@ mod tests {
                 Refused::NoPty,
                 503,
                 r#"{"error":"no pseudo-terminal is free"}"#,
+            ),
+            (
+                Refused::Full,
+                503,
+                r#"{"error":"too many programs are running: no file descriptor is free for one more"}"#,
             ),
             (
                 Refused::DiskFull("the disk is full"),

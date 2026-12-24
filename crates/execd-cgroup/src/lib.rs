@@ -47,10 +47,16 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Make `cmd`'s child enter the cgroup whose open `cgroup.procs` is `procs` (if any) before it
 /// execs and, with `reset_oom`, put its `oom_score_adj` back to 0: a protected parent's children
-/// must not inherit its protection from the OOM killer. Either step failing fails the spawn.
-pub fn enter_on_spawn(cmd: &mut Command, procs: Option<File>, reset_oom: bool) {
-    // SAFETY: the closure makes `write`, `open` and `close` system calls and returns; it allocates
-    // nothing and takes no lock, as `pre_exec` requires of code run between fork and exec.
+/// must not inherit its protection from the OOM killer. `nofile` is the soft open file limit it gets, where
+/// the parent raised its own for itself. Any step failing fails the spawn.
+pub fn enter_on_spawn(
+    cmd: &mut Command,
+    procs: Option<File>,
+    reset_oom: bool,
+    nofile: Option<u64>,
+) {
+    // SAFETY: the closure makes `write`, `open`, `close`, `getrlimit` and `setrlimit` system calls and returns;
+    // it allocates nothing and takes no lock, as `pre_exec` requires of code run between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
             if let Some(mut p) = procs.as_ref() {
@@ -59,9 +65,30 @@ pub fn enter_on_spawn(cmd: &mut Command, procs: Option<File>, reset_oom: bool) {
             if reset_oom {
                 reset_oom_score()?;
             }
+            if let Some(soft) = nofile {
+                set_soft_nofile(soft)?;
+            }
             Ok(())
         });
     }
+}
+
+/// This process's soft open file limit to `soft`; the hard one is left.
+///
+/// # Safety
+/// Async-signal-safe.
+unsafe fn set_soft_nofile(soft: u64) -> io::Result<()> {
+    // SAFETY: both calls are given a `rlimit` of this frame's own.
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        cvt(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit))?;
+        limit.rlim_cur = soft as libc::rlim_t;
+        cvt(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit))?;
+    }
+    Ok(())
 }
 
 /// Where [`sigchld_pipe`]'s handler writes.

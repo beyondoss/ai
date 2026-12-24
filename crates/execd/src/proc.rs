@@ -509,6 +509,13 @@ fn take(cmd: &mut std::process::Command) -> std::process::Command {
     std::mem::replace(cmd, std::process::Command::new(""))
 }
 
+/// Whether `e` says that this process or the machine has no descriptor left.
+pub(crate) fn out_of_fds(e: &io::Error) -> bool {
+    [Errno::EMFILE, Errno::ENFILE]
+        .iter()
+        .any(|&n| e.raw_os_error() == Some(n as i32))
+}
+
 /// Spawn `cmd` as the leader of a new process group, in `join`'s cgroup before it runs anything.
 /// With [`spawn_oneshot`], the only way execd starts a process for a caller (`tests/spawn_sites.rs`
 /// holds that), and both take the [`Join`] that says where it is born.
@@ -522,7 +529,7 @@ fn fork_exec(cmd: &mut std::process::Command, join: Join) -> io::Result<Born> {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
     if join.procs.is_some() || join.reset_oom {
-        execd_cgroup::enter_on_spawn(cmd, join.procs, join.reset_oom);
+        execd_cgroup::enter_on_spawn(cmd, join.procs, join.reset_oom, None);
     }
     let mut child = fault::io(At::ProcSpawn, Who::Execd, || cmd.spawn())?;
     let pid = child.id();

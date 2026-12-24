@@ -107,7 +107,7 @@ fn assert_no_panic(e: &Execd) {
 }
 
 /// A command that cannot be spawned is an ordinary result, on every surface that runs one.
-async fn assert_spawn_fails_cleanly(e: &Execd, why: &str) {
+async fn assert_spawn_fails_cleanly(e: &Execd, why: &str, job: u16) {
     let a = call(e, sh("echo never")).await;
     assert_eq!(
         a.status,
@@ -142,7 +142,7 @@ async fn assert_spawn_fails_cleanly(e: &Execd, why: &str) {
     let a = start_job(e, "refused", "echo never").await;
     assert_eq!(
         a.status,
-        500,
+        job,
         "job start ({why}): {}",
         String::from_utf8_lossy(&a.body)
     );
@@ -512,7 +512,7 @@ async fn running_out_of_descriptors_fails_spawns_cleanly_and_recovers() {
     // In that state: spawns fail on every surface, nothing that is running is disturbed, and the
     // listener still answers.
     assert_eq!(livez(&e).await, 200);
-    assert_spawn_fails_cleanly(&e, "no descriptors").await;
+    assert_spawn_fails_cleanly(&e, "no descriptors", 503).await;
     let keep = read(&e, "keep", 0).await;
     assert_eq!(
         (keep.state.as_str(), keep.data.as_slice()),
@@ -613,6 +613,68 @@ fn the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start() {
     let soft = prlimit(pid, "--nofile");
     assert_eq!(soft, hard, "{}", e.log());
     assert!(e.log().contains("open file limit raised"), "{}", e.log());
+}
+
+/// Where execd's own soft descriptor limit was not raised (a host that embeds it), the keeper raises its own: the
+/// programs it can hold are the hard limit's, each has the soft limit it would have had, and one too many is
+/// `503`, with nothing running disturbed and room again once some have ended.
+#[tokio::test]
+async fn the_keeper_holds_as_many_programs_as_the_hard_limit_allows() {
+    let state = tempfile::tempdir().unwrap();
+    let e = Execd::start_launched_with(
+        "ulimit -Sn 128; ulimit -Hn 400",
+        &[
+            ("EXECD_RAISE_NOFILE", "0"),
+            ("EXECD_STATE_DIR", state.path().to_str().unwrap()),
+        ],
+    );
+    assert_eq!(prlimit(e.pid(), "--nofile"), "128");
+    let first =
+        "ulimit -Sn; ulimit -Hn; while [ ! -e go ]; do sleep 0.05; done; echo more; exec sleep 60";
+    let dir = tempfile::tempdir().unwrap();
+    let first = format!("cd {}; {first}", dir.path().display());
+    assert_eq!(start_job(&e, "j0", &first).await.status, 200);
+    let mut held = 1;
+    let refused = loop {
+        let a = start_job(&e, &format!("j{held}"), "exec sleep 60").await;
+        if a.status != 200 {
+            break a;
+        }
+        held += 1;
+        assert!(held < 400, "no start was ever refused");
+    };
+    assert!(
+        held > 60,
+        "only {held} programs: the soft limit's, not the hard one's"
+    );
+    assert_eq!(
+        refused.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
+    let rest = json!({ "command": "sleep", "args": ["60"], "id": "rest" }).to_string();
+    let json = [("content-type", "application/json")];
+    let refused = send(addr(&e), "POST", "/v1/jobs", &json, rest.as_bytes()).await;
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.json()["error"]["code"], "overloaded");
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    assert_eq!(read(&e, &format!("j{held}"), 0).await.state, "gone");
+
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    until("the first program's later line", || async {
+        read(&e, "j0", 0).await.data == b"128\n400\nmore\n"
+    })
+    .await;
+
+    let end = json!({ "op": "kill", "ids": ["j1"], "grace_ms": 100 });
+    assert_eq!(call(&e, job_op(end)).await.status, 200);
+    until("room for one more", || async {
+        start_job(&e, "again", "exec sleep 60").await.status == 200
+    })
+    .await;
+    wipe(&e).await;
+    assert_no_panic(&e);
 }
 
 // ---- a slow disk under job output ----
@@ -916,7 +978,7 @@ async fn a_failing_fork_fails_spawns_cleanly_and_recovers() {
     let seen = prlimit(pid, "--nproc");
     assert_eq!(seen, "1", "the limit did not apply");
 
-    assert_spawn_fails_cleanly(&e, "no processes").await;
+    assert_spawn_fails_cleanly(&e, "no processes", 500).await;
     assert_eq!(livez(&e).await, 200);
     // The job that was running before is untouched, can still be read, and can still be killed
     // (a signal is not a fork).
