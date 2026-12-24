@@ -33,17 +33,30 @@ const GIVES_BACK: [(&str, &str); 2] = [
     ("MALLOC_MMAP_THRESHOLD_", "16384"),
 ];
 
-/// What one search may add, KiB, however many programs it reads. It adds under 3 MiB, and 75 MiB over 1,000 and
-/// 10 MiB over 64 when each program keeps the memory of its last window.
-const SEARCH_OVER_1000_KB: u64 = 8 << 10;
-const SEARCH_OVER_64_KB: u64 = 5 << 10;
+/// What one search may add, KiB, however many programs it reads. It adds under 2 MiB; when each program keeps the
+/// memory of its last window it adds 10 MiB over 64.
+const SEARCH_OVER_64_KB: u64 = 4 << 10;
 
-/// The most execd holds, over what it held, while one search that matches nothing reads all `jobs` programs run
-/// with `script`.
-async fn search_peak_kb(jobs: usize, script: &str) -> u64 {
+/// The most execd holds, over what it held, while one search that matches nothing reads `programs` programs, each
+/// of which wrote `records` records of 33,000 bytes and then ran `after`. All write their first, wait for one
+/// another, and write the rest: their output is side by side in time, as programs that run at once have it, so
+/// the search goes from one to the next with more of each still to read. Run one after another, each is read to
+/// its end before the next, and nothing of it is kept.
+async fn search_peak_kb(programs: usize, records: usize, after: &str) -> u64 {
     let execd = Execd::start(&GIVES_BACK, &[]);
     let a = SocketAddr::V4(execd.addr);
-    for i in 0..jobs {
+    let dir = tempfile::tempdir().unwrap();
+    let (blob, gate) = (dir.path().join("blob"), dir.path().join("gate"));
+    std::fs::write(&blob, format!("{}\n", "y".repeat(99)).repeat(330)).unwrap();
+    let held = std::fs::File::create(&gate).unwrap();
+    held.lock().unwrap();
+    let cat = format!("cat {}; sleep 0.2; ", blob.display());
+    let script = format!(
+        "{cat}flock -s {} true; {}{after}",
+        gate.display(),
+        cat.repeat(records - 1)
+    );
+    for i in 0..programs {
         let job = json!({ "op": "start", "scope": "s", "id": format!("j{i}"), "name": format!("j{i}"), "hold": false });
         let r = post(
             a,
@@ -53,9 +66,10 @@ async fn search_peak_kb(jobs: usize, script: &str) -> u64 {
         .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     }
-    let pid = execd.child.id();
-    // Every program has written what it will.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(held);
     tokio::time::sleep(Duration::from_secs(3)).await;
+    let pid = execd.child.id();
     let before = settled_kb(pid).await;
     let done = Arc::new(AtomicBool::new(false));
     let over = done.clone();
@@ -72,6 +86,7 @@ async fn search_peak_kb(jobs: usize, script: &str) -> u64 {
         let r = send(a, "GET", &path, &[], b"").await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let answer = r.json();
+        assert!(answer.is_object(), "{}", String::from_utf8_lossy(&r.body));
         if answer["more"] != true {
             break;
         }
@@ -80,20 +95,13 @@ async fn search_peak_kb(jobs: usize, script: &str) -> u64 {
     }
     done.store(true, Ordering::Relaxed);
     let peak = sampler.join().unwrap().saturating_sub(before);
-    eprintln!("search over {jobs}: peak {peak} KiB");
+    eprintln!("search over {programs}: peak {peak} KiB");
     peak
-}
-
-/// More than one read takes of each program, so each has more to read when the search goes on to the next.
-#[tokio::test]
-async fn a_search_of_a_thousand_ended_programs_holds_no_window_of_each() {
-    let peak = search_peak_kb(1000, "seq 1 20000").await;
-    assert!(peak < SEARCH_OVER_1000_KB, "the search took {peak} KiB");
 }
 
 #[tokio::test]
 async fn a_search_of_64_running_programs_holds_no_window_of_each() {
-    let peak = search_peak_kb(64, "seq 1 40000; exec sleep 60").await;
+    let peak = search_peak_kb(64, 8, "exec sleep 60").await;
     assert!(peak < SEARCH_OVER_64_KB, "the search took {peak} KiB");
 }
 
