@@ -976,15 +976,46 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
     let (ctx, cell) = (ctx.clone(), cell.clone());
     let (looked, first) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
+        // The caller may stop waiting. `Some` until the first look, which waits for nothing.
+        let mut first = Some(looked);
         let mut failed = 0u32;
-        let mut done = follower.catch_up(&ctx, &cell).await.map(drop);
-        // The caller may have stopped waiting.
-        let _ = looked.send(());
         // Whether writes wake this: off only while it rests.
         let mut heard = follower.watch.is_some();
+        let mut resting = false;
+        // One wait and one look, so that a job's task holds room for one of each.
         loop {
-            match done {
-                Ok(()) => failed = 0,
+            let mut woken = false;
+            if first.is_none() {
+                let (on, wait) = if resting {
+                    (&follower.readers.came, Some(rest()))
+                } else if failed > 0 {
+                    (follower.wake.changes(), Some(read_backoff(failed)))
+                } else {
+                    (follower.wake.changes(), (!heard).then_some(POLL))
+                };
+                tokio::select! {
+                    () = on.notified() => {}
+                    () = tokio::time::sleep(wait.unwrap_or(POLL)), if wait.is_some() => {}
+                    () = follower.done.cancelled() => return,
+                }
+                woken = !resting;
+                if std::mem::take(&mut resting) {
+                    heard = follower.hear_writes(true);
+                }
+            }
+            match follower.catch_up(&ctx, &cell).await {
+                // It wrote, and nobody waits to be told: it is likely to write again, so it is left alone,
+                // and looked at once a rest for as long as that finds more. A job that stops is waited for.
+                Ok(grew) => {
+                    failed = 0;
+                    if (woken || (grew && first.is_none()))
+                        && heard
+                        && follower.readers.waiting.load(Ordering::Acquire) == 0
+                    {
+                        heard = !follower.hear_writes(false);
+                        resting = !heard;
+                    }
+                }
                 Err(e) => {
                     if failed == 0 {
                         let mark = locked(&cell).mark.clone();
@@ -993,36 +1024,8 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
                     failed = failed.saturating_add(1);
                 }
             }
-            let poll = if failed > 0 {
-                Some(read_backoff(failed))
-            } else {
-                (!heard).then_some(POLL)
-            };
-            tokio::select! {
-                () = follower.wake.notified() => {}
-                () = tokio::time::sleep(poll.unwrap_or(POLL)), if poll.is_some() => {}
-                () = follower.done.cancelled() => return,
-            }
-            done = follower.catch_up(&ctx, &cell).await.map(drop);
-            // It wrote, and nobody waits to be told: it is likely to write again, so it is left alone, and
-            // looked at once a rest for as long as that finds more. A job that stops is waited for again.
-            while done.is_ok() && heard && follower.readers.waiting.load(Ordering::Acquire) == 0 {
-                heard = !follower.hear_writes(false);
-                if heard {
-                    break;
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(rest()) => {}
-                    () = follower.readers.came.notified() => {}
-                    () = follower.done.cancelled() => return,
-                }
-                heard = follower.hear_writes(true);
-                // What was written unheard.
-                match follower.catch_up(&ctx, &cell).await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => done = Err(e),
-                }
+            if let Some(looked) = first.take() {
+                let _ = looked.send(());
             }
         }
     });

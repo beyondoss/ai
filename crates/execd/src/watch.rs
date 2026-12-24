@@ -39,6 +39,11 @@ impl Wake {
         self.moved.store(true, Ordering::Release);
     }
 
+    /// What [`Wake::notified`] waits on, for a waiter that waits on one of several.
+    pub fn changes(&self) -> &Notify {
+        &self.notify
+    }
+
     pub async fn notified(&self) {
         self.notify.notified().await;
     }
