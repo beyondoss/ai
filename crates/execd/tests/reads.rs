@@ -380,29 +380,80 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
     assert_eq!(segments(execd.pid()), 0, "removed jobs hold segments");
 }
 
-/// A follower's look the disk does not answer holds one of the looks' places, never a reader's last one.
+/// Whether a segment under `dir` holds a record: more than its 40 bytes of header.
+fn printed_under(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+        if e.file_type().unwrap().is_dir() {
+            return printed_under(&e.path());
+        }
+        e.file_name().to_string_lossy().starts_with("seg.") && e.metadata().unwrap().len() > 40
+    })
+}
+
+/// `step`, which is to answer: a step that hangs is named.
+async fn in_time<T>(what: &str, step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), step)
+        .await
+        .unwrap_or_else(|_| panic!("hung: {what}"))
+}
+
+/// A follower's look the disk does not answer holds one of the looks' places, never a reader's last one, and no
+/// request: a start whose first look hangs answers, so does the next start, and another job is read. The order is
+/// made: the first job has printed before its start looks, so that the look reads its disk.
 #[tokio::test]
 async fn a_hung_look_leaves_readers_a_place() {
     let points = Points::new();
     points.set("read.places", 2);
     points.set("read.wait", 1000);
-    let execd = Execd::start(&[], &[points.env()]);
+    let jobs = tempfile::tempdir().unwrap();
+    let settings = [
+        ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
+        // A held point holds its thread.
+        ("EXECD_WORKER_THREADS", "8"),
+    ];
+    let execd = Execd::start(&settings, &[points.env()]);
     let a = SocketAddr::V4(execd.addr);
     job(a, "done", ONE_CHUNK).await;
     ended(a, "done").await;
     let before = points.count("log.read");
-    points.hold("log.read");
-    for name in ["one", "two"] {
-        job(a, name, &format!("{ONE_CHUNK}; exec sleep 300")).await;
+
+    points.hold("start.spawned");
+    let script = format!("{ONE_CHUNK}; exec sleep 300");
+    let one = tokio::spawn({
+        let script = script.clone();
+        async move { job(a, "one", &script).await }
+    });
+    points.reached("start.spawned", 2).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // `done`'s log has its records too: two that have them is the first job printed.
+    let of_one = || {
+        std::fs::read_dir(jobs.path())
+            .unwrap()
+            .flatten()
+            .flat_map(|base| std::fs::read_dir(base.path()).unwrap().flatten())
+            .filter(|spool| printed_under(&spool.path()))
+            .count()
+            == 2
+    };
+    while !of_one() {
+        assert!(Instant::now() < deadline, "the first job never printed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    points.hold("log.read");
+    points.release("start.spawned");
     points.reached("log.read", before + 1).await;
+    in_time("the start whose look hangs", one).await.unwrap();
+    in_time("the start after it", async { job(a, "two", &script).await }).await;
     // Time for the other job's look to take a place, if looks could.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(points.count("log.read"), before + 1, "two looks were hung");
     points.pass_new("log.read");
-    let read = Rest::new(a, None)
-        .call("GET", &logs("done"), &[], b"")
-        .await;
+    let read = in_time("another job's read", async {
+        Rest::new(a, None)
+            .call("GET", &logs("done"), &[], b"")
+            .await
+    })
+    .await;
     assert_eq!(read.status, 200, "{}", read.json());
 }
 
