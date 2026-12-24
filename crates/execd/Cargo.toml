@@ -566,6 +566,7 @@ mut_log_read_on_thread = [] # every read of a log is made on a thread, none from
 mut_log_held_notes_nothing = []
 mut_log_nowait_swallowed = []
 mut_log_lists_each_read = []
+mut_log_carry_dropped = []
 mut_log_places_lowest = []
 mut_log_windows_split = []
 mut_log_held_unbounded = []
