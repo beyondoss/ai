@@ -1864,18 +1864,30 @@ mod pass_tests {
     use super::{Ending, JOB_MARK_ENV, with_live};
     use std::os::unix::process::CommandExt as _;
 
+    /// `sleep` leading a group of its own with `mark`, once its environment can be read: `spawn` returns when
+    /// the child lets go of this process's memory, a moment before its own environment is in place.
+    fn marked(mark: &str) -> std::process::Child {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .env(JOB_MARK_ENV, mark)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let environ = format!("/proc/{}/environ", child.id());
+        while !std::fs::read(&environ)
+            .unwrap()
+            .windows(mark.len())
+            .any(|w| w == mark.as_bytes())
+        {
+            std::thread::yield_now();
+        }
+        child
+    }
+
     /// One pass answers each job by its own group and its own mark, and no other job's.
     #[test]
     fn one_pass_answers_every_job_asked() {
-        let start = |mark: &str| {
-            std::process::Command::new("sleep")
-                .arg("30")
-                .env(JOB_MARK_ENV, mark)
-                .process_group(0)
-                .spawn()
-                .unwrap()
-        };
-        let mut children = [start("pass-by-group"), start("pass-by-mark")];
+        let mut children = [marked("pass-by-group"), marked("pass-by-mark")];
         let asked = |pgid, mark: &str| Ending {
             pgid,
             mark: mark.to_string(),
@@ -1901,12 +1913,7 @@ mod pass_tests {
     /// Two who ask about one live job (its supervisor and a stop, or a caller that asked again) are both told.
     #[test]
     fn every_asker_of_a_job_is_answered() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .env(JOB_MARK_ENV, "pass-twice")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = marked("pass-twice");
         let group = i32::try_from(child.id()).unwrap();
         let asked = |pgid, mark: &str| Ending {
             pgid,

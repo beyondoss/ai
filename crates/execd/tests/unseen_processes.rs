@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post};
 use support::points::Points;
-use support::rest::{Rest, assert_error};
+use support::rest::{Rest, assert_error, assert_error_with};
 
 const SCOPE: &str = "unseen";
 const EMFILE: i32 = nix::libc::EMFILE;
@@ -164,7 +164,8 @@ async fn a_stop_that_never_sees_the_processes_names_the_job_a_survivor() {
     let a: Answer = rest
         .call("DELETE", "/v1/jobs/j?scope=unseen&grace_ms=100", &[], b"")
         .await;
-    assert_error(&a, 409, "survivors");
+    let survivors = json!([{ "id": "j", "pids": [] }]);
+    assert_error_with(&a, 409, "survivors", &[("survivors", survivors)]);
 
     points.clear();
     let stop = job(
@@ -257,11 +258,11 @@ async fn a_signal_that_misses_processes_is_not_reported_sent() {
 async fn a_one_shot_that_cannot_look_looks_again_and_stops_what_left() {
     let stray = Stray::new();
     let points = Points::new();
-    let e = unfenced(&points);
-    points.fail("proc.list", EMFILE);
-    // A member of the group, so the command has something to look for, and one that left it.
+    // Fenced: an unfenced command has no mark, so only its group is ever its.
+    let e = Execd::start_as_root(&[], &[points.env()]);
+    points.fail("cgroup.procs", EMFILE);
     let script = format!(
-        "sleep 300 >/dev/null 2>&1 & {} while [ ! -e {} ]; do sleep 0.01; done",
+        "{} while [ ! -e {} ]; do sleep 0.01; done",
         stray.line(),
         stray.pid.display()
     );
@@ -269,8 +270,8 @@ async fn a_one_shot_that_cannot_look_looks_again_and_stops_what_left() {
     let run = tokio::spawn(async move {
         post(at, &[], &json!({ "command": "sh", "args": ["-c", script] })).await
     });
-    points.reached("proc.list", 1).await;
-    points.release("proc.list");
+    points.reached("cgroup.procs", 1).await;
+    points.release("cgroup.procs");
     let a = run.await.unwrap();
     assert_eq!(a.status, 200);
     let answer = a.json();
@@ -433,12 +434,12 @@ async fn a_restarts_sweep_looks_again_until_it_can() {
             let _second = next.await.unwrap();
             until("the sweep killed the stray", || !stray.alive()).await;
         } else {
+            // It listens before it has recovered: wait for what recovery says.
             let second = next.await.unwrap();
-            assert!(
-                second.log().contains("may still run"),
-                "nothing says the sweep never looked:\n{}",
-                second.log()
-            );
+            until("the sweep said it never looked", || {
+                second.log().contains("may still run")
+            })
+            .await;
         }
     }
 }

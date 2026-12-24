@@ -551,6 +551,7 @@ pub struct Terminal {
     /// A stream (`attach`, a held start) is open on it now.
     pub attached: bool,
     /// The job's processes: its group plus every marked process that left it (the set `kill` signals).
+    /// Empty where they could not be looked for, which does not say the job has none.
     pub members: Vec<u32>,
 }
 
