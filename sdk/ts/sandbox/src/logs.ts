@@ -25,6 +25,7 @@ import {
   withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
+import { duration } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
 
 interface LogBase {
@@ -477,6 +478,9 @@ export class Busy {
   readonly #o: Pick<LogsOptions, "busyTimeoutMs" | "signal">;
 
   constructor(o: Pick<LogsOptions, "busyTimeoutMs" | "signal">) {
+    if (o.busyTimeoutMs !== undefined) {
+      duration("busyTimeoutMs", o.busyTimeoutMs);
+    }
     this.#o = o;
   }
 

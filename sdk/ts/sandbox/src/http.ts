@@ -19,6 +19,7 @@ import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
+import { after, duration } from "./time.js";
 import {
   type FileRoutes,
   type Frame,
@@ -68,8 +69,6 @@ const LOGS_MAX_BYTES = 32 * 1024 * 1024;
 const DEADLINE_GRACE_MS = 30_000;
 /** The most a frame line may hold before a newline. */
 const MAX_LINE = 1024 * 1024;
-/** The most a timer can hold. */
-const MAX_TIMER_MS = 2_147_483_647;
 const JOB_OP_TIMEOUT_MS = 30_000;
 /** The most a file route may stay silent: before its answer, and between chunks of it. */
 const FILE_TIMEOUT_MS = 120_000;
@@ -149,7 +148,10 @@ export class HttpTransport implements Transport {
       : undefined;
     this.headers = { ...options.headers };
     this.cap = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-    this.grace = options.deadlineGraceMs ?? DEADLINE_GRACE_MS;
+    this.grace = duration(
+      "deadlineGraceMs",
+      options.deadlineGraceMs ?? DEADLINE_GRACE_MS,
+    );
     this.fetchFn = options.fetch ?? ((...a) => globalThis.fetch(...a));
     this.jobs = new HttpJobs(this);
     this.files = new HttpFiles(this);
@@ -284,7 +286,11 @@ export class HttpTransport implements Transport {
     }
     // A stream takes no stdin.
     if (stdin !== undefined && !stream) body.stdin = toBase64(stdin);
-    if (timeoutMs !== undefined) body.timeout_ms = timeoutMs;
+    if (timeoutMs !== undefined) duration("timeoutMs", timeoutMs);
+    // `Infinity` is no limit: none is sent. The document takes a whole number.
+    if (timeoutMs !== undefined && timeoutMs !== Infinity) {
+      body.timeout_ms = Math.min(Math.ceil(timeoutMs), Number.MAX_SAFE_INTEGER);
+    }
     if (stream) body.stream = true;
     const request: Request = {
       method: "POST",
@@ -292,7 +298,7 @@ export class HttpTransport implements Transport {
       signal,
     };
     if (timeoutMs !== undefined) {
-      request.deadlineMs = Math.min(timeoutMs + this.grace, MAX_TIMER_MS);
+      request.deadlineMs = timeoutMs + this.grace;
       request.overdue = this.overdue(timeoutMs);
     }
     return this.expect(target("/v1/exec"), request);
@@ -476,13 +482,14 @@ export class HttpTransport implements Transport {
       res?.body?.cancel().catch(() => {});
     };
     signal?.addEventListener("abort", onCallerAbort, { once: true });
-    const timer = deadlineMs === undefined ? undefined : setTimeout(() => {
-      timedOut = true;
-      ctl.abort();
-    }, deadlineMs);
-    unref(timer);
+    const cancel = deadlineMs === undefined
+      ? () => {}
+      : after(deadlineMs, () => {
+        timedOut = true;
+        ctl.abort();
+      });
     const detach = () => {
-      clearTimeout(timer);
+      cancel();
       signal?.removeEventListener("abort", onCallerAbort);
     };
     try {
@@ -520,7 +527,7 @@ export class HttpTransport implements Transport {
       unbounded: deadlineMs === undefined,
       timedOut: () => timedOut,
       aborted: () => callerAborted,
-      answered: () => clearTimeout(timer),
+      answered: cancel,
       close: () => {
         detach();
         if (!ctl.signal.aborted) ctl.abort();
