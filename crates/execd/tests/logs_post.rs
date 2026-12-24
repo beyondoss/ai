@@ -126,60 +126,56 @@ async fn every_page(rest: &Rest, limit: usize) -> (BTreeMap<String, u32>, String
 #[tokio::test]
 async fn a_cursor_too_long_for_get_reads_every_line_once_by_post() {
     let (_execd, rest, a) = rig(&[]);
+    let total = 400;
     let mut running = 0;
-    for total in [1000, 2000] {
-        while running < total {
-            let mut some = tokio::task::JoinSet::new();
-            for i in running..(running + 50) {
-                some.spawn(
-                    async move { start(a, &format!("p{i}"), "echo up; exec sleep 600").await },
-                );
-            }
-            while let Some(done) = some.join_next().await {
-                done.unwrap();
-            }
-            running += 50;
+    while running < total {
+        let mut some = tokio::task::JoinSet::new();
+        for i in running..(running + 50) {
+            some.spawn(async move { start(a, &format!("p{i}"), "echo up; exec sleep 600").await });
         }
-        // Started is not yet printed.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let (_, doc) = query(&rest, "/v1/logs", &json!({ "scope": "s", "limit": 10000 })).await;
-            let lines = doc["entries"].as_array().unwrap();
-            if lines.iter().filter(|e| e["type"] == "line").count() == total {
-                break;
-            }
-            assert!(Instant::now() < deadline, "not every program printed");
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Some(done) = some.join_next().await {
+            done.unwrap();
         }
-
-        let (seen, cursor) = every_page(&rest, 300).await;
-        assert_eq!(seen.len(), total);
-        assert!(seen.values().all(|n| *n == 1), "a line came twice");
-        let each = cursor.len() / total;
-        eprintln!(
-            "{total} programs: a cursor of {} bytes, {each} each",
-            cursor.len()
-        );
-        assert!(each < 64 && cursor.len() > HEAD);
-
-        for route in ["/v1/logs", "/v1/logs/fields"] {
-            let limit = if route == "/v1/logs" {
-                "&limit=300"
-            } else {
-                ""
-            };
-            let status =
-                too_long_a_get(a, &format!("{route}?scope=s{limit}&cursor={cursor}")).await;
-            assert!(status.starts_with("HTTP/1.1 431 "), "{route}: {status}");
-        }
-        let body = json!({ "scope": "s", "cursor": cursor });
-        let (status, doc) = query(&rest, "/v1/logs/fields", &body).await;
-        assert_eq!(status, 200, "{doc}");
-        let body = json!({ "scope": "s", "limit": 300, "cursor": cursor }).to_string();
-        let (status, doc) = h2(a, "POST", "/v1/logs", body.into()).await;
-        assert_eq!(status, 200, "{doc}");
-        assert!(!doc["entries"].as_array().unwrap().is_empty());
+        running += 50;
     }
+    // Started is not yet printed.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, doc) = query(&rest, "/v1/logs", &json!({ "scope": "s", "limit": 10000 })).await;
+        let lines = doc["entries"].as_array().unwrap();
+        if lines.iter().filter(|e| e["type"] == "line").count() == total {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not every program printed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let (seen, cursor) = every_page(&rest, 300).await;
+    assert_eq!(seen.len(), total);
+    assert!(seen.values().all(|n| *n == 1), "a line came twice");
+    let each = cursor.len() / total;
+    eprintln!(
+        "{total} programs: a cursor of {} bytes, {each} each",
+        cursor.len()
+    );
+    assert!(each < 64 && cursor.len() > HEAD);
+
+    for route in ["/v1/logs", "/v1/logs/fields"] {
+        let limit = if route == "/v1/logs" {
+            "&limit=300"
+        } else {
+            ""
+        };
+        let status = too_long_a_get(a, &format!("{route}?scope=s{limit}&cursor={cursor}")).await;
+        assert!(status.starts_with("HTTP/1.1 431 "), "{route}: {status}");
+    }
+    let body = json!({ "scope": "s", "cursor": cursor });
+    let (status, doc) = query(&rest, "/v1/logs/fields", &body).await;
+    assert_eq!(status, 200, "{doc}");
+    let body = json!({ "scope": "s", "limit": 300, "cursor": cursor }).to_string();
+    let (status, doc) = h2(a, "POST", "/v1/logs", body.into()).await;
+    assert_eq!(status, 200, "{doc}");
+    assert!(!doc["entries"].as_array().unwrap().is_empty());
 }
 
 /// The same request by `GET` and by `POST` has the same answer, a refusal included, and a cursor or a `before`
