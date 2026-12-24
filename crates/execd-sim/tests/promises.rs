@@ -1147,7 +1147,7 @@ fn p11_input_ends_only_when_closed_and_after_what_was_accepted() {
 
 #[test]
 fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
-    let ended = |fault: Option<PointFault>, code: i32| {
+    let ended_at = |point: &str, fault: Option<PointFault>, code: i32| {
         let mut h = H::default();
         h.start("r1", None);
         h.wrote("r1", "1\n2\n");
@@ -1155,7 +1155,7 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
         if let Some(fault) = fault {
             h.events.push(Event::Injected {
                 id: 1,
-                point: "log.append".into(),
+                point: point.into(),
                 fault,
             });
         }
@@ -1163,6 +1163,12 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
         h.settle(&[("r1", &[])], &[("r1", Some(code))]);
         execd_sim::oracle::judge(&h.history())
     };
+    // Whichever write of the spool failed: a segment made, its header, a record.
+    for point in ["log.create", "log.header", "log.append"] {
+        assert!(ended_at(point, Some(PointFault::FullStays), 74).passed());
+    }
+    assert!(ended_at("log.read", Some(PointFault::FullStays), 74).broke(P3));
+    let ended = |fault, code| ended_at("log.append", fault, code);
     assert!(ended(Some(PointFault::Fail), 74).passed());
     // A keeper that died there: the status is the lost one.
     assert!(ended(Some(PointFault::Die), -1).passed());
