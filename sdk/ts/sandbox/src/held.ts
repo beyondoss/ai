@@ -12,9 +12,9 @@ import {
   ProtocolError,
   SandboxGoneError,
   SessionEndedError,
-  withAnswer,
   TimeoutError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import type { SandboxError } from "./errors.js";

@@ -8,11 +8,11 @@ import {
   JobGoneError,
   NotOfferedError,
   ProtocolError,
-  withAnswer,
   SandboxError,
   TimeoutError,
   TooLargeError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";

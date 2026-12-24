@@ -64,17 +64,21 @@ describe("time limits", () => {
     }
   });
 
-  it("names the caller's limit when no answer comes", { timeout: 45_000 }, async () => {
-    const s = await server(() => {});
-    try {
-      const t = new HttpTransport({ url: s.url });
-      const e = await failure(t.run("true", [], { timeoutMs: 7 }));
-      expect(e.kind).toBe("timeout");
-      expect(e.message).toContain("timeoutMs 7 ms");
-    } finally {
-      s.close();
-    }
-  });
+  it(
+    "names the caller's limit when no answer comes",
+    { timeout: 45_000 },
+    async () => {
+      const s = await server(() => {});
+      try {
+        const t = new HttpTransport({ url: s.url });
+        const e = await failure(t.run("true", [], { timeoutMs: 7 }));
+        expect(e.kind).toBe("timeout");
+        expect(e.message).toContain("timeoutMs 7 ms");
+      } finally {
+        s.close();
+      }
+    },
+  );
 });
 
 d("what execd offers", () => {
