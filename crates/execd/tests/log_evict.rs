@@ -319,16 +319,21 @@ async fn a_keeper_that_dies_at_a_delete_leaves_output_that_reads_exactly() {
     exact(a, end).await;
 }
 
-/// The keeper has one thread, so a new limit that hangs holds it. The next start is refused in a bounded time
-/// and never runs, and what execd answers meanwhile is right.
+/// The keeper has one thread, so a new limit that hangs holds it. The next start is refused in a bounded time,
+/// however many jobs run, and never runs, and what execd answers meanwhile is right.
 #[tokio::test]
 async fn a_held_new_limit_leaves_reads_right_and_shrinks_once_it_returns() {
     let (dirs, points) = (Dirs::new(), Points::new());
-    let e = dirs.execd("1048576", &points);
+    // Four jobs may keep all that `j` wrote; a fifth takes a segment of it.
+    let e = dirs.execd("3670016", &points);
     let a = SocketAddr::V4(e.addr);
     start(a, "j", &dirs.script()).await;
     written(a, HALF).await;
+    for id in ["quiet1", "quiet2", "quiet3"] {
+        start(a, id, "exec sleep 300").await;
+    }
     assert_eq!(exact(a, HALF).await, 0);
+    let before = dirs.segments().len();
 
     points.hold("log.limit");
     let ran = dirs.path("ran");
@@ -349,7 +354,7 @@ async fn a_held_new_limit_leaves_reads_right_and_shrinks_once_it_returns() {
     assert_ne!(status, 200, "{why}");
 
     points.release("log.limit");
-    until("the log shrinks", || dirs.segments().len() <= 3).await;
+    until("the log shrinks", || dirs.segments().len() < before).await;
     assert!(exact(a, HALF).await > 0);
     // The keeper has read the refused start by now, and a new one runs.
     start(a, "third", "exec true").await;
