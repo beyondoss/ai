@@ -104,6 +104,8 @@ pub(crate) enum FsErr {
     InvalidRequest(String),
     /// `ENOSPC` or `EDQUOT`: no room for the bytes or the directory entry.
     DiskFull,
+    /// `EROFS`: nothing on that filesystem can be changed, whoever asks.
+    ReadOnly,
     /// A replacement could not be given what the file it replaces has, so nothing was replaced.
     CannotKeep(String),
     Io(String),
@@ -162,7 +164,8 @@ pub(crate) fn fs_err(e: &io::Error) -> FsErr {
         Some(Errno::ENOENT) => FsErr::NotFound,
         Some(Errno::ENOTDIR) => FsErr::NotADirectory,
         Some(Errno::EISDIR) => FsErr::IsDirectory,
-        Some(Errno::EACCES | Errno::EPERM | Errno::EROFS) => FsErr::PermissionDenied,
+        Some(Errno::EACCES | Errno::EPERM) => FsErr::PermissionDenied,
+        Some(Errno::EROFS) => FsErr::ReadOnly,
         Some(Errno::ENOTEMPTY | Errno::EEXIST) => FsErr::DirectoryNotEmpty,
         Some(Errno::ENOSPC | Errno::EDQUOT) => FsErr::DiskFull,
         Some(Errno::ENAMETOOLONG) => FsErr::InvalidRequest("a path name is too long".into()),
@@ -908,8 +911,10 @@ impl Staged {
         if decide(tag_for(&target, existing.as_ref(), cond)?.as_deref(), cond) == Verdict::Refuse {
             return Err(FsErr::PreconditionFailed.into());
         }
-        if existing.is_some() && !writable(&target) {
-            return Err(FsErr::PermissionDenied.into());
+        if existing.is_some()
+            && let Err(e) = nix::unistd::access(&target, nix::unistd::AccessFlags::W_OK)
+        {
+            return Err(fs_err(&e.into()).into());
         }
         let parent = target.parent().unwrap_or(Path::new("/"));
         // A valid target can already use every byte of NAME_MAX. Keep the

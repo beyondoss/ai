@@ -9,8 +9,8 @@
  * 3. `read` refuses a device; the contract reads it (`/dev/null` is empty).
  * 4. `list` of a file is `not_a_directory` and of a broken link `not_found`; the contract lists nothing.
  * 5. `list` gives a link its target's size; the contract gives the link's own.
- * 6. `list` has one way of listing; with `find_printf: false` forced, the contract's is coarser: no sizes, a
- *    link is a `file`, and broken links are listed.
+ * 6. `list` has one way of listing; where `find` has no `-printf` (probed, or `find_printf: false` forced),
+ *    the contract's is coarser: no sizes, a link is a `file`, and broken links are listed.
  * 7. `write_if_unchanged` guards by mtime; `Files.write` guards by ETag.
  * 8. `write` refuses a device as `invalid_request`; the contract fails to make its temp beside it, which is
  *    `permission_denied`.
@@ -21,6 +21,7 @@
  * 12. `upload` onto a file is `archive_conflict`; the contract says `not_a_directory`.
  * 13. `download` of a tree holding an unreadable file ends as a cut transfer (`protocol`); the contract says
  *    `permission_denied`.
+ * 14. `upload` to a read-only file system is `permission_denied` (the message says why); the contract says `io`.
  */
 import type { Transfer } from "./bulk.js";
 import { utf8 } from "./bytes.js";
@@ -84,6 +85,18 @@ async function run(sb: Sandbox, script: string, path: string) {
   return sb.transport.run("sh", ["-c", script, "sh", path], {
     timeoutMs: 10_000,
   });
+}
+
+const probes = new WeakMap<Sandbox, boolean>();
+
+/** `find_printf`, forced or probed once: the listing's shape follows it (difference 6). */
+async function hasFindPrintf(sb: Sandbox, caps: Caps): Promise<boolean> {
+  if (caps.findPrintf !== undefined) return caps.findPrintf;
+  const known = probes.get(sb);
+  if (known !== undefined) return known;
+  const { find_printf } = await capabilities(sb, caps);
+  probes.set(sb, find_printf);
+  return find_printf;
 }
 
 export async function capabilities(sb: Sandbox, caps: Caps) {
@@ -189,7 +202,7 @@ function absolute(path: string): void {
   }
 }
 
-/** Differences 11 and 12. */
+/** Differences 11, 12 and 14. */
 export async function upload(
   sb: Sandbox,
   sources: string | string[],
@@ -199,6 +212,10 @@ export async function upload(
   try {
     return await sb.upload(sources, path);
   } catch (e) {
+    if (
+      e instanceof PermissionDeniedError
+      && e.detail.includes("read-only file system")
+    ) throw new IoError(e.detail);
     if (
       e instanceof ArchiveConflictError
       && (await lookup(sb, path))?.kind === "file"
@@ -310,7 +327,7 @@ export async function list(
   includeHidden: boolean,
   limit: number,
 ): Promise<{ entries: Entry[] }> {
-  const all = await entriesOf(sb, path, caps.findPrintf ?? true);
+  const all = await entriesOf(sb, path, await hasFindPrintf(sb, caps));
   const kept = all.filter((e) => includeHidden || !e.name.startsWith("."));
   if (kept.length <= limit) return { entries: kept };
   // Difference 9.
