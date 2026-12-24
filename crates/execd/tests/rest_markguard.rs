@@ -1,6 +1,6 @@
 //! A stale mark never acts on the replacement (M1, K2). A job id reused after a `remove` names a new
 //! incarnation with a new mark; `read`, `keep`/`seen`, `kill` (with and without `remove`) and the REST
-//! routes over them (`output?mark=`, `PATCH`, `stop`) answer the old mark with the existing vocabulary
+//! routes over them (`output?mark=`, `PATCH`, `stop`, `signal`, `stdin`) answer the old mark with the existing vocabulary
 //! ("gone" / 404, `mismatch`, `409 mark_mismatch`) and change nothing. The mark is checked against the
 //! very job, under its lock; a kill that removes takes the cells the guard let through, not the id again.
 //! Red on a binary built with `mut_mark_guard_skipped`.
@@ -172,6 +172,63 @@ async fn a_stale_mark_never_reads_keeps_or_kills_the_replacement() {
         .await;
     assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
     assert_eq!(row(addr, "j").await["state"], "ended");
+}
+
+/// `signal`, `stdin` and a resize name their job by `mark` too: another incarnation's mark is
+/// `409 mark_mismatch`, and the replacement keeps its size, its stdin and its life.
+#[tokio::test]
+async fn a_stale_mark_never_resizes_writes_to_or_signals_the_replacement() {
+    let execd = Execd::start(&[], &[]);
+    let addr = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(execd.addr.into(), None);
+
+    let old_mark = start_sleeper(addr).await;
+    let gone = format!("/v1/jobs/j?scope=mg&mark={old_mark}&grace_ms=50");
+    assert_eq!(rest.call("DELETE", &gone, &[], b"").await.status, 204);
+    let new = post(
+        addr,
+        &[],
+        &json!({"command":"cat","job":{"op":"start","scope":"mg","id":"j",
+            "pty":{"cols":80,"rows":24}}}),
+    )
+    .await
+    .json();
+    let new_mark = new["mark"].as_str().unwrap().to_string();
+    assert_ne!(old_mark, new_mark);
+
+    let patch = |mark: &str| json!({"pty":{"cols":11,"rows":7},"mark":mark});
+    let a = rest
+        .json("PATCH", "/v1/jobs/j?scope=mg", &patch(&old_mark))
+        .await;
+    assert_error(&a, 409, "mark_mismatch");
+    assert_eq!(row(addr, "j").await["pty"]["cols"], 80);
+    let stdin = |mark: &str| format!("/v1/jobs/j/stdin?scope=mg&at=0&mark={mark}");
+    let a = rest
+        .call("POST", &stdin(&old_mark), &[], b"INJECTED\n")
+        .await;
+    assert_error(&a, 409, "mark_mismatch");
+    let signal = |mark: &str| json!({"signal":"SIGKILL","mark":mark});
+    let a = rest
+        .json("POST", "/v1/jobs/j/signal?scope=mg", &signal(&old_mark))
+        .await;
+    assert_error(&a, 409, "mark_mismatch");
+    let r = row(addr, "j").await;
+    assert_eq!(r["state"], "running", "{r}");
+    assert_eq!(r["outputEnd"], 0, "{r}");
+
+    // Its own mark reaches it.
+    let a = rest
+        .json("PATCH", "/v1/jobs/j?scope=mg", &patch(&new_mark))
+        .await;
+    assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
+    assert_eq!(row(addr, "j").await["pty"]["cols"], 11);
+    let a = rest.call("POST", &stdin(&new_mark), &[], b"hi\n").await;
+    assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.json()["written"], 3);
+    let a = rest
+        .json("POST", "/v1/jobs/j/signal?scope=mg", &signal(&new_mark))
+        .await;
+    assert_eq!(a.status, 204, "{:?}", String::from_utf8_lossy(&a.body));
 }
 
 // ------------------------------------------------------------------ the answer is the guarded job's

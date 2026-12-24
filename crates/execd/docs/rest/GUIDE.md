@@ -380,7 +380,7 @@ Other `PATCH` members: `seen` (the offset you have read; leaves `notify` alone),
 Send a signal (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`, `SIGQUIT`, `SIGCONT`). `204` when delivered:
 
 ```sh
-c -X POST $H/v1/jobs/s/signal -d '{"signal":"SIGINT"}'
+c -X POST $H/v1/jobs/s/signal -d '{"signal":"SIGINT"}'     # add "mark" to signal only that run
 ```
 
 ```
@@ -401,7 +401,7 @@ c $H/v1/jobs/srv/output
 {"code":143,"data":"","end":0,"offset":0,"signal":15,"state":"ended"}
 ```
 
-`survivors` lists process ids that outlived the kill. A `stop` or `PATCH` body may carry `"mark"`: another run's mark is `409 mark_mismatch`, checked against the job itself under its lock, so a reused id is never stopped or changed by a stale caller. Remove the job (stops it first if it runs):
+`survivors` lists process ids that outlived the kill. A `stop`, `signal` or `PATCH` body may carry `"mark"`, and `stdin` and `DELETE` take `?mark=`: another run's mark is `409 mark_mismatch` and does nothing, checked against the job itself under its lock, so a reused id is never stopped, signalled, resized, written to or changed by a stale caller. Remove the job (stops it first if it runs):
 
 ```sh
 c -X DELETE $H/v1/jobs/srv            # 204
@@ -873,7 +873,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 409    | `gap`                              | `at` is past the bytes written (carries `written`)                                                                               | resend from `written`                                           |
 | 409    | `no_terminal`                      | resize on a job with no terminal                                                                                                 | start it with `pty`                                             |
 | 409    | `terminal_hung_up`                 | the terminal closed (carries `written`)                                                                                          | read the output; the job is ending                              |
-| 409    | `mark_mismatch`                    | `mark` is not this run (`DELETE ?mark=`; `mark` in a `PATCH` or `stop` body)                                                     | list the jobs; the id was reused                                |
+| 409    | `mark_mismatch`                    | `mark` is not this run (`?mark=` on `DELETE` and `stdin`; `mark` in a `PATCH`, `stop` or `signal` body)                          | list the jobs; the id was reused                                |
 | 409    | `survivors`                        | the kill left processes behind (carries `survivors`); the job is kept                                                            | stop them, or retry the delete                                  |
 | 409    | `directory_not_empty`              | delete of a non-empty directory                                                                                                  | add `recursive=true`                                            |
 | 503    | `terminal_stalled`                 | the terminal's keeper is not reading (a write or a resize)                                                                       | retry at the same `at`                                          |
