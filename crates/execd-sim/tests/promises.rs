@@ -642,7 +642,7 @@ fn p3_a_removal_never_answered_leaves_a_told_gap_only_where_execd_was_killed() {
 }
 
 #[test]
-fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
+fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_status() {
     let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
         let mut h = H::default();
         h.start("r1", None);
@@ -675,7 +675,10 @@ fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
     back(false, false, true, -1, true).breaks(P10);
     back(true, true, true, -1, true).breaks(P10);
     back(true, false, false, -1, true).breaks(P10);
-    back(true, false, true, 0, true).breaks(P10);
+    // Its own status, which its keeper left, is no lie; another is.
+    back(true, false, true, 0, true).holds();
+    back(true, false, true, 7, true).breaks(P10);
+    back(true, true, true, 0, true).breaks(P10);
     back(true, false, true, -1, false).breaks(P10);
 }
 
