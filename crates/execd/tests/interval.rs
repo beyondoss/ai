@@ -82,3 +82,23 @@ async fn a_one_shot_keeps_the_chosen_beat() {
     );
     assert_eq!(a.json()["exit_code"], 0);
 }
+
+/// A stream whose group is down to a process that has ended, uncollected by a parent outside the group, ends at the
+/// next look however fast it beats: a beat does not put the look off.
+#[tokio::test]
+async fn a_beat_does_not_put_off_the_look_that_ends_a_stream() {
+    let (server, _dir) = start().await;
+    let left = "(sleep 0.3 & exec setsid sleep 10) </dev/null >/dev/null 2>&1 &";
+    let t0 = std::time::Instant::now();
+    let body = json!({ "command": "sh", "args": ["-c", left], "stream": true });
+    let stream = post(server.local_addr(), &[], &body);
+    let a = tokio::time::timeout(Duration::from_secs(5), stream)
+        .await
+        .expect("the stream did not end with its group");
+    assert_eq!(a.frames().last().unwrap(), &json!({ "exit_code": 0 }));
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(300),
+        "{took:?}: the group had not ended"
+    );
+}

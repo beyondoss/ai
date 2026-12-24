@@ -1566,7 +1566,12 @@ pub(crate) enum Wake {
 /// waiter reads `/proc`. A host without the subreaper gets the tick every 50 ms, because its
 /// orphans go to init and nothing tells execd that they exited. Create one before the first check,
 /// so an exit that races the check is kept.
-pub(crate) struct ChildEvents(watch::Receiver<u64>);
+pub(crate) struct ChildEvents {
+    collected: watch::Receiver<u64>,
+    /// When the next look is due whatever is collected. Kept between waits: a waiter that also wakes for output or a
+    /// heartbeat drops its wait each time, and would otherwise put the look off for ever.
+    tick: tokio::time::Instant,
+}
 
 /// How long a waiter sleeps without a collection before it looks anyway: as long as a heartbeat,
 /// the delay the protocol already tolerates for a silent stream, and rare enough to cost nothing.
@@ -1598,18 +1603,28 @@ impl Waiter {
 
 impl ChildEvents {
     pub fn new() -> Self {
-        Self(reaped().subscribe())
+        Self {
+            collected: reaped().subscribe(),
+            tick: tokio::time::Instant::now() + Self::every(),
+        }
+    }
+
+    fn every() -> Duration {
+        if SUBREAPER.load(Ordering::Relaxed) {
+            GROUP_FALLBACK
+        } else {
+            Duration::from_millis(50)
+        }
     }
 
     pub async fn next(&mut self) -> Wake {
-        if !SUBREAPER.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return Wake::Tick;
-        }
         tokio::select! {
-            r = self.0.changed() => if r.is_ok() { Wake::Exit } else { Wake::Tick },
-            () = tokio::time::sleep(GROUP_FALLBACK) => Wake::Tick,
+            biased;
+            () = tokio::time::sleep_until(self.tick) => {}
+            Ok(()) = self.collected.changed(), if SUBREAPER.load(Ordering::Relaxed) => return Wake::Exit,
         }
+        self.tick = tokio::time::Instant::now() + Self::every();
+        Wake::Tick
     }
 }
 
