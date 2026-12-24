@@ -12,6 +12,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 async fn raw(addr: SocketAddr, op: Value) -> (u16, Value) {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -443,17 +444,17 @@ async fn a_terminal_whose_keeper_died_is_hung_up() {
 
 /// Q6: a keeper whose spool cannot be written fails closed: it kills the shell, and the end it writes
 /// and tells execd is the failure's (code 74, no signal), not the shell's own `SIGKILL` and not a
-/// terminal that looks alive with its output silently gone. The spool here is `/dev/full`.
+/// terminal that looks alive with its output silently gone. The log's append here finds a full disk.
 #[tokio::test]
 async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failures_code() {
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let full = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
+    // Every record the keeper appends finds a full disk.
+    let points = support::points::Points::new();
+    points.fail("log.append", nix::libc::ENOSPC);
+    let (name, socket) = points.env();
     /// Ends the keeper however the test ends (its master closing hangs the shell up).
     struct Reap(std::process::Child);
     impl Drop for Reap {
@@ -468,6 +469,7 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
         .args([
             "80",
             "24",
+            "1048576",
             "-",
             "-",
             "-",
@@ -481,7 +483,8 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
             r#"[["PATH","/usr/bin:/bin"]]"#.bytes().map(|b| format!("{b:02x}")).collect::<String>(),
         )
         .stdin(std::process::Stdio::null())
-        .stdout(full)
+        .env(name, socket)
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(Reap)
@@ -531,6 +534,12 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
     assert_eq!(
         std::fs::read_to_string(dir.path().join("status")).unwrap(),
         "74 0\n"
+    );
+    // Its word on where the output ended: `hi` and the terminal's `\r\n`, none of them kept.
+    assert!(
+        dir.path().join("lost.0000000000000004").is_file(),
+        "no verdict: {:?}",
+        std::fs::read_dir(dir.path()).unwrap().collect::<Vec<_>>()
     );
     // The keeper ends (the master read EIO once the shell was gone).
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -622,7 +631,8 @@ async fn the_shell_holds_no_descriptor_of_execd_or_the_keeper() {
         .collect();
     let (e, _jobs) = start_execd(&[]);
     let a = SocketAddr::V4(e.addr);
-    term(a, "f", "echo pid=$$; exec sleep 300", 80, 24).await;
+    // Read by the shell itself: a program it execs has its libraries open while its loader runs.
+    term(a, "f", "echo pid=$$; read x", 80, 24).await;
     let text = read_until(a, "f", "pid=").await;
     let shell: u32 = text
         .split("pid=")
@@ -768,24 +778,53 @@ fn fds(pid: u32) -> usize {
         .count()
 }
 
+/// The names of the threads of process `pid`.
+fn threads(pid: u32) -> Vec<String> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim_end().to_owned())
+        .collect()
+}
+
 /// T8: a terminal's descriptors and processes do not outlive its job: after a mixed workload of
 /// terminals (ended, killed, removed) execd holds the same number of fds and threads as before, and
-/// no keeper is left.
+/// no keeper is left. Threads kept for reuse are the exception, each kind to its bound and its end: four
+/// that read logs, idle for 10 s at most, and those that spawn, for 100 ms. The looks of three jobs are
+/// held at once, so that three reading threads are there to be kept.
 #[tokio::test]
 async fn terminals_leave_nothing_behind() {
-    let (e, jobs) = start_execd(&[]);
+    const KEPT: [&str; 2] = ["execd-read", "execd-spawn"];
+    let points = Points::new();
+    let (e, jobs) = start_execd(&[points.env()]);
     let a = SocketAddr::V4(e.addr);
-    let threads = |pid: u32| {
-        std::fs::read_dir(format!("/proc/{pid}/task"))
-            .unwrap()
-            .count()
-    };
+    let pid = e.child.id();
+    let kept = |names: &[String]| names.iter().filter(|n| KEPT.contains(&n.as_str())).count();
     // Warm up: the first job opens the long-lived things (the reaper's, the tail hub's).
     term(a, "warm", "true", 80, 24).await;
     ended(a, "warm").await;
     job(a, json!({"op":"remove","scope":"s","ids":["warm"]})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (f0, t0) = (fds(e.child.id()), threads(e.child.id()));
+    let before = threads(pid);
+    let (f0, t0) = (fds(pid), before.len() - kept(&before));
+    points.hold("log.read");
+    let held = ["h0", "h1", "h2"];
+    for id in held {
+        term(a, id, "echo hi; exec sleep 300", 80, 24).await;
+    }
+    points
+        .until("three looks to be held", |p| p.held("log.read") >= 3)
+        .await;
+    points.release("log.read");
+    job(
+        a,
+        json!({"op":"kill","scope":"s","ids":held,"grace_ms":100}),
+    )
+    .await;
+    for id in held {
+        ended(a, id).await;
+    }
+    job(a, json!({"op":"remove","scope":"s","ids":held})).await;
     for n in 0..10 {
         let id = format!("t{n}");
         term(
@@ -811,13 +850,28 @@ async fn terminals_leave_nothing_behind() {
         job(a, json!({"op":"remove","scope":"s","ids":[id]})).await;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (fds(e.child.id()) != f0 || !keepers(jobs.path()).is_empty()) && Instant::now() < deadline
-    {
+    while (fds(pid) != f0 || !keepers(jobs.path()).is_empty()) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(fds(e.child.id()), f0, "execd leaked descriptors");
+    assert_eq!(fds(pid), f0, "execd leaked descriptors");
     assert!(keepers(jobs.path()).is_empty(), "a keeper outlived its job");
-    assert!(threads(e.child.id()) <= t0 + 1, "execd leaked threads");
+    let now = threads(pid);
+    let readers = now.iter().filter(|n| *n == KEPT[0]).count();
+    assert!(readers <= 4, "more reading threads than are kept: {now:?}");
+    assert!(
+        now.len() - kept(&now) <= t0 + 1,
+        "execd leaked threads: {now:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while kept(&threads(pid)) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = threads(pid);
+    assert_eq!(
+        kept(&after),
+        0,
+        "a thread kept past its idle time: {after:?}"
+    );
 }
 
 /// T-503: with no pseudo-terminal free a start is `503`, nothing runs, and the refusal clears: once
@@ -909,19 +963,34 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
     let jobs = tempfile::tempdir().unwrap();
     let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
     let a = SocketAddr::V4(e.addr);
-    for (i, script) in [
-        "echo up; sleep 100; sleep 100",
-        "echo up; sleep 100",
-        "echo up; exec sleep 100",
-        "echo up; read x",
+    for (i, (script, sleeps)) in [
+        ("sleep 100; sleep 100", true),
+        ("sleep 100", true),
+        ("exec sleep 100", true),
+        ("read x", false),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("i{i}");
-        let started = term(a, &id, script, 80, 24).await;
+        let script = format!("printf 'up %s;' $$; {script}");
+        let started = term(a, &id, &script, 80, 24).await;
         assert_eq!(started["fenced"], json!(true), "{started}");
-        read_until(a, &id, "up").await;
+        let said = read_until(a, &id, ";").await;
+        // `sh` catches SIGINT, and a child it is still starting has its handler until it is the program: one
+        // sent in between is taken by the shell and the program never hears it, at any terminal.
+        if sleeps {
+            let session = said
+                .split_once("up ")
+                .and_then(|(_, rest)| rest.split(';').next())
+                .and_then(|pid| pid.parse().ok())
+                .expect("the shell's pid");
+            let began = std::time::Instant::now();
+            while !runs_in(session, "sleep") {
+                assert!(began.elapsed().as_secs() < 10, "{script}: no sleep");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
         let (s, v) = raw(
             a,
             json!({"op":"signal","scope":"s","ids":[id],"signal":"SIGINT"}),
@@ -935,6 +1004,19 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
             "{script}: {v}"
         );
     }
+}
+
+/// Whether a process of `session` is the program `name`.
+fn runs_in(session: u32, name: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|p| {
+        let stat = std::fs::read_to_string(p.path().join("stat")).unwrap_or_default();
+        // `pid (name) state ppid pgrp session`
+        let Some((head, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        head.split_once('(').is_some_and(|(_, n)| n == name)
+            && rest.split(' ').nth(3) == Some(&session.to_string())
+    })
 }
 
 /// The simulator tells whose work a point is from this: a keeper's output is its job's.
@@ -951,6 +1033,27 @@ async fn a_terminals_keeper_names_its_job_at_its_points() {
     let text = read_until(a, "marked", ";").await;
     let mark = text.split(';').next().unwrap();
     assert!(!mark.is_empty());
-    let at = points.arrivals("term.output.write");
+    let at = points.arrivals("log.append");
     assert_eq!(at[0].job.as_deref(), Some(mark), "{at:?}");
+}
+
+/// What a terminal printed and the disk would not take is a gap of exactly its size, never a clean end.
+#[tokio::test]
+async fn a_terminals_dropped_output_is_told_as_a_gap() {
+    let points = support::points::Points::new();
+    points.fail("log.append", nix::libc::ENOSPC);
+    let e = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(e.addr);
+    term(a, "t", "echo hi; sleep 300", 80, 24).await;
+    let row = ended(a, "t").await;
+    let v = job(
+        a,
+        json!({"op":"read","scope":"s","id":"t", "offset":0,"max":100}),
+    )
+    .await;
+    assert_eq!(
+        (&v["offset"], &v["end"]),
+        (&json!(4), &json!(4)),
+        "{row} {v}"
+    );
 }

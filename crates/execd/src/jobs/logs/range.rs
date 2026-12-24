@@ -97,7 +97,7 @@ mod tests {
         assert_eq!(time("10m", now), Some(now - 600_000_000_000));
         assert_eq!(time("2h", now), Some(now - 7_200_000_000_000));
         let t = 1_700_000_000_123_456_789;
-        assert_eq!(time(&crate::times::rfc3339(t), now), Some(t));
+        assert_eq!(time(&crate::stamp::rfc3339(t), now), Some(t));
         assert_eq!(
             time("2023-11-14T23:13:20+01:00", now),
             Some(1_700_000_000_000_000_000)

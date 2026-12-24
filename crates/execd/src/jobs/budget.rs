@@ -1,6 +1,6 @@
 //! The running jobs' output budget ([`crate::Options::running_bytes`]): the shell around
 //! `execd_jobs::running`. A running job holds a share under its mark until it ends or is removed. The level is
-//! recomputed when a share is taken or given back, and each ring reads it when it next keeps a chunk.
+//! recomputed when a share is taken or given back, and each log reads it when it next keeps a chunk.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ impl Budget {
         }
     }
 
-    /// The level, for a ring to read.
+    /// The level, for a log to read.
     pub fn level(&self) -> Arc<AtomicU64> {
         self.level.clone()
     }

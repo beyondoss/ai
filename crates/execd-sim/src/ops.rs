@@ -30,6 +30,7 @@ op_kinds!(
     ExecStream = "exec_stream",
     Start = "start",
     StartKeyed = "start_keyed",
+    StartOverflow = "start_overflow",
     Stop = "stop",
     StopRemove = "stop_remove",
     Remove = "remove",
@@ -71,7 +72,7 @@ use OpKind as K;
 /// Every `operationId` of execd's OpenAPI document.
 pub const REST: &[(&str, Covers)] = &[
     ("exec", By(&[K::Exec, K::ExecStream])),
-    ("startJob", By(&[K::Start, K::StartKeyed])),
+    ("startJob", By(&[K::Start, K::StartKeyed, K::StartOverflow])),
     ("listJobs", By(&[K::List])),
     ("wipeJobs", By(&[K::Wipe])),
     ("getJob", By(&[K::Get])),
@@ -109,7 +110,7 @@ pub const REST: &[(&str, Covers)] = &[
 
 /// Every `op` of the RPC's `job` object.
 pub const JOB_OPS: &[(&str, Covers)] = &[
-    ("start", By(&[K::Start, K::StartKeyed])),
+    ("start", By(&[K::Start, K::StartKeyed, K::StartOverflow])),
     ("attach", By(&[K::Attach])),
     ("read", By(&[K::Output])),
     ("write", By(&[K::Input, K::CloseInput])),
@@ -132,6 +133,7 @@ impl Op {
         match self {
             Self::Exec { stream: false, .. } => K::Exec,
             Self::Exec { stream: true, .. } => K::ExecStream,
+            Self::Start { overflow: true, .. } => K::StartOverflow,
             Self::Start { key: None, .. } => K::Start,
             Self::Start { key: Some(_), .. } => K::StartKeyed,
             Self::Stop { remove: false, .. } => K::Stop,

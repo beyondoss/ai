@@ -58,6 +58,9 @@ impl Target for Unfenced {
     }
 }
 
+/// The running jobs' output budget in every run.
+const RUNNING_BYTES: &str = "98304";
+
 impl Target for Plain {
     fn command(&self, m: &Machine) -> Command {
         let mut c = Command::new(&self.bin);
@@ -65,6 +68,9 @@ impl Target for Plain {
             .env("EXECD_ROOT", m.root())
             .env("EXECD_STATE_DIR", m.disk().join("state"))
             .env("EXECD_JOBS_DIR", m.disk().join("jobs"))
+            // Under what a flooding command writes, so that its oldest output goes, and a second job's start
+            // lowers a running one's limit.
+            .env("EXECD_JOBS_RUNNING_BYTES", RUNNING_BYTES)
             .env_remove("EXECD_BEARER")
             .env_remove("EXECD_BEARER_FILE")
             .env_remove("EXECD_TEST_FAULT")

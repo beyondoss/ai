@@ -78,6 +78,9 @@ const KNOBS: [&str; 4] = [
     "upload.chunk_steps",
 ];
 
+/// The one log's segment in every run: small, so that a flooding command rolls and retires several.
+const SEGMENT: u64 = 16 << 10;
+
 /// `shadow`: where each fsync is to be recorded, in a plan that loses the power.
 pub fn points(
     set: &mut JoinSet<()>,
@@ -113,6 +116,10 @@ pub fn points(
                         ms => format!("set {ms}"),
                     };
                     let _ = write.write_all(format!("{word}\n").as_bytes()).await;
+                    return;
+                }
+                if point == "log.segment" {
+                    let _ = write.write_all(format!("set {SEGMENT}\n").as_bytes()).await;
                     return;
                 }
                 if KNOBS.contains(&point.as_str()) {

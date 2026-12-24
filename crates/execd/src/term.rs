@@ -8,7 +8,7 @@
 //! - opens the pty (at the size asked), spawns the session helper (`... session ...`: `setsid`, the
 //!   slave as the controlling terminal, then `exec` of the command, which is a session leader) and
 //!   waits for it to be ready;
-//! - copies the master into the job's `out` spool file (its own stdout), so the same ring, offsets
+//! - copies the master into the job's log (its own stdout), so the same log, offsets
 //!   and restart resume as every job's apply;
 //! - serves execd on `term.sock` in the job's spool directory (`0700`; a peer must be execd's uid,
 //!   `SO_PEERCRED`): positional writes, sizes, the shell's exit;
@@ -24,6 +24,8 @@
 //! `Write` (position, bytes), `Resize` (cols, rows).
 
 use crate::fault::{self, At, Who};
+use crate::log::format::{RECORD, RECORD_MAX, Stream};
+use crate::log::write::Writer;
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -52,6 +54,8 @@ const WRITTEN: u8 = 2;
 const EXIT: u8 = 3;
 const WRITE: u8 = 16;
 const RESIZE: u8 = 17;
+/// Execd to the keeper: the bytes of output to keep from now on (u64).
+const LIMIT: u8 = 18;
 
 /// A frame, encoded.
 pub(crate) fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -71,6 +75,14 @@ pub(crate) fn write_frame(at: u64, data: &[u8]) -> Vec<u8> {
     p.extend_from_slice(&at.to_le_bytes());
     p.extend_from_slice(data);
     frame(WRITE, &p)
+}
+
+#[allow(
+    dead_code,
+    reason = "jobs.rs sends it once it keeps no store of its own"
+)]
+pub(crate) fn limit_frame(limit: u64) -> Vec<u8> {
+    frame(LIMIT, &limit.to_le_bytes())
 }
 
 pub(crate) fn resize_frame(size: Size) -> Vec<u8> {
@@ -193,7 +205,7 @@ fn write_status(code: i32, signal: Option<i32>) {
 // The keeper process.
 // ---------------------------------------------------------------------------------------------
 
-/// `keep <spool dir> <cols> <rows> <chown uid|-> <chown gid|-> <cwd|-> <program> <args...>`. Never
+/// `keep <spool dir> <cols> <rows> <bytes of output to keep> <chown uid|-> <chown gid|-> <cwd|-> <program> <args...>`. Never
 /// returns on success until the keeper's end.
 pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
     // Its points are its job's, whose mark is in the command's environment and not in its own.
@@ -257,6 +269,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     rustix::pty::unlockpt(&master)?;
     let slave = rustix::pty::ptsname(&master, Vec::new())?;
     set_size(&master, Size { cols, rows })?;
+    let limit: u64 = arg(args, 3)?.parse().map_err(io::Error::other)?;
+    let spool = std::fs::File::open(".")?;
+    let mut log = Writer::create(spool.as_fd(), &job_mark(), limit)?;
     let mut tio = rustix::termios::tcgetattr(&master)?;
     tio.input_modes |= rustix::termios::InputModes::IUTF8;
     rustix::termios::tcsetattr(&master, rustix::termios::OptionalActions::Now, &tio)?;
@@ -271,10 +286,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     cmd.arg(crate::runas::HELPER_FLAG)
         .arg(SESSION)
         .arg(slave.to_str().map_err(io::Error::other)?)
-        .arg(arg(args, 3)?)
         .arg(arg(args, 4)?)
         .arg(arg(args, 5)?)
-        .args(&args[6..])
+        .arg(arg(args, 6)?)
+        .args(&args[7..])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -302,11 +317,13 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     let mut ready = false;
     let mut want_ready = false;
     let mut pending: Option<(Vec<u8>, usize)> = None;
-    let mut buf = vec![0u8; 64 * 1024];
+    // A read of the master lands behind the room for its record's header.
+    let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let me = rustix::process::getuid();
-    let out = rustix::stdio::stdout();
 
     // What one event does: the kernel decides, this performs.
+    // Bytes of the terminal's output read and not put in the log: the disk refused them.
+    let mut dropped = 0u64;
     macro_rules! event {
         ($ev:expr, $data:expr) => {{
             let ev: KEv = $ev;
@@ -331,6 +348,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             if act.write_status
                 && let Some((code, signal)) = exit_status(&k)
             {
+                // All there is to read has been: the keeper's word on where the output ended, before the
+                // status that execd ends the job on.
+                crate::pipes::leave_verdict(spool.as_fd(), k.failed, log.end() + dropped, &job_mark());
                 write_status(code, signal);
             }
             if act.send_ready {
@@ -391,7 +411,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     }
 
     loop {
-        // What to wait for. A fd with nothing to say costs nothing: there is no timeout. The master
+        // What to wait for. A fd with nothing to say costs nothing: there is no timeout but while a delete the
+        // disk refused is owed. The master
         // is read once the session holds the slave (before that it may report a hangup), and not once
         // it read EIO.
         let mut fds = vec![PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN)];
@@ -423,7 +444,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             fds.push(PollFd::new(c, PollFlags::IN));
             fds.len() - 1
         });
-        match poll(&mut fds, None) {
+        let again = log.owes().map(|at| {
+            crate::pipes::timespec(at.saturating_duration_since(std::time::Instant::now()))
+        });
+        match poll(&mut fds, again.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
@@ -437,6 +461,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             rev(parent_at),
         );
         drop(fds);
+        log.retire_due();
 
         if !r_parent.is_empty() {
             parent = None;
@@ -485,7 +510,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             }
             // Drain what is there; EAGAIN and EIO are events.
             loop {
-                match rustix::io::read(&master, &mut buf) {
+                match rustix::io::read(&master, &mut buf[RECORD..]) {
                     Ok(0) => {
                         if event!(KEv::MasterEio, &[]) {
                             return finish();
@@ -493,21 +518,31 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         break;
                     }
                     Ok(n) => {
-                        let mut off = 0;
-                        while off < n && !k.failed {
-                            match fault::write(At::TermOutput, Who::Execd, &buf[off..n], |b| {
-                                rustix::io::write(out, b)
-                            }) {
-                                Ok(w) => off += w,
-                                Err(Errno::INTR) => {}
-                                Err(_) => {
-                                    // Fail closed (Q6): the kernel ends the terminal; what is left to
-                                    // read is dropped, not kept past a gap.
-                                    if event!(KEv::SpoolFailed, &[]) {
-                                        return finish();
+                        let mut refused = true;
+                        if !k.failed
+                            && let Some(ready) = log.ready()
+                        {
+                            let done = ready.append(
+                                Stream::Stdout,
+                                &mut buf[..RECORD + n],
+                                crate::stamp::now_ns() / 1_000,
+                            );
+                            refused = match done {
+                                Ok(done) => {
+                                    if let Some(e) = done.unlink {
+                                        eprintln!("execd keeper: cannot delete old output: {e}");
                                     }
-                                    break;
+                                    done.blocked.is_some()
                                 }
+                                Err(_) => true,
+                            };
+                        }
+                        // Fail closed (Q6): the kernel ends the terminal; what is left to read is dropped,
+                        // not kept past a gap, and counted into where the output ended.
+                        if refused {
+                            dropped += n as u64;
+                            if !k.failed && event!(KEv::SpoolFailed, &[]) {
+                                return finish();
                             }
                         }
                     }
@@ -594,6 +629,12 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         }
                         if before == k.written {
                             send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
+                        }
+                    }
+                    Ok(Some((LIMIT, p))) if p.len() == 8 => {
+                        let limit = u64::from_le_bytes(p[..8].try_into().unwrap_or([0; 8]));
+                        if let Err(e) = log.set_limit(limit) {
+                            eprintln!("execd keeper: cannot delete old output: {e}");
                         }
                     }
                     Ok(Some((RESIZE, p))) if p.len() == 4 => {
@@ -753,13 +794,15 @@ pub(crate) fn keeper_command(
     cmd: &Command,
     chown: Option<(u32, u32)>,
     env: &[(String, String)],
+    limit: u64,
 ) -> Command {
     let mut k = Command::new(exe);
     k.arg(crate::runas::HELPER_FLAG)
         .arg(KEEP)
         .arg(spool)
         .arg(size.cols.to_string())
-        .arg(size.rows.to_string());
+        .arg(size.rows.to_string())
+        .arg(limit.to_string());
     match chown {
         Some((u, g)) => k.arg(u.to_string()).arg(g.to_string()),
         None => k.arg("-").arg("-"),

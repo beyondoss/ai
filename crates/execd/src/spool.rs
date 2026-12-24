@@ -1,15 +1,7 @@
-//! Where a job's retained output lives: chunk files under a directory only execd can enter.
-//!
-//! A kept job's last 8 MiB of output would be anonymous memory, which cannot be reclaimed without
-//! swap; as files in a disk-backed directory it is page cache, which can. The layout is
-//! `<base>/execd-jobs-<uid>-<pid>-<random>/<job number>/<chunk index>`, where a chunk is the 64 KiB
-//! at offset `index * 64 KiB` of the job's output.
-//!
-//! **Bounds.** On disk, at most the job's retention plus one chunk per job; each chunk file is
-//! deleted when its bytes are evicted, a job's directory when the job is dropped, and the whole
-//! directory when the server shuts down or is dropped. With a ledger the spools are not here but in
-//! `<base>/execd-spool-<tag>/<mark>/`, which outlives the server so a restart finds them. In memory, a job holds a path and at most
-//! one unfinished chunk.
+//! Where a job's retained output lives: its log, in a directory only execd can enter,
+//! `<base>/execd-jobs-<uid>-<pid>-<random>/<mark>/`. With a ledger it is `<base>/execd-spool-<tag>/<mark>/`,
+//! which outlives the server so a restart finds it. A job's directory goes when the job is dropped, the whole
+//! directory when the server shuts down or is dropped.
 //!
 //! **Safety.** The directories are created `0700` and the files `0600`, each with `create_new`
 //! (`O_EXCL`) and `O_NOFOLLOW`, and a job's directory is named by a counter, never by anything a
@@ -20,25 +12,18 @@
 //! **Stale directories.** At startup, a directory in the base that is named like this, is a real
 //! directory (not a link), belongs to the same uid, and names a pid that no longer exists is
 //! removed. Nothing else is touched.
-//!
-//! **Punching.** Two things return what execd has read to the filesystem: the tail punches a spool
-//! file's read prefix, and the ring punches an evicted chunk's stride in the pack
-//! ([`punch`]). A filesystem without `FALLOC_FL_PUNCH_HOLE` (NFS, SMB, some FUSE) must not be given
-//! the pack at all — its eviction would free nothing and the file would grow with the job's whole
-//! output — so the capability is probed once per directory ([`punch_hole_supported`]) and a server
-//! whose jobs directory cannot punch keeps one file per chunk.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use crate::fault::{self, At, Who};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fstat, mkdirat};
-use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use nix::unistd::{UnlinkatFlags, unlinkat};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const PREFIX: &str = "execd-jobs-";
 
@@ -189,10 +174,6 @@ pub(crate) struct JobsDir {
     server: Base,
     /// The ledger's spools' directory, held open (with a ledger only).
     stable: Option<Base>,
-    /// Whether a job's chunks go in one file (`ring::Layout::Pack`): asked for, and the filesystem
-    /// here can punch a hole.
-    pack: bool,
-    next: AtomicU64,
 }
 
 impl JobsDir {
@@ -233,37 +214,13 @@ impl JobsDir {
                 }
             }
         };
-        // The pack's eviction is a punch. A filesystem that cannot punch would let a job's pack
-        // grow with its whole output, so it keeps one file per chunk: asked once, here, of the
-        // directory every spool of this server hangs under.
-        let pack = punch_hole_supported(&path);
-        if !pack {
-            crate::log_warn!(
-                "the jobs directory {} cannot punch a hole (FALLOC_FL_PUNCH_HOLE): a job's chunks \
-                 stay one file each, and an evicted chunk is freed by unlinking it",
-                path.display()
-            );
-        }
         let dir = Self {
             path,
             server,
             stable,
-            pack,
-            next: AtomicU64::new(0),
         };
         dir.log_filesystem();
         Ok(dir)
-    }
-
-    /// Whether a job's chunks go in one file here (see [`JobsDir::open`]).
-    pub fn pack(&self) -> bool {
-        self.pack
-    }
-
-    /// The path a new job will use (nothing is created until it writes a full chunk).
-    pub fn new_job(&self) -> PathBuf {
-        self.path
-            .join(self.next.fetch_add(1, Ordering::Relaxed).to_string())
     }
 
     /// The directory a ledger's spools live in (S7): in the jobs directory's base, not the ledger's.
@@ -399,145 +356,49 @@ pub(crate) fn make_job_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Write a new chunk file: `0600`, never through a link, never over an existing file.
-pub(crate) fn write_chunk(path: &Path, data: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut f = fault::io(At::RingCreate, Who::Path(path), || {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(path)
-    })?;
-    let wrote = fault::write_all(At::RingWrite, Who::Path(path), data, |b| f.write_all(b));
-    if wrote.is_err() {
-        // A refused write (the disk is full) leaves a short or empty file; left alone, one would
-        // pile up per chunk the job produces for as long as the disk stays full.
-        drop(f);
-        let _ = fault::io(At::RingUnlink, Who::Path(path), || fs::remove_file(path));
-    }
-    wrote
-}
-
-/// Read up to `buf.len()` bytes of a chunk file from `pos`.
-pub(crate) fn read_chunk(path: &Path, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
-    let f: File = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    f.read_at(buf, pos)
-}
-
-/// Open (or make) the one file a job's chunks live in: `0600`, never through a link, read and
-/// write (`read` is what serves a byte and `write` is what eviction punches).
-pub(crate) fn open_pack(path: &Path) -> io::Result<File> {
-    fault::io(At::RingCreate, Who::Path(path), || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(path)
-    })
-}
-
-/// Open a pack file a previous execd wrote, to read it: never through a link. Nothing is created:
-/// a pack that is not there is not this job's.
-pub(crate) fn open_pack_ro(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)
-}
-
-/// Write `data` at `at`, all of it. A short write is an error: the caller treats a chunk it could
-/// not write whole as one the disk refused, which reads back as a gap.
-pub(crate) fn write_at(f: &File, at: u64, data: &[u8]) -> io::Result<()> {
-    fault::write_all(At::RingWrite, Who::Execd, data, |b| f.write_all_at(b, at))
-}
-
-/// Read up to `buf.len()` bytes of `f` from `at`.
-pub(crate) fn read_at(f: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
-    f.read_at(buf, at)
-}
-
-/// Return `[at, at+len)` of `f` to the filesystem as a hole, its length unchanged: the bytes read
-/// back as zeros, and the blocks are free.
-pub(crate) fn punch(f: &File, at: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    nix::fcntl::fallocate(
-        f.as_fd(),
-        nix::fcntl::FallocateFlags::FALLOC_FL_PUNCH_HOLE
-            | nix::fcntl::FallocateFlags::FALLOC_FL_KEEP_SIZE,
-        i64::try_from(at).map_err(io::Error::other)?,
-        i64::try_from(len).map_err(io::Error::other)?,
-    )
-    .map_err(io::Error::from)
-}
-
-/// Whether the filesystem under `dir` can punch a hole, asked once per directory and remembered.
-///
-/// A ring's pack lives in a directory of its own, one level under a jobs directory
-/// ([`JobsDir`]), so the answer a server asks for its own directory speaks for every job it
-/// writes: the filesystem is a property of where the directory is, and the probe writes nothing
-/// that outlives it.
-pub(crate) fn punch_hole_supported(dir: &Path) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&ok) = crate::proc::locked(seen).get(dir) {
-        return ok;
-    }
-    let ok = punch_probe(dir);
-    crate::proc::locked(seen).insert(dir.to_path_buf(), ok);
-    ok
-}
-
-/// [`punch_hole_supported`] asked of the filesystem itself: a scratch file two pages long, one
-/// page of it punched, then removed. No fault file, no cache.
-fn punch_probe(dir: &Path) -> bool {
-    if cfg!(feature = "mut_pack_ignores_punch_probe") {
-        // The mutant: the answer is not asked, and the pack is used on a filesystem that cannot
-        // punch, whose eviction frees nothing. `tests/pack.rs` goes red.
-        return true;
-    }
-    static N: AtomicU64 = AtomicU64::new(0);
-    let path = dir.join(format!(
-        ".punch-probe-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let probe = || -> io::Result<()> {
-        let f = fault::io(At::SpoolProbe, Who::Path(&path), || {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(&path)
-        })?;
-        let page = 4096;
-        fault::io(At::SpoolProbe, Who::Path(&path), || f.set_len(2 * page))?;
-        // A test's way to stand on a filesystem that cannot punch, where mounting one is not: fail this.
-        fault::io(At::SpoolPunchProbe, Who::Path(&path), || {
-            punch(&f, page, page)
-        })
-    };
-    let ok = probe().is_ok();
-    let _ = fault::io(At::SpoolProbe, Who::Path(&path), || fs::remove_file(&path));
-    ok
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn stable() -> (tempfile::TempDir, JobsDir) {
+        let base = tempfile::tempdir().unwrap();
+        let jobs = JobsDir::open(Some(base.path()), Some(Path::new("/state"))).unwrap();
+        (base, jobs)
+    }
+
+    /// `retain` and a job's removal go by name relative to the held directory and remove only real
+    /// directories: a planted link, and the directory it names, are never touched. Red against a
+    /// retain that follows links.
+    #[test]
+    fn retain_and_removal_never_follow_a_planted_link() {
+        let (base, jobs) = stable();
+        let victim = tempfile::tempdir().unwrap();
+        fs::create_dir(victim.path().join("keep")).unwrap();
+        fs::write(victim.path().join("keep/f"), b"precious").unwrap();
+        let _ = &base;
+        let root = jobs.stable().path().to_path_buf();
+        std::os::unix::fs::symlink(victim.path(), root.join("planted")).unwrap();
+        let gone = Spool::create(jobs.stable(), "gone").unwrap();
+        // A job's directory name replaced by a link, then the job removed.
+        let swapped = Spool::create(jobs.stable(), "swapped").unwrap();
+        fs::rename(root.join("swapped"), root.join("swapped.moved")).unwrap();
+        std::os::unix::fs::symlink(victim.path(), root.join("swapped")).unwrap();
+        swapped.remove();
+        Spool::retain(jobs.stable(), &[]);
+        assert!(!root.join("gone").exists());
+        drop(gone);
+        assert_eq!(
+            fs::read(victim.path().join("keep/f")).unwrap(),
+            b"precious",
+            "a link's target was touched"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("planted"))
+                .unwrap()
+                .is_symlink()
+        );
+    }
 
     fn dead_pid() -> u32 {
         let mut c = std::process::Command::new("true").spawn().unwrap();
@@ -630,5 +491,126 @@ mod tests {
         let d = base.path().join("d");
         fs::create_dir(&d).unwrap();
         assert!(Base::open(&d, me.wrapping_add(1)).is_err());
+    }
+}
+
+/// One job's spool directory, named relative to its held base (`spool::Base`): its files are made
+/// through a descriptor of the directory itself, and every later open goes through the base's
+/// descriptor (`/proc/self/fd/<base>/<mark>`), so no name swapped in above the base is followed.
+/// One descriptor serves every job of a base: an ended job holds none.
+#[derive(Debug)]
+pub(crate) struct Spool {
+    /// The name the ledger records.
+    dir: PathBuf,
+    base: Base,
+    mark: String,
+}
+
+impl Spool {
+    /// Create `<base>/<mark>`, `0700`: the keeper makes the job's log in it. **A disk with no room for that
+    /// refuses the start** rather than leaving a job that only waits: a byte is written and taken away.
+    pub fn create(base: &Base, mark: &str) -> io::Result<Self> {
+        const ROOM: &str = "room";
+        let dir = base.make_dir(mark)?;
+        let spool = Self {
+            dir: base.path().join(mark),
+            base: base.clone(),
+            mark: mark.to_string(),
+        };
+        let room = fault::io(At::SpoolCreate, Who::Mark(mark), || {
+            openat(
+                &dir,
+                ROOM,
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )
+        })
+        .map_err(io::Error::from)
+        .and_then(|fd| {
+            fault::write_all(At::SpoolCreate, Who::Mark(mark), b"\n", |b| {
+                File::from(fd).write_all(b)
+            })
+        })
+        .and_then(|()| {
+            fault::io(At::SpoolCreate, Who::Mark(mark), || {
+                unlinkat(&dir, ROOM, UnlinkatFlags::NoRemoveDir)
+            })
+            .map_err(io::Error::from)
+        });
+        match room {
+            Ok(()) => Ok(spool),
+            Err(e) => {
+                spool.remove();
+                Err(e)
+            }
+        }
+    }
+
+    /// The spool at `dir`, which a previous execd made (the ledger names it). `None`: it is not in `base`,
+    /// or is certainly not there as a real directory. **A failure to look is not that**: the spool is
+    /// answered, so it is kept and read again.
+    pub fn at(base: &Base, dir: &Path) -> Option<Self> {
+        if dir.parent()? != base.path() {
+            return None;
+        }
+        let mark = dir.file_name()?.to_str()?;
+        let opened = fault::io(At::SpoolOpen, Who::Mark(mark), || {
+            base.open_dir(mark).map_err(io::Error::from)
+        });
+        if let Err(e) = opened {
+            use nix::errno::Errno;
+            let gone = [Errno::ENOENT, Errno::ENOTDIR, Errno::ELOOP];
+            if gone.iter().any(|&n| e.raw_os_error() == Some(n as i32)) {
+                return None;
+            }
+            crate::log_error!("cannot look at a job's spool mark={mark}: {e}; it is kept");
+        }
+        Some(Self {
+            dir: dir.to_path_buf(),
+            base: base.clone(),
+            mark: mark.to_string(),
+        })
+    }
+
+    /// The directory, which the ledger records.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A path to this job's directory through the base's descriptor: what every open of a file in
+    /// the spool goes through.
+    pub fn access(&self) -> PathBuf {
+        self.base.access().join(&self.mark)
+    }
+
+    /// The base's descriptor, to be kept by everything that stores a path made by
+    /// [`Self::access`]: its number stays the base's for as long as one of them is alive.
+    pub fn guard(&self) -> Arc<std::os::fd::OwnedFd> {
+        self.base.guard()
+    }
+
+    /// Where the job's log is, through the base's descriptor.
+    pub fn log_dir(&self) -> PathBuf {
+        self.access().join(crate::log::write::DIR)
+    }
+
+    /// Delete the directory and the files in it. Idempotent.
+    pub fn remove(&self) {
+        self.base.remove_dir_all(&self.mark);
+    }
+
+    /// Delete every spool under `base` that is not one of `keep`: the ones no job in the ledger
+    /// names (a job that ended or was removed before the restart). Only real directories, by name
+    /// relative to the held directory.
+    pub fn retain(base: &Base, keep: &[&Path]) {
+        for name in base.dirs() {
+            if !keep.contains(&base.path().join(&name).as_path()) {
+                base.remove_dir_all(&name);
+            }
+        }
     }
 }

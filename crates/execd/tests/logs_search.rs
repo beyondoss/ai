@@ -456,7 +456,11 @@ async fn a_tail_out_of_time_says_where_it_got_to() {
     let fx = rig();
     fx.start(
         "api",
-        &format!("echo needle; {}; echo needle", json_lines("api", 8000)),
+        // The last line comes well after the flood: the two pipes are read in no order between them.
+        &format!(
+            "echo needle; {}; sleep 0.2; echo needle",
+            json_lines("api", 8000)
+        ),
     )
     .await;
     fx.ended(&["api"]).await;
@@ -1203,7 +1207,7 @@ fn read_threads(pid: u32) -> usize {
 }
 
 /// Output on disk is read on a thread that stays for the next piece: one made for each waits its turn on a busy
-/// CPU every time (`mut_read_thread_per_piece`).
+/// CPU every time.
 #[tokio::test]
 async fn a_search_reads_on_a_thread_that_stays() {
     let fx = rig();
@@ -1229,6 +1233,12 @@ async fn with_no_thread_for_a_read_it_takes_a_kept_one_or_says_try_again() {
     fx.start("api", &json_lines("api", 20_000)).await;
     fx.ended(&["api"]).await;
     let params = [("query", "level:error"), ("limit", "10000")];
+    // The job's own output was read on a kept thread: it goes after its idle time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while read_threads(fx.execd.pid()) > 0 {
+        assert!(std::time::Instant::now() < deadline, "a reader stayed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     fx.points.fail("proc.thread", 11);
     let r = fx.rest.call("GET", &url(&params), &[], b"").await;
     assert_error(&r, 500, "internal_error");

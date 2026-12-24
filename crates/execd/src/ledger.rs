@@ -6,14 +6,14 @@
 //! (`jobs::recover`).
 //!
 //! **A file of the table, and a log of the changes since it.** `execd-jobs.json` is the table as one
-//! file: `{"version":2,"table":N,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
+//! file: `{"version":3,"table":N,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
 //! new one, never half of one. `execd-jobs.log` is what has happened to it since: one framed record per
 //! change of a job's life, each the job's whole row (or the fact that its row is gone), a length and a
 //! checksum in front of it so a record cut short by a crash is dropped instead of believed. A life
 //! change appends its record; nothing rewrites the table. The log is folded back into a new
 //! `execd-jobs.json` when it outgrows [`LOG_MIN`] or the size of the table it sits on, and its own
-//! header names the file it was written against by length and checksum, so a log of a compaction that
-//! did not finish is dropped rather than applied over a file it does not describe.
+//! header names the file it was written against by number, length and checksum, so a log of a compaction
+//! that did not finish is dropped rather than applied over a file it does not describe.
 //!
 //! Why: the file used to be replaced whole on **every** change of a job's life, 1.16 MB written per
 //! start→end→remove cycle at 1024 ended entries and 4.6 MB at the 4096 ceiling — 26/46/134 ms a cycle,
@@ -22,8 +22,8 @@
 //! Only what a restart cannot learn from the OS is kept: the job's address, its label, its mark (how
 //! its processes are found again, wherever they went), the kernel's [`State`] (phase, claim, what
 //! the model has seen) and, once it has them, the shell's status and the end's. Its output is not in it: the entry names the job's spool directory
-//! (`Entry::spool`, see `tail.rs`), where the job's files, the journal and the ring's chunks are,
-//! and a restarted execd rebuilds the ring from there.
+//! (`Entry::spool`), where the job's log is,
+//! and a restarted execd rebuilds the log from there.
 //!
 //! **The mark of a name's runs.** A removed job's row is gone from both files, but its run is not forgotten: the
 //! table also keeps, for every `(scope, name)` that ever had a saved row, the greatest run it ever had (its
@@ -40,8 +40,8 @@
 //! `fsync` could not write, so syncing the same file again proves nothing). A keyed start's claim ([`Ledger::claim`]) is
 //! synced before it answers. A job's output is synced before its end is recorded (`jobs::settle`).
 //!
-//! The files are `0600` in a `0700` directory. A file that does not parse is read as empty and never
-//! trusted; so is a log whose records stop making sense, from there on. A file or a log that names a
+//! The files are `0600` in a `0700` directory. A file that does not parse is never trusted: it and its log are
+//! set aside under another name ([`ASIDE`]), the start begins with no jobs and deletes no output. So is a log whose records stop making sense, from there on. A file or a log that names a
 //! version this execd does not know stops the start: another execd wrote it, and read as empty every
 //! job it names would be lost and its output deleted. A change of either format changes its version.
 
@@ -63,12 +63,14 @@ use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
 /// fold, a retention sweep and a keyed start's claim leave behind. Its shape is the whole table because
-/// that is what a full write wants to be and what [`LOG`]'s header names by length and checksum — no
+/// that is what a full write wants to be and what [`LOG`]'s header names by number, length and checksum — no
 /// other execd reads it, since a sandbox gets the binary it was built for.
 const FILE: &str = "execd-jobs.json";
 /// The changes since [`FILE`], one framed record each.
 const LOG: &str = "execd-jobs.log";
-const VERSION: u32 = 2;
+/// What a table that does not parse, and its log, are renamed with.
+const ASIDE: &str = ".unreadable";
+pub(crate) const VERSION: u32 = 3;
 /// [`LOG`]'s own format: its header and its framing.
 const LOG_VERSION: u32 = 2;
 /// The most a record may claim to be. A row of a full table is ~350 bytes and the longest argv is
@@ -92,7 +94,7 @@ pub(crate) struct Entry {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub run: u64,
-    /// The bytes of output the job's ring keeps when it is not the server's retention; 0 is the server's.
+    /// The bytes of output the job's log keeps when it is not the server's retention; 0 is the server's.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub retain: usize,
     /// What the job runs, for `list`. Never its environment.
@@ -119,13 +121,13 @@ pub(crate) struct Entry {
     pub born: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub end_ns: u64,
-    /// The directory of the job's output (`tail.rs`): its two files, its journal and its ring's
-    /// chunks. A restarted execd, and whoever clears stale directories at its start, keep what
+    /// The directory of the job's output (`spool.rs`), which holds its log. A restarted execd, and whoever
+    /// clears stale directories at its start, keep what
     /// this names. `None` for a job with no spool.
     #[serde(default)]
     pub spool: Option<String>,
     /// The offset every byte of the job's output ends at, when the retention dropped the output and
-    /// kept the entry (a tombstone, `jobs::sweep`): nothing is held, and a restart rebuilds the ring
+    /// kept the entry (a tombstone, `jobs::sweep`): nothing is held, and a restart rebuilds the log
     /// at this offset so a client's reads never go backwards. `None`: the output is the spool's, if
     /// any. Serde-default, so a file whose writer did not know it still parses, and absent when `None`,
     /// so a row without one costs no bytes.
@@ -156,9 +158,11 @@ pub(crate) struct Entry {
     /// token are written nowhere, so a restart can only say the target is gone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify: bool,
-    /// Bytes at the end of the output that could not be read from the spool; 0 for none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub lost: u64,
+    /// Where an ended job's output ends, what was lost of it included: its log says where it has got to, and
+    /// past that is a gap. Saved once it is final, by a row that does not yet say ended too: an end once told
+    /// never moves. `None`: not final, and the log and its keeper say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
     /// A stop of it was accepted (`State::stop_owed`): a restart that finds its group alive carries it out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stop: bool,
@@ -375,7 +379,7 @@ impl Entry {
         k: &State,
         spool: Option<&Path>,
         // Where the job's output ends, when its output was dropped and only its entry kept
-        // (`crate::ring::Ring::evict_all`): a restart answers from there.
+        // (a tombstone): a restart answers from there.
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
@@ -384,7 +388,7 @@ impl Entry {
         pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
-        lost: u64,
+        end: Option<u64>,
     ) -> Option<Self> {
         if k.removed {
             return None;
@@ -476,7 +480,7 @@ impl Entry {
             idem: idem.cloned(),
             boot: boot_id().map(str::to_string),
             notify: crate::job_kernel::notify_record(k.notify, notify_lost),
-            lost,
+            end,
         })
     }
 
@@ -560,6 +564,7 @@ pub(crate) struct Ledger {
     /// Asks the sync thread for a pass. It holds one request, so a pass in flight and one pending are all there are.
     sync: Option<mpsc::SyncSender<()>>,
     syncs: Arc<Syncs>,
+    aside: std::sync::atomic::AtomicBool,
 }
 
 /// What the ledger, its sync thread and the retry (`jobs::start_ledger_retry`) tell each other.
@@ -687,6 +692,7 @@ impl Ledger {
             state: std::sync::Mutex::new(Log::none()),
             sync: None,
             syncs: Arc::default(),
+            aside: Default::default(),
         }
     }
 
@@ -743,6 +749,7 @@ impl Ledger {
                     state: std::sync::Mutex::new(Log::none()),
                     sync: Some(tx),
                     syncs,
+                    aside: Default::default(),
                 }
             }
             Err(e) => {
@@ -892,7 +899,34 @@ impl Ledger {
         }
     }
 
-    /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
+    /// The table did not parse: it and its log are kept under another name for whoever can read them, and this
+    /// start begins with none. **Nothing they named is deleted** ([`Self::was_set_aside`]).
+    fn set_aside(&self, dir: &Path) -> std::io::Result<()> {
+        for name in [FILE, LOG] {
+            let (from, to) = (dir.join(name), dir.join(format!("{name}{ASIDE}")));
+            let renamed = fault::io(At::LedgerRename, Who::Path(&from), || {
+                fs::rename(&from, &to)
+            });
+            match renamed {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.aside.store(true, Ordering::Release);
+        crate::log_error!(
+            "the jobs ledger does not parse; set aside as {}{ASIDE}, starting with no jobs and deleting no output",
+            dir.join(FILE).display()
+        );
+        Ok(())
+    }
+
+    /// Whether this start set a ledger aside: what it does not name may be what that one named.
+    pub fn was_set_aside(&self) -> bool {
+        self.aside.load(Ordering::Acquire)
+    }
+
+    /// The saved jobs: none if there is no file, or it is not one of ours (it is set aside). The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
     /// A file that is there and cannot be read, or that another version of execd wrote, is an error, not
@@ -938,8 +972,8 @@ impl Ledger {
             }
             _ if bytes.is_empty() => Vec::new(),
             _ => {
-                crate::log_error!("the jobs ledger does not parse; starting with none");
                 unreadable = true;
+                self.set_aside(dir)?;
                 Vec::new()
             }
         };
@@ -955,7 +989,7 @@ impl Ledger {
         let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
-        if let Some(raw) = log {
+        if let Some(raw) = log.filter(|_| !self.was_set_aside()) {
             st.bytes = replay(&raw, (st.number, st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:

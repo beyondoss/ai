@@ -106,7 +106,17 @@ impl Build {
             run: run.into(),
             key: key.then(|| format!("k-{run}")),
             pty,
+            overflow: false,
         }
+    }
+
+    /// A start whose command writes past its share ([`Op::Start`]'s `overflow`).
+    pub fn overflow_op(&mut self, run: &str) -> Op {
+        let mut op = self.start_op(run, false, false);
+        if let Op::Start { overflow, .. } = &mut op {
+            *overflow = true;
+        }
+        op
     }
 
     /// A job started in setup, running until the plan ends it.
@@ -170,6 +180,10 @@ impl Build {
                 let run = self.run();
                 self.start_op(&run, kind == K::StartKeyed, false)
             }
+            K::StartOverflow => {
+                let run = self.run();
+                self.overflow_op(&run)
+            }
             // A job that dies of SIGTERM never reaches the stop's SIGKILL.
             K::Stop | K::StopRemove => Op::Stop {
                 run: self.job(false, Some(JobFault::IgnoresSigterm)).run,
@@ -223,10 +237,17 @@ impl Build {
             },
             K::Logs => {
                 self.flooded_job();
+                // And two still writing: a reader reads one to where it is while the other has more to read.
+                self.job(false, None);
+                self.job(false, None);
                 // A query every line matches: a search's way through the output, and every line is still owed.
                 Op::Logs {
                     tail: None,
                     query: Some("*".into()),
+                    from: None,
+                    limit: None,
+                    before: None,
+                    follow_ms: None,
                 }
             }
             K::Write => {
@@ -320,6 +341,42 @@ impl Build {
         self.upsets.push(id);
     }
 
+    /// While `call` is held at `point`, end the commands still running one after another, each seen over by an
+    /// attach before the next, and only then let go: what the call has read of one is stale, and what it reads
+    /// of a later one is newer than all the first wrote.
+    pub fn end_in_turn(&mut self, call: u32, point: &str) {
+        let running: Vec<Job> = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                !self
+                    .steps
+                    .iter()
+                    .any(|s| s.act == Act::Finish { step: j.start })
+            })
+            .cloned()
+            .collect();
+        let mut over = vec![After::Reached {
+            point: point.into(),
+            step: call,
+        }];
+        for (n, job) in running.iter().enumerate() {
+            let op = Op::Attach {
+                run: job.run.clone(),
+                from: 0,
+            };
+            let attach = self.call(3 + n as u32, over.clone(), op);
+            let finish = self.push(vec![After::Sent(attach)], Act::Finish { step: job.start });
+            over = vec![After::Done(finish), After::Done(attach)];
+        }
+        let release = Act::Release {
+            step: call,
+            point: point.into(),
+        };
+        let id = self.push(over, release);
+        self.upsets.push(id);
+    }
+
     pub fn restart(&mut self, after: Vec<After>) {
         let id = self.push(after, Act::Fault(Fault::RestartExecd));
         self.upsets.push(id);
@@ -379,6 +436,20 @@ impl Build {
             Then::PowerLoss => Fault::PowerLoss,
         };
         self.down(after, fault);
+    }
+
+    /// End the command the run `call` names, once `call` is sent.
+    pub fn finish_once_sent(&mut self, call: u32) {
+        let Some(Act::Call { op, .. }) = self.steps.get(call as usize - 1).map(|s| &s.act) else {
+            return;
+        };
+        let start = op
+            .run()
+            .and_then(|r| self.jobs.iter().find(|j| j.run == r))
+            .map(|j| j.start);
+        if let Some(step) = start {
+            self.push(vec![After::Sent(call)], Act::Finish { step });
+        }
     }
 
     pub fn leave(&mut self, call: u32, client: u32) {

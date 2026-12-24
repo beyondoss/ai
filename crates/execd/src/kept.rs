@@ -34,6 +34,14 @@ pub(crate) struct Spec {
     /// The owner of the job's pipes: `/dev/stderr` is opened through `/proc`, with their owner and
     /// mode.
     pub run_as: Option<(u32, u32)>,
+    /// Start it before this, on [`now`]'s clock, or not at all: past it execd has stopped waiting.
+    pub by: u64,
+}
+
+/// Nanoseconds on the monotonic clock, which execd and its keepers share.
+pub(crate) fn now() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    t.tv_sec.unsigned_abs() * 1_000_000_000 + t.tv_nsec.unsigned_abs()
 }
 
 impl Spec {
@@ -58,6 +66,7 @@ impl Spec {
             cwd,
             reset_oom,
             run_as,
+            by: u64::MAX,
         })
     }
 
@@ -72,6 +81,7 @@ impl Spec {
             .run_as
             .map(|(u, g)| [u.to_le_bytes(), g.to_le_bytes()].concat());
         put(&owner.unwrap_or_default());
+        put(&self.by.to_le_bytes());
         put(self.program.as_bytes());
         put(self.cwd.as_os_str().as_bytes());
         put(&(self.args.len() as u64).to_le_bytes());
@@ -108,6 +118,7 @@ impl Spec {
                 u32::from_le_bytes(g.try_into().ok()?),
             ))
         });
+        let by = next().and_then(|b| b.try_into().ok()).ok_or_else(bad)?;
         let program = OsString::from_vec(next().ok_or_else(bad)?);
         let cwd = PathBuf::from(OsString::from_vec(next().ok_or_else(bad)?));
         let n = next().and_then(|b| b.try_into().ok()).ok_or_else(bad)?;
@@ -127,6 +138,7 @@ impl Spec {
             cwd,
             reset_oom: reset_oom != 0,
             run_as,
+            by: u64::from_le_bytes(by),
         })
     }
 
@@ -202,6 +214,7 @@ mod tests {
             cwd: "/tmp".into(),
             reset_oom: true,
             run_as: Some((1000, 7)),
+            by: 7,
         };
         assert_eq!(Spec::from_file(spec.to_file().unwrap()).unwrap(), spec);
     }

@@ -503,9 +503,12 @@ async fn job_output_past_the_retention_is_a_gap() {
     };
     assert_eq!(end["end"], 1_000_000);
     let from = end["offset"].as_u64().unwrap();
-    // At least the retention is kept, and at most that plus one 64 KiB chunk.
+    // At least the retention is kept, and at most that plus one segment of 256 KiB and one read.
     let kept = 1_000_000 - from;
-    assert!((100_000..100_000 + 65_536).contains(&kept), "kept {kept}");
+    assert!(
+        (100_000..100_000 + (320 << 10)).contains(&kept),
+        "kept {kept}"
+    );
     server
         .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
         .await;

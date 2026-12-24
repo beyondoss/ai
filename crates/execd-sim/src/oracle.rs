@@ -109,12 +109,10 @@ struct Index<'h> {
     faulted: Option<usize>,
     /// execd was ended or started again, and nothing else went wrong: no job's status is lost to that.
     restarted_only: bool,
-    /// Where execd died after a journal append had failed: offsets before and after need not agree.
-    relived: Vec<usize>,
-    /// The first fault at a journal point: what can leave a restart with no journal to continue a ring from.
-    journal_fault: Option<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
+    /// Where execd was killed, or lost its power: it finished nothing first, as a graceful restart does.
+    killed: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
     files: BTreeMap<(u32, &'h str), &'h str>,
 }
@@ -127,8 +125,8 @@ impl<'h> Index<'h> {
         let (mut seen, mut settled) = (Vec::new(), None);
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
-        let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
-        let mut journal_fault = None;
+        let mut deaths = Vec::new();
+        let mut killed = Vec::new();
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -173,17 +171,12 @@ impl<'h> Index<'h> {
                 }
                 Event::Settled => settled = Some(at),
                 Event::Point { name, id } => points.push((at, name.as_str(), *id)),
-                Event::Injected { point, fault, .. } => {
+                Event::Injected { fault, .. } => {
                     faulted.get_or_insert(at);
                     otherwise = true;
                     if *fault == PointFault::Die {
-                        relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
-                    } else if point.starts_with("journal.")
-                        && !matches!(fault, PointFault::Hold | PointFault::Leave)
-                    {
-                        unjournaled = true;
-                        journal_fault.get_or_insert(at);
+                        killed.push(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -194,12 +187,22 @@ impl<'h> Index<'h> {
                     if fault.loses_power() {
                         losses.push(at);
                     }
+                    if fault.ends_execd() {
+                        killed.push(at);
+                    }
                     if fault.ends_execd() || *fault == Fault::RestartExecd {
-                        relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
                     }
                 }
                 Event::Calm => {}
+            }
+        }
+        // An answer to a request sent before execd died was made before it died, whenever it was read.
+        for c in &mut calls {
+            if let Some((at, _)) = &mut c.answer
+                && let Some(d) = deaths.iter().find(|d| (c.sent + 1..*at).contains(d))
+            {
+                *at = d - 1;
             }
         }
         Self {
@@ -212,9 +215,8 @@ impl<'h> Index<'h> {
             losses,
             faulted,
             restarted_only: restarted && !otherwise,
-            relived,
-            journal_fault,
             deaths,
+            killed,
             files,
         }
     }
@@ -250,7 +252,7 @@ impl<'h> Index<'h> {
             })
         };
         self.h.events.iter().any(|e| match e {
-            Event::Injected { point, fault, .. } if point == "term.output.write" => match fault {
+            Event::Injected { point, fault, .. } if point == "log.append" => match fault {
                 PointFault::Hold => false,
                 PointFault::Die => listed(LOST),
                 _ => listed(SPOOL_FAILED),
@@ -259,21 +261,123 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether an answer at `now` may lack the end of `run`'s output: the power was lost, and execd had
-    /// not said the job ended (an ended job's output is on disk before anyone is told).
-    fn tail_may_be_lost(&self, run: &str, now: usize) -> bool {
+    /// Whether `run`'s keeper died writing a segment's header, and its job was listed as lost: what it had not
+    /// yet written went with the keeper. Excuses only an end told over a gap.
+    fn keeper_died_at_a_header(&self, run: &str) -> bool {
+        self.h.events.iter().any(|e| {
+            matches!(e, Event::Injected { point, fault: PointFault::Die, .. } if point == "log.header")
+        }) && self.calls.iter().any(|c| {
+            matches!(c.answer, Some((_, Answer::Rows(rows)))
+                if rows.iter().any(|r| r.run == run && r.ended == Some(LOST)))
+        })
+    }
+
+    /// Whether a power cut before event `now` found `run`'s ended row on the disk.
+    fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
         self.losses.iter().filter(|l| **l < now).any(|l| {
-            let told = self.calls.iter().any(|c| match (c.op, c.answer) {
-                (
-                    Op::Output { run: r, .. } | Op::Attach { run: r, .. },
-                    Some((at, Answer::Output { done, .. })),
-                ) => r == run && *done && at < *l,
-                (Op::List, Some((at, Answer::Rows(rows)))) => {
-                    at < *l && rows.iter().any(|r| r.run == run && r.ended.is_some())
+            self.seen.iter().any(|(at, w)| {
+                at > l
+                    && matches!(w, Witness::DurableEnded { runs } if runs.iter().any(|r| r == run))
+            })
+        })
+    }
+
+    /// Whether `run` came back lost from a death that found its start unanswered: execd died between the claim
+    /// and the group's save (K9, K11), the restart listed the job as lost and took its spool, and such a row
+    /// promises no output however long it has been on the disk.
+    fn lost_in_its_start(&self, run: &str) -> bool {
+        let starts = || {
+            self.calls
+                .iter()
+                .filter(move |c| matches!(c.op, Op::Start { run: r, .. } if r == run))
+        };
+        let listed_lost = self.calls.iter().any(|c| {
+            matches!(c.answer, Some((_, Answer::Rows(rows)))
+                if rows.iter().any(|r| r.run == run && r.ended == Some(LOST)))
+        });
+        // An answer to a start sent before a death was made before it, whenever it was read.
+        listed_lost
+            && self.deaths.iter().any(|d| {
+                starts().any(|c| c.sent < *d)
+                    && !starts().any(|c| {
+                        c.sent < *d && matches!(c.answer, Some((_, Answer::Started { .. })))
+                    })
+            })
+    }
+
+    /// Whether a sync was made to fail in this run.
+    fn sync_failed(&self) -> bool {
+        self.h.events.iter().any(|e| {
+            matches!(e, Event::Injected { point, fault, .. }
+                if point.contains("fsync") && *fault != PointFault::Hold)
+        })
+    }
+
+    /// Whether a power cut before the answer at `now` may have taken the end of `run`'s output, in the one
+    /// window ARCHITECTURE.md states: the job's ended row was not on the disk at the cut (by what the syncs had
+    /// recorded), and it came back lost (-1). The row is written only once the output is synced, so a job
+    /// that has its row on the disk has its output there too.
+    fn cut_took_tail(&self, run: &str, since: usize, now: usize) -> bool {
+        self.losses
+            .iter()
+            .filter(|l| (since..now).contains(*l))
+            .any(|l| {
+                let on_disk = self.seen.iter().find_map(|(at, w)| match w {
+                    Witness::DurableEnded { runs } if at > l => Some(runs),
+                    _ => None,
+                });
+                on_disk.is_some_and(|runs| !runs.iter().any(|r| r == run))
+                    && self.calls.iter().any(|c| {
+                        matches!(c.answer, Some((a, Answer::Rows(rows)))
+                        if a > *l && rows.iter().any(|r| r.run == run && r.ended == Some(-1)))
+                    })
+            })
+    }
+
+    /// Whether `run`'s removal was answered and its row never written, and execd ended before event `now`: the
+    /// one way a removed job comes back (ARCHITECTURE.md, "What a machine crash keeps"). The append was
+    /// refused, no later write of the ledger succeeded, and execd died. Its output went with the removal.
+    fn removal_not_saved(&self, run: &str, now: usize) -> bool {
+        let events = &self.h.events;
+        self.calls.iter().any(|c| {
+            if !(matches!(c.op, Op::Remove { run: r } if r == run) && c.ok()) {
+                return false;
+            }
+            let refused = events.iter().enumerate().find_map(|(at, e)| match e {
+                Event::Injected { id, point, fault }
+                    if *id == c.id && point == "ledger.append" && *fault != PointFault::Hold =>
+                {
+                    Some((
+                        at,
+                        matches!(fault, PointFault::FailStays | PointFault::FullStays),
+                    ))
                 }
-                _ => false,
+                _ => None,
             });
-            !(self.h.ledger_durable && told)
+            refused.is_some_and(|(at, stays)| {
+                // Where it dies at the write itself, that is its death.
+                self.deaths
+                    .iter()
+                    .filter(|d| (at..now).contains(*d))
+                    .min()
+                    .is_some_and(|died| {
+                        stays
+                            || !events[at + 1..=*died].iter().any(|e| {
+                                matches!(e, Event::Point { name, .. }
+                                    if name == "ledger.append" || name == "ledger.rename")
+                            })
+                    })
+            })
+        })
+    }
+
+    /// Whether a removal of `run` that was never answered was cut before event `now` by execd being killed: its
+    /// files may be gone and its row still there (ARCHITECTURE.md, "What a machine crash keeps").
+    fn removal_halved(&self, run: &str, now: usize) -> bool {
+        self.calls.iter().any(|c| {
+            c.answer.is_none()
+                && self.removes(c, run)
+                && self.killed.iter().any(|k| (c.sent..now).contains(k))
         })
     }
 
@@ -484,10 +588,21 @@ fn answers(op: &Op, answer: &Answer) -> bool {
 pub fn judge(history: &History) -> Verdict {
     let mut v = Verdict::default();
     let ix = Index::new(history, &mut v);
+    // A ledger that does not parse says nothing of any job: all that is left to promise is that no output is
+    // deleted for it.
+    if history
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Fault(Fault::DamageLedger)))
+    {
+        p10_damaged_ledger(&ix, &mut v);
+        return v;
+    }
     p1_supervised(&ix, &mut v);
     p2_stop_kills(&ix, &mut v);
     p3_output(&ix, &mut v);
     p3_exec(&ix, &mut v);
+    p3_follow(&ix, &mut v);
     p3_logs(&ix, &mut v);
     p4_runs_once(&ix, &mut v);
     p5_p6_files(&ix, &mut v);
@@ -496,6 +611,7 @@ pub fn judge(history: &History) -> Verdict {
     p8_leaks(&ix, &mut v);
     p9_scopes(&ix, &mut v);
     p10_loss(&ix, &mut v);
+    p10_removed(&ix, &mut v);
     p11_reads(&ix, &mut v);
     p11_writes(&ix, &mut v);
     p11_input(&ix, &mut v);
@@ -503,6 +619,26 @@ pub fn judge(history: &History) -> Verdict {
     p11_retire(&ix, &mut v);
     p12_order(&ix, &mut v);
     v
+}
+
+/// P10, after a damaged ledger: every spool is still on disk.
+fn p10_damaged_ledger(ix: &Index<'_>, v: &mut Verdict) {
+    let mut looked = false;
+    for (at, w) in &ix.seen {
+        if let Witness::Spools { lost } = w {
+            looked = true;
+            if !lost.is_empty() {
+                v.accuse(
+                    Promise::P10,
+                    vec![*at],
+                    format!("a damaged ledger deleted {lost:?}"),
+                );
+            }
+        }
+    }
+    if !looked {
+        v.not_judged.insert(Promise::P10);
+    }
 }
 
 /// P1: after calm, a job with processes is listed running, and one with none is not.
@@ -606,9 +742,6 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
-/// The step a ring starts over on (`execd_jobs::COLD_STEP`; this crate knows nothing of execd).
-const RING_CHUNK: u64 = 65536;
-
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     let spans: Vec<(&str, Range<usize>)> = ix
@@ -627,42 +760,27 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
             (span.contains(at) && matches!(w, Witness::Exited { run: r, .. } if r == run))
                 .then_some(*at)
         });
-        // Each stream keeps its own order in every life; which offset holds which may differ between lives.
-        for life in 0..=ix.relived.len() {
-            if !served_right(ix, v, run, &span, life, &wrote, total, finished) {
-                return;
-            }
-        }
+        served_right(ix, v, run, &span, &wrote, total, finished);
     }
 }
 
-/// [`p3_output`], for what one life of execd served of one run of a command. False: stop looking.
+/// [`p3_output`], for one run of a command: every answer of every life of execd agrees, a power cut included.
 #[allow(clippy::too_many_arguments)] // one caller, each from a different step
 fn served_right(
     ix: &Index<'_>,
     v: &mut Verdict,
     run: &str,
     span: &Range<usize>,
-    life: usize,
     wrote: &[Vec<u8>; 2],
     total: u64,
     finished: Option<usize>,
-) -> bool {
-    // execd died with its journal faulted and could not continue the run's ring: the output starts over past every
-    // offset it had told, on a chunk boundary, after a gap, and may repeat what was served before it
-    // (`execd_jobs::cold_base`). A death alone, at any point, moves no offset.
-    let cold = |from: u64, at: usize| {
-        from > 0
-            && from.is_multiple_of(RING_CHUNK)
-            && ix.journal_fault.is_some_and(|f| f < at)
-            && ix.deaths.iter().any(|d| *d < at)
-    };
-    let mut started_over = std::collections::BTreeSet::new();
+) {
     // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
     let mut gone: Vec<(u64, u64, usize)> = Vec::new();
+    // Where the output ended, once an answer has said it is done: it never moves.
+    let mut ended: Option<(u64, usize)> = None;
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
-    let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
     for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
         let (
             Op::Output {
@@ -678,7 +796,7 @@ fn served_right(
         else {
             continue;
         };
-        if r != run || !in_life(at) {
+        if r != run {
             continue;
         }
         if from < asked {
@@ -687,9 +805,6 @@ fn served_right(
                 vec![c.sent, at],
                 format!("{run}: asked from {asked}, served from {from}"),
             );
-        }
-        if cold(*from, at) {
-            started_over.insert(*from);
         }
         let upto = from + chunks.iter().map(|k| k.data.len() as u64).sum::<u64>();
         let back = gone.iter().find(|(lo, hi, told)| {
@@ -718,21 +833,63 @@ fn served_right(
                         vec![first.2, at],
                         format!("{run}: offset {offset} served as two different bytes"),
                     );
-                    return false;
+                    return;
                 }
                 offset += 1;
             }
         }
-        // A finished command's output ends where its record does: short is a loss no gap names.
-        // An answer that starts past what was asked and holds nothing is a gap, declared.
+        // An answer of nothing from where it was asked says no end.
+        if *done && !(from == asked && chunks.is_empty()) {
+            let (end, first) = *ended.get_or_insert((offset, at));
+            // It may move only where the cut took the tail: told before the ended row was on the disk.
+            let taken = from > asked
+                && chunks.iter().all(|k| k.data.is_empty())
+                && ix.cut_took_tail(run, first, at);
+            if end != offset && taken {
+                ended = Some((offset, at));
+            } else if end != offset {
+                v.accuse(
+                    Promise::P3,
+                    vec![first, at],
+                    format!("{run}: output was said to end at {end}, and then at {offset}"),
+                );
+            }
+        }
+        // The ended row is written once the output is synced: with it on the disk at a cut, the output is there
+        // too. An end said exactly, over a gap where all of it was, is that output lost. (A sync that failed
+        // ends the job all the same.)
         if *done
-            && !(from > asked && chunks.is_empty())
+            && total > 0
+            && from > asked
+            && chunks.iter().all(|k| k.data.is_empty())
+            && ix.row_was_on_disk(run, c.sent)
+            && !(ix.lost_unsaved(run, at)
+                || ix.lost_in_its_start(run)
+                || ix.output_dropped(run)
+                || ix.sync_failed())
+        {
+            v.accuse(
+                Promise::P3,
+                vec![c.sent, at],
+                format!("{run}: its ended row was on the disk at the cut and its output is gone"),
+            );
+        }
+        // A finished command's output ends where its record does: short is a loss no gap names, and a gap to
+        // an end short of it is an end told on a guess.
+        if *done
             && let Some(exit) = finished
             && offset != total
-            && (offset <= total || started_over.is_empty())
             && !(offset < total
-                && (ix.tail_may_be_lost(run, at)
+                && ((from > asked
+                    && chunks.iter().all(|k| k.data.is_empty())
+                    && ix.cut_took_tail(run, 0, at))
                     || ix.lost_unsaved(run, at)
+                    || (from > asked
+                        && chunks.iter().all(|k| k.data.is_empty())
+                        && (ix.removal_not_saved(run, at) || ix.removal_halved(run, at)))
+                    || (from > asked
+                        && chunks.iter().all(|k| k.data.is_empty())
+                        && ix.keeper_died_at_a_header(run))
                     || ix.output_dropped(run)))
         {
             v.accuse(
@@ -753,9 +910,6 @@ fn served_right(
     while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
         if offset != next {
             whole = false;
-            if started_over.contains(&offset) {
-                cursor = [0; 2];
-            }
         }
         segment[usize::from(stderr)].push(byte);
         if !answers.contains(&at) {
@@ -784,13 +938,12 @@ fn served_right(
                         "{run}: bytes ending at offset {next} are not what the job wrote there"
                     ),
                 );
-                return false;
+                return;
             };
             cursor[stream] += found + piece.len();
         }
         answers.clear();
     }
-    true
 }
 
 /// P3 and P11, for a command that lives with its request: it answers its own output, whole and with
@@ -849,7 +1002,9 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
 fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
         let (
-            Op::Logs { tail, query },
+            Op::Logs {
+                tail, query, from, ..
+            },
             Some((
                 at,
                 Answer::Lines {
@@ -857,6 +1012,7 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
                     gaps,
                     exited,
                     more,
+                    ..
                 },
             )),
         ) = (c.op, c.answer)
@@ -864,8 +1020,10 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
             continue;
         };
         // Asked for every line, and not told that the answer stops short.
-        if tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
-            logs_skip_nothing_unsaid(ix, v, (c.sent, at), lines, gaps, exited);
+        // An answer read on from a cursor holds no run's first lines: its chain is judged whole.
+        if from.is_none() && tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
+            let runs = said_of(lines, gaps, exited);
+            logs_skip_nothing_unsaid(ix, v, (c.sent, at), runs, lines, gaps, exited);
         }
         if let Some(n) = tail
             && lines.len() > *n as usize
@@ -916,6 +1074,185 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
+/// The runs an answer says anything of.
+fn said_of<'a>(
+    lines: &'a [Line],
+    gaps: &'a [(String, Option<u64>)],
+    exited: &'a [String],
+) -> BTreeSet<&'a str> {
+    lines
+        .iter()
+        .map(|l| l.run.as_str())
+        .chain(gaps.iter().map(|g| g.0.as_str()))
+        .chain(exited.iter().map(String::as_str))
+        .collect()
+}
+
+/// What the answers of a chain of logs calls gave, oldest first, and the call the chain began with.
+struct Chain<'a, 'h> {
+    root: &'a Call<'h>,
+    lines: Vec<Line>,
+    gaps: Vec<(String, Option<u64>)>,
+    exited: Vec<String>,
+}
+
+impl<'h> Index<'h> {
+    /// `leaf` and every call it goes on from, by the cursor (`from`) or by the page before (`before`). `None`
+    /// when one of them was not answered with lines: the reader then has no place to go on from.
+    fn chain<'a>(&'a self, leaf: &'a Call<'h>) -> Option<Chain<'a, 'h>> {
+        let mut chain = Chain {
+            root: leaf,
+            lines: Vec::new(),
+            gaps: Vec::new(),
+            exited: Vec::new(),
+        };
+        // Read on by cursor, what a call went on from is older; page by page back, it is newer.
+        let forward = matches!(leaf.op, Op::Logs { from: Some(_), .. });
+        loop {
+            let Some((
+                _,
+                Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    ..
+                },
+            )) = chain.root.answer
+            else {
+                return None;
+            };
+            let Op::Logs { from, before, .. } = chain.root.op else {
+                return None;
+            };
+            let at = if forward { 0 } else { chain.lines.len() };
+            chain.lines.splice(at..at, lines.iter().cloned());
+            chain.gaps.extend(gaps.iter().cloned());
+            chain.exited.extend(exited.iter().cloned());
+            let Some(on) = (*from).or(*before) else {
+                return Some(chain);
+            };
+            chain.root = self.calls.iter().find(|c| c.id == on)?;
+        }
+    }
+}
+
+/// P3, for a reader that keeps its place. Read on by cursor to the end of a settled execd (an empty answer that
+/// says no more), or back page by page to where nothing is older: what its answers gave together is every line
+/// and the exit of every run of its scope, or a gap. An answer that stays empty with lines never given is how a
+/// mark that passed them looks. A reader that began with a tail is owed this of the runs started after its first
+/// answer.
+fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
+    let Some(settled) = ix.settled else {
+        return;
+    };
+    let gone_on: BTreeSet<u32> = ix
+        .calls
+        .iter()
+        .filter_map(|c| match c.op {
+            Op::Logs { from, before, .. } => (*from).or(*before),
+            _ => None,
+        })
+        .collect();
+    for leaf in &ix.calls {
+        let Op::Logs {
+            tail,
+            query,
+            before,
+            ..
+        } = leaf.op
+        else {
+            continue;
+        };
+        let Some((
+            at,
+            Answer::Lines {
+                lines,
+                gaps,
+                exited,
+                more,
+                older,
+            },
+        )) = leaf.answer
+        else {
+            continue;
+        };
+        let back = before.is_some();
+        // The end of what there is to read: forward, an empty answer; back, nothing older.
+        let end = if back {
+            !older
+        } else {
+            tail.is_none() && !more && lines.is_empty() && gaps.is_empty() && exited.is_empty()
+        };
+        if gone_on.contains(&leaf.id)
+            || query.as_deref().is_some_and(|q| q != "*")
+            || leaf.sent < settled
+            || !end
+        {
+            continue;
+        }
+        let Some(mut chain) = ix.chain(leaf) else {
+            continue;
+        };
+        let Op::Logs { tail: began, .. } = chain.root.op else {
+            continue;
+        };
+        let (root_sent, root_at) = (
+            chain.root.sent,
+            chain.root.answer.map_or(usize::MAX, |a| a.0),
+        );
+        // Every run of the scope the reader is owed, the ones no answer spoke of among them.
+        // A run had started after the first answer only if every start of it was sent after it: a retry of
+        // an older run's start is not a new run.
+        let new = |run: &str| {
+            ix.calls
+                .iter()
+                .filter(|s| matches!(s.op, Op::Start { .. }) && s.op.run() == Some(run))
+                .all(|s| s.sent > root_at)
+        };
+        let runs: BTreeSet<&str> = ix
+            .calls
+            .iter()
+            .filter(|c| c.scope == leaf.scope && matches!(c.op, Op::Start { .. }))
+            .filter(|c| matches!(c.answer, Some((_, Answer::Started { .. }))))
+            .filter_map(|c| c.op.run())
+            .filter(|run| back || began.is_none() || new(run))
+            .collect();
+        // A run that finished is owed its exit.
+        for run in &runs {
+            let finished =
+                ix.h.events.iter().any(
+                    |e| matches!(e, Event::Witness(Witness::Exited { run: r, .. }) if r == run),
+                );
+            if finished
+                && ix.incarnations(run).len() == 1
+                && ix.deaths.is_empty()
+                && !ix.removal_asked(run)
+                && !chain.exited.iter().any(|e| e == run)
+            {
+                v.accuse(
+                    Promise::P3,
+                    vec![root_sent, at],
+                    format!("{run}: it ended, and a reader that read to the end was not told"),
+                );
+                return;
+            }
+        }
+        // Pages say a loss where it is met, which may be on two of them: no count is made of their gaps.
+        if back {
+            chain.gaps.iter_mut().for_each(|g| g.1 = None);
+        }
+        logs_skip_nothing_unsaid(
+            ix,
+            v,
+            (root_sent, at),
+            runs,
+            &chain.lines,
+            &chain.gaps,
+            &chain.exited,
+        );
+    }
+}
+
 /// P3, for a read of every line: a run's lines are its first ones, none left out, and all of them once it is said to
 /// have exited. With a gap said they and the gap's bytes are what it wrote. Judged for a run that lived one life
 /// through one execd and was not asked to be removed.
@@ -923,16 +1260,11 @@ fn logs_skip_nothing_unsaid(
     ix: &Index<'_>,
     v: &mut Verdict,
     (sent, at): (usize, usize),
+    runs: BTreeSet<&str>,
     lines: &[Line],
     gaps: &[(String, Option<u64>)],
     exited: &[String],
 ) {
-    let runs: BTreeSet<&str> = lines
-        .iter()
-        .map(|l| l.run.as_str())
-        .chain(gaps.iter().map(|g| g.0.as_str()))
-        .chain(exited.iter().map(String::as_str))
-        .collect();
     for run in runs {
         // A terminal echoes what it is sent.
         let terminal = ix
@@ -1353,7 +1685,11 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
     let calm = ix.h.events.iter().position(|e| *e == Event::Calm);
     let slowed = |at: usize| no_threads.is_some_and(|n| n < at && calm.is_none_or(|c| at < c));
     let probed = |w: &Witness| matches!(w, Witness::Probe { .. });
-    if !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
+    let unprobed = ix
+        .seen
+        .iter()
+        .any(|(_, w)| matches!(w, Witness::Unprobed { .. }));
+    if unprobed || !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
         v.not_judged.insert(Promise::P7);
     }
     for (at, w) in &ix.seen {
@@ -1452,6 +1788,53 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
 }
 
 /// P10: a job, its status or the callback it owes is never lost without a caller being told.
+/// P10: a removal answered is kept. After a machine crash it may not be yet (two syncs); after execd alone
+/// ended, only as [`Index::removal_not_saved`] says, and then lost, with its output told as a gap.
+fn p10_removed(ix: &Index<'_>, v: &mut Verdict) {
+    for c in &ix.calls {
+        let (Op::Remove { run }, Some((answered, _))) = (c.op, c.answer) else {
+            continue;
+        };
+        if !c.ok() {
+            continue;
+        }
+        let again = ix
+            .calls
+            .iter()
+            .filter(|s| matches!(s.op, Op::Start { run: r, .. } if r == run) && s.sent > c.sent)
+            .map(|s| s.sent)
+            .min()
+            .unwrap_or(usize::MAX);
+        for l in ix.calls.iter().filter(|l| l.sent > answered) {
+            let Some((at, answer)) = l.answer else {
+                continue;
+            };
+            if at > again || ix.losses.iter().any(|d| (c.sent..at).contains(d)) {
+                continue;
+            }
+            let back = match (l.op, answer) {
+                (_, Answer::Rows(rows)) => rows
+                    .iter()
+                    .find(|r| r.run == *run)
+                    .map(|r| r.ended == Some(-1) && ix.removal_not_saved(run, at)),
+                (Op::Output { run: r, .. }, Answer::Output { chunks, .. }) if r == run => {
+                    let empty = chunks.iter().all(|k| k.data.is_empty());
+                    Some(empty && ix.removal_not_saved(run, at))
+                }
+                _ => None,
+            };
+            if back == Some(false) {
+                v.accuse(
+                    Promise::P10,
+                    vec![answered, at],
+                    format!("{run}: removed, and it is back"),
+                );
+                return;
+            }
+        }
+    }
+}
+
 fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
     for run in ix.runs() {
         let Some((start, scope)) = ix.started(run) else {

@@ -25,8 +25,6 @@ mut_read_gives_up_running = [
 mut_read_never_gives_up = [
   "beyond-execd-jobs/mut_read_never_gives_up",
 ] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
-mut_reclaim_ignores_room = ["beyond-execd-jobs/mut_reclaim_ignores_room"]
-mut_reclaim_never = ["beyond-execd-jobs/mut_reclaim_never"]
 mut_read_error_is_eof = [
   "beyond-execd-jobs/mut_read_error_is_eof",
 ] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)
@@ -82,26 +80,6 @@ mut_running_claim_ignores_others = [
 mut_last_demoted_unstarted = [
   "beyond-execd-jobs/mut_last_demoted_unstarted",
 ] # a run is demoted by a run that never started (LG10)
-mut_index_cover_overdrops = [
-  "beyond-execd-jobs/mut_index_cover_overdrops",
-] # the trim drops the entry that covers the ring's base (LG6)
-mut_index_every_gap = ["beyond-execd-jobs/mut_index_every_gap"] # LG4
-mut_index_forgets_the_second = [
-  "beyond-execd-jobs/mut_index_forgets_the_second",
-] # LG4
-mut_index_sparse_from_start = [
-  "beyond-execd-jobs/mut_index_sparse_from_start",
-] # LG4
-mut_index_load_thins = ["beyond-execd-jobs/mut_index_load_thins"] # LG5
-mut_index_load_keeps_past_end = [
-  "beyond-execd-jobs/mut_index_load_keeps_past_end",
-] # a restart keeps index entries past the ring's end (LG5)
-mut_index_offsets_not_strict = [
-  "beyond-execd-jobs/mut_index_offsets_not_strict",
-] # an entry at the last offset is appended (LG4)
-mut_index_time_may_decrease = [
-  "beyond-execd-jobs/mut_index_time_may_decrease",
-] # an entry earlier than the last is appended (LG4)
 mut_fence_claims_fenced_without_cgroup = [
   "beyond-execd-jobs/mut_fence_claims_fenced_without_cgroup",
 ] # a job is reported fenced with no cgroup (F1)
@@ -251,24 +229,6 @@ mut_replay_refuses_abandoned = [
 mut_replay_waits_forever = [
   "beyond-execd-jobs/mut_replay_waits_forever",
 ]
-mut_tail_lane_unattached = [
-  "beyond-execd-jobs/mut_tail_lane_unattached",
-] # a lane is taken for a job nobody watches (TR1)
-mut_tail_lane_over_bound = [
-  "beyond-execd-jobs/mut_tail_lane_over_bound",
-] # lanes are taken past the bound (TR1)
-mut_tail_lane_no_permit = [
-  "beyond-execd-jobs/mut_tail_lane_no_permit",
-] # a lane is taken with no disk-writer permit held (TR1)
-mut_tail_lane_never = [
-  "beyond-execd-jobs/mut_tail_lane_never",
-] # a job with a reader never takes a lane (TR2, the liveness partner of TR1)
-mut_tail_lane_keeps_detached = [
-  "beyond-execd-jobs/mut_tail_lane_keeps_detached",
-] # a lane keeps its permit after the last reader left (TR3)
-mut_tail_lane_drops_attached = [
-  "beyond-execd-jobs/mut_tail_lane_drops_attached",
-] # a lane is released while a reader is attached (TR3)
 mut_retire_counts_before_close = [
   "beyond-execd-jobs/mut_retire_counts_before_close",
 ] # a retire counts and shuts intake only at its answer (RT1)
@@ -336,22 +296,6 @@ mut_shutdown_forgets_jobs = [
 mut_shutdown_spares_commands = [
   "beyond-execd-jobs/mut_shutdown_spares_commands",
 ] # execd's shutdown leaves a command's group running (S5)
-mut_chunks_past_journal_kept = [
-  "beyond-execd-jobs/mut_chunks_past_journal_kept",
-] # X5
-mut_cold_restart_at_zero = ["beyond-execd-jobs/mut_cold_restart_at_zero"] # X4
-mut_cold_restart_forgets_skew = [
-  "beyond-execd-jobs/mut_cold_restart_forgets_skew",
-] # X4
-mut_resume_cursor_lags = [
-  "beyond-execd-jobs/mut_resume_cursor_lags",
-] # a restart reads a stream again from its cursor, journalled bytes included (X1; `tests/restart.rs`)
-mut_resume_end_drops_journal = [
-  "beyond-execd-jobs/mut_resume_end_drops_journal",
-] # a restart's ring ends before the journalled bytes, so offsets move (X2)
-mut_resume_replays_chunked = [
-  "beyond-execd-jobs/mut_resume_replays_chunked",
-] # a journalled byte already in a chunk file is put in the ring again (X3)
 mut_stdin_replays = [
   "beyond-execd-jobs/mut_stdin_replays",
 ] # bytes below `written` are applied again (W2)
@@ -429,6 +373,9 @@ mut_pipe_done_while_blocked = [
   "beyond-execd-jobs/mut_pipe_done_while_blocked",
 ] # K6-K9
 mut_pipe_never_done = ["beyond-execd-jobs/mut_pipe_never_done"] # K6-K9
+mut_turn_passes_sibling = [
+  "beyond-execd-jobs/mut_turn_passes_sibling",
+] # tests/turns.rs
 mut_pipe_keeper_death_silent = [
   "beyond-execd-jobs/mut_pipe_keeper_death_silent",
 ] # K6-K9
@@ -521,9 +468,6 @@ mut_logs_names_a_skipped_run = [
 mut_mark_passes_the_unread = [
   "beyond-execd-jobs/mut_mark_passes_the_unread",
 ] # the mark passes a key a run may still have an entry at (LG43)
-mut_cursor_trusts_lost_times = [
-  "beyond-execd-jobs/mut_cursor_trusts_lost_times",
-] # a run whose time index was refused is resumed by time (LG21)
 mut_cursor_lists_done = [
   "beyond-execd-jobs/mut_cursor_lists_done",
 ] # a cursor names every run (LG17)
@@ -556,9 +500,6 @@ mut_context_lead_by_own_place = [
 ] # LG34
 mut_fragment_read_again = [
   "beyond-execd-jobs/mut_fragment_read_again",
-] # LG39
-mut_fragment_forgets_seen = [
-  "beyond-execd-jobs/mut_fragment_forgets_seen",
 ] # LG39
 mut_gap_at_the_first_line_closed = [
   "beyond-execd-jobs/mut_gap_at_the_first_line_closed",
@@ -620,20 +561,21 @@ mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not t
 mut_op_in_handler = [] # a job operation runs in its request's handler and is dropped with it (`tests/faults.rs`)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
-mut_journal_after_let_go = [] # the tail batch lets go of the job before it writes the journal (the order #810 removed; `tests/retention.rs` `a_removal_waits_for_the_journal_write_of_a_batch_in_flight`)
-mut_resume_needs_room = [] # a restart on a full disk declares a job's output lost
-mut_journal_appends_behind_fragment = [] # after a failed journal write the next record is appended behind the fragment (`tests/restart.rs`)
-mut_journal_punches_while_broken = [] # the spool's bytes are returned although the journal does not hold them (`tests/restart.rs`)
-mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thread (`tests/faults.rs`)
-mut_read_thread_per_piece = [] # a thread is made for each piece of output read
-mut_read_on_runtime_pool = [] # output is read on the runtime's blocking pool, which its end waits for
 mut_read_no_place_bound = [] # reads under way are not bounded
-mut_tail_write_inline = [] # a job's output batch is written on the runtime, one round at a time (the path #744 removed)
+mut_log_read_on_thread = [] # every read of a log is made on a thread, none from the segment held
+mut_log_held_notes_nothing = []
+mut_log_nowait_swallowed = []
+mut_log_lists_each_read = []
+mut_log_carry_dropped = []
+mut_log_places_lowest = []
+mut_log_windows_split = []
+mut_log_held_unbounded = []
+mut_log_awaited_rests = [] # a reader that starts to wait does not end the follower's rest (`tests/reads.rs`)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
-mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
+mut_level_below_share = ["beyond-execd-jobs/mut_level_below_share"]
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)
@@ -685,33 +627,9 @@ mut_output_sync_holds_disk_turn = [] # an ended job's output sync holds a disk w
 mut_end_group_only = []
 # The end always reads `/proc`, never the child list (`tests/job_escape.rs`: the fast path's line).
 mut_end_scan_always = []
-# Mutations of `ring` (the crate `execd-ring`, which Verus proves), used only by `src/ring.rs`'s differential
-# test's red runs: each removes one guard.
 mut_window_before_base = [
-  "beyond-execd-ring/mut_window_before_base",
+  "beyond-execd-jobs/mut_window_before_base",
 ]
-mut_seg_boundary_off_by_one = [
-  "beyond-execd-ring/mut_seg_boundary_off_by_one",
-]
-mut_evict_one_extra = [
-  "beyond-execd-ring/mut_evict_one_extra",
-]
-mut_bits_shifted = [
-  "beyond-execd-ring/mut_bits_shifted",
-]
-mut_ranges_unbounded = [
-  "beyond-execd-ring/mut_ranges_unbounded",
-]
-mut_flush_fail_base = [
-  "beyond-execd-ring/mut_flush_fail_base",
-]
-# Mutations of the ring's chunk layout (one packed file per job), used only by `src/ring.rs` and
-# `tests/pack.rs`: each deletes one protection, and its test goes red.
-mut_pack_keeps_short_tail = [] # recovery counts a stride the crash cut short as a whole chunk
-mut_pack_ignores_punch_probe = [] # the pack is used where the filesystem cannot punch (eviction frees nothing)
-mut_pack_stride_overlap = [] # a chunk's stderr bits start where the next chunk's bytes do
-mut_pack_ignores_journal_floor = [] # a pack that stops short of the journal's first byte keeps it (its chunk reads back as zeros)
-mut_ring_recovers_blind = [] # a recovered ring does not read how its chunks end: a line at its base is skipped (LOG5)
 # Mutations of the wire kernel (the crate `execd-wire`, which Verus proves): the one-shot headers test, the
 # stream heartbeat test and the job escape test go red under them.
 mut_beat_late = [
@@ -742,13 +660,13 @@ beyond-exec-notify = { path = "../exec-notify", version = "0.1.0" }
 beyond-execd-cgroup = { path = "../execd-cgroup", version = "0.1.0" }
 # The job table's decisions (`execd::job_kernel`), written inside `verus!` and proven there.
 beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
-# The job output ring's decisions (`execd::ring`), written inside `verus!` and proven there.
-beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
+beyond-execd-log = { path = "../execd-log" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
 beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
 # The log query language (`query=` of the `logs` op).
 beyond-logs-query = { path = "../logs-query", version = "0.1.0" }
 bytes.workspace = true
+crc32c = "0.6"
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }
 # The file routes' list and search, in process: the walk and the matcher `rg` is made of (`src/rest/fsops.rs`).
@@ -772,7 +690,7 @@ openssl-probe = "0.1"
 # client is built (`rustls-no-provider` has no default).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # `FIONREAD`: how many bytes a pipe holds, as a safe call.
-rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs", "pipe"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs", "pipe", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -823,4 +741,9 @@ harness = false
 # P3 of the job-stdin bars: 1 GiB of 128 KiB writes with 8 in flight over one h2c connection.
 [[bench]]
 name = "jobs_stdin_h2"
+harness = false
+
+# The one log's writer and reader alone.
+[[bench]]
+name = "onelog"
 harness = false

@@ -21,7 +21,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -58,18 +58,23 @@ mod proc;
 mod reads;
 mod refused;
 mod rest;
-mod ring;
 mod rmtree;
 mod runas;
 mod spool;
-mod tail;
+mod stamp;
 mod term;
-mod times;
 mod wall;
+mod watch;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
+/// The version of the jobs ledger this execd reads, for a test that writes one.
+#[doc(hidden)]
+pub mod __ledger {
+    pub const VERSION: u32 = crate::ledger::VERSION;
+}
+
 /// The table of test points (`fault/table.rs`), for the tests and the simulation that direct them.
 #[doc(hidden)]
 pub mod __points {
@@ -83,11 +88,6 @@ pub mod __fuzz {
     /// if the server would answer `400`. Never panics.
     pub fn request(bytes: &[u8]) -> bool {
         crate::http::fuzz_request(bytes)
-    }
-
-    /// Hold the job output ring to a reference buffer over the operations `bytes` describe.
-    pub fn ring(bytes: &[u8]) {
-        crate::ring::fuzz_ring(bytes);
     }
 }
 
@@ -154,24 +154,22 @@ pub const ENDED_MAX: usize = 4096;
 /// a predictable lifetime ([`ENDED_MAX`] is then the backstop, not the deadline).
 pub const ENDED_ENTRY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The blocking disk jobs (job output batches, the jobs ledger, a retention sweep's unlinks) that
+/// The blocking disk jobs (the jobs ledger, a retention sweep's unlinks) that
 /// run off the runtime at once ([`Ctx::disk_turn`]). A constant, not a knob: it bounds disk queue
 /// depth — how many writes are in the queue to the disk at once — not CPU. Eight is the depth every
 /// measurement and every shipped default in this crate was taken at, and the number is about the
 /// disk, not the cores: each writer is a blocking thread that spends its time in `write`, so a
-/// deeper pool only lengthens the queue on a slow disk, and a shallower one makes a job's own tail
-/// wait behind unrelated writes. Anything past the pool waits its turn (a job's spool file holds
-/// what it wrote meanwhile), so the bound can delay a write but never drop one.
+/// deeper pool only lengthens the queue on a slow disk, and a shallower one makes a job's life change
+/// wait behind unrelated writes. Anything past the pool waits its turn, so the bound can delay a write
+/// but never drop one. A job's output takes no turn: its keeper writes it.
 pub const DISK_WRITERS: usize = 8;
 
-// Hot lanes hold at most half the writers (`execd_jobs::tail::HOT_LANES`).
-const _: () = assert!(job_kernel::tail::HOT_LANES * 2 <= DISK_WRITERS);
 /// Ended jobs whose output is synced at once. A bound of its own, never a [`DISK_WRITERS`] turn: a disk that
 /// hangs an `fsync` must not stop a start, whose claim and save take those turns.
 const OUTPUT_SYNCS: usize = 8;
 
 /// Descriptors one request in flight holds at most (measured on the binary: a stream or a one-shot
-/// 3, a job start 4: the connection's socket and two pipes or spool files).
+/// 3, a job start 4: the connection's socket and two pipes).
 const FDS_PER_REQUEST: u64 = 4;
 
 /// [`Options::max_in_flight`] for a soft `RLIMIT_NOFILE` of `soft` (`None`: unlimited, so no cap):
@@ -243,7 +241,7 @@ pub type RouteHook = Arc<dyn Fn(HttpRequest) -> Route + Send + Sync>;
 
 /// How long an ended job keeps what it holds, and what the server does about it. Two tiers, one
 /// sweeper (`jobs::sweep`): the **output** is dropped first (a *tombstone*: the entry keeps its
-/// offsets, `state`, code and end, the ring goes to `base == end`, and a late reader gets the status
+/// offsets, `state`, code and end, the log goes to `base == end`, and a late reader gets the status
 /// plus a gap), and the **entry** is taken later, and only through the gate `remove` takes.
 ///
 /// Every number is a knob, and every off value (`0`) is exactly what execd always did: nothing is
@@ -333,7 +331,7 @@ pub struct Options {
     /// How long an ended job keeps its output and its entry, and what the ceilings are; see
     /// [`Retention`]. All four off is what execd always did.
     pub retention: Retention,
-    /// Where the retained output of kept jobs is spooled, as chunk files under a directory of
+    /// Where the retained output of kept jobs is spooled, as logs under a directory of
     /// execd's own (mode 0700); `None` is `$TMPDIR`, else `/tmp`. Use a disk-backed directory:
     /// on tmpfs the output is RAM.
     pub jobs_dir: Option<PathBuf>,
@@ -342,8 +340,8 @@ pub struct Options {
     /// on are adopted into the table (listable, signalled, removed, and counted by
     /// [`Handle::activity`]); the ones that ended keep the status they ended with; one whose group
     /// is gone ends with its shell's saved status, else `-1`. Each entry names the job's spool
-    /// directory (`ledger.rs`): its output is files it inherits (`tail.rs`), so it writes through the
-    /// restart, and the new execd rebuilds its ring and answers `read` at the same offsets. A
+    /// directory (`ledger.rs`): its output is in files (`spool.rs`), so it writes through the
+    /// restart, and the new execd rebuilds its log and answers `read` at the same offsets. A
     /// shutdown of this server leaves a job's group running when this is set, and kills it when not.
     /// `None`: nothing is kept, as before. Use a directory that dies with the machine the jobs run
     /// on (tmpfs): a ledger that outlives its processes only names groups that are gone.
@@ -390,7 +388,7 @@ pub struct Options {
     /// At most this many requests in flight (a stream, a one-shot, a job start: everything but the
     /// health paths and a request the route hook claims); one more is answered `503` with
     /// `retry-after: 1` and holds nothing. Each holds descriptors (3 or 4 measured: its socket and its
-    /// pipes or spool files), so a limit sized from `RLIMIT_NOFILE` ([`stream_limit`]) keeps the
+    /// pipes), so a limit sized from `RLIMIT_NOFILE` ([`stream_limit`]) keeps the
     /// descriptors from running out under the requests execd already took. `None` (the default here,
     /// and `EXECD_MAX_STREAMS=0`) is no cap: the descriptor limit alone ends it.
     pub max_in_flight: Option<usize>,
@@ -595,8 +593,8 @@ pub(crate) struct Ctx {
     pub spool: spool::JobsDir,
     /// Where everything started here is born (`Options::cgroup_parent`).
     pub cgroups: fence::Base,
-    /// Wakes a job's tail when its spool file is written (`tail.rs`).
-    pub tails: Arc<tail::Hub>,
+    /// Wakes a job's follower when its log changes (`watch.rs`).
+    pub hub: Arc<watch::Hub>,
     /// The kernel's socket tables, for every connection that watches its peer (`http::peer_lost`).
     pub sockets: http::Sockets,
     /// Set when a shutdown begins: a held job's client leaving with it is not a client leaving.
@@ -619,8 +617,6 @@ pub(crate) struct Ctx {
     pub disk_slots: Arc<tokio::sync::Semaphore>,
     /// Permits for the [`OUTPUT_SYNCS`] ended jobs whose output is being synced (`jobs::sync_output`).
     pub sync_slots: tokio::sync::Semaphore,
-    /// Hot lanes held now (`execd_jobs::tail::lane_take`).
-    pub hot_lanes: AtomicUsize,
     /// The keeper of the jobs' pipes (`pipes.rs`), started with the server and again if it ends.
     pub pipes: std::sync::Mutex<Option<Arc<pipes::Keeper>>>,
     /// Held across a replacement keeper's start, so the starts that need one share it.
@@ -638,16 +634,6 @@ impl Ctx {
         Held(self.clone())
     }
 
-    /// How this server keeps a job's held chunks on disk: the pack when it was asked for and the
-    /// jobs directory's filesystem can punch a hole, one file per chunk otherwise.
-    pub fn ring_layout(&self) -> crate::ring::Layout {
-        if self.spool.pack() {
-            crate::ring::Layout::Pack
-        } else {
-            crate::ring::Layout::PerChunk
-        }
-    }
-
     /// The retirement lease's clock in ms (`execd_jobs::retire::Clock`): it runs across a sleep the
     /// monotonic clock does not see.
     pub fn now_ms(&self) -> u64 {
@@ -661,7 +647,7 @@ impl Ctx {
         self.activity.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// A turn for one blocking disk job — a job's output batch, a ledger write, a retention sweep's
+    /// A turn for one blocking disk job — a ledger write, a retention sweep's
     /// unlinks — of the [`DISK_WRITERS`] allowed at once. The one gate every off-loop disk job
     /// passes, so the threads are bounded however many jobs and sweeps want one. `None` only when
     /// the semaphore is closed, which happens only with the server and so never while a job runs;
@@ -671,7 +657,7 @@ impl Ctx {
     }
 
     /// Write the jobs ledger for a change of a job's life, off the runtime thread and holding one of
-    /// the [`DISK_WRITERS`] turns — the gate a job's output batch takes. The caller awaits it before it
+    /// the [`DISK_WRITERS`] turns. The caller awaits it before it
     /// answers, so the answer still promises what it promised when the write was inline: when a
     /// `start` answers, the ledger has the job; when a `remove` answers, it does not. What it costs is
     /// one record of the change (`ledger.rs`), not the table: 1.5 MB a change at a full table was
@@ -862,6 +848,9 @@ impl Handle {
         let killed = ended.len() + self.ctx.groups.shutdown(stop);
         let born_by = by.min(tokio::time::Instant::now() + BIRTHS_GRACE);
         let _ = tokio::time::timeout_at(born_by, proc::births_over()).await;
+        // Before the last save and the exit: a removal's files are not gone with its row left behind.
+        let _ =
+            tokio::time::timeout_at(jobs::at_least_once(by), self.ctx.jobs.seal_removals()).await;
         let record = self
             .ctx
             .groups
@@ -872,6 +861,10 @@ impl Handle {
         } else {
             let save = self.ctx.save_jobs();
             let _ = tokio::time::timeout_at(jobs::at_least_once(by), save).await;
+        }
+        {
+            use fault::{At, Who};
+            fault::point(At::StopSaved, Who::Execd).await;
         }
         if stop == job_kernel::Stop::Term {
             jobs::release_stopped(ended, by).await;
@@ -945,7 +938,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         jobs,
         spool,
         cgroups,
-        tails: tail::Hub::new()?,
+        hub: watch::Hub::new()?,
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),
         groups: proc::Groups::new(ledger_on),
@@ -965,7 +958,6 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         ),
         disk_slots,
         sync_slots: tokio::sync::Semaphore::new(OUTPUT_SYNCS),
-        hot_lanes: AtomicUsize::new(0),
         pipes: std::sync::Mutex::new(None),
         pipes_starting: tokio::sync::Mutex::new(()),
         activity,

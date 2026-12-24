@@ -56,6 +56,9 @@ struct Where {
     /// Plans of file operations only.
     #[arg(long)]
     files: bool,
+    /// Random plans of logs readers that keep their place.
+    #[arg(long, conflicts_with = "files")]
+    readers: bool,
     /// Plans at once. Default: four for each CPU.
     #[arg(long)]
     jobs: Option<usize>,
@@ -180,6 +183,7 @@ fn campaign(at: Where) -> std::io::Result<Campaign> {
         out: at.out,
         runs: Arc::new(AtomicU64::new(0)),
         files: at.files,
+        readers: at.readers,
     })
 }
 

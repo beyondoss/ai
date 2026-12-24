@@ -52,6 +52,15 @@ async fn window(a: SocketAddr, id: &str) -> (u64, u64) {
     )
 }
 
+/// Old output goes a whole segment (256 KiB, and at most one read more) at a time: a job that may keep from
+/// `want` on keeps from at most that much below it, and never from above it.
+fn about(from: u64, want: u64) {
+    assert!(
+        from <= want && want - from <= 320 << 10,
+        "keeps from {from}, not about {want}"
+    );
+}
+
 /// Until `id` has output up to `end`; where it then starts.
 async fn until_end(a: SocketAddr, id: &str, end: u64) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -129,15 +138,17 @@ async fn a_running_job_shrinks_to_its_share_and_grows_again() {
         started(a, id, "exec sleep 300", None).await;
     }
     // Four jobs share 16 MiB, and the start answered only once the idle one had let go.
-    assert_eq!(window(a, "big").await, (4 * MIB, 8 * MIB));
+    let (from, end) = window(a, "big").await;
+    about(from, 4 * MIB);
+    assert_eq!(end, 8 * MIB);
     for id in ["x", "y", "z"] {
         remove(a, id).await;
     }
-    assert_eq!(window(a, "big").await, (4 * MIB, 8 * MIB));
+    assert_eq!(window(a, "big").await, (from, end));
     tokio::task::spawn_blocking(move || std::fs::write(go, "\n").unwrap())
         .await
         .unwrap();
-    assert_eq!(until_end(a, "big", 16 * MIB).await, 8 * MIB);
+    about(until_end(a, "big", 16 * MIB).await, 8 * MIB);
 }
 
 /// A log reader whose job was shrunk between two reads is told exactly what it lost.
@@ -176,8 +187,9 @@ async fn a_shrunk_jobs_log_says_exactly_what_was_dropped() {
     let next = read(json!({ "cursor": cursor, "limit": 5 })).await;
     let gap = next.iter().find(|f| f["type"] == "gap").unwrap();
     let line = next.iter().find(|f| f["type"] == "line").unwrap();
-    assert_eq!(line["offset"], 4 * MIB);
-    assert_eq!(gap["bytes"], 4 * MIB - (seen + 64));
+    let from = line["offset"].as_u64().unwrap();
+    about(from, 4 * MIB);
+    assert_eq!(gap["bytes"], from - (seen + 64));
 }
 
 /// Many jobs writing fast, 256 MiB between them: what is on disk once it is read is the total and what a running

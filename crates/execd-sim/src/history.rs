@@ -71,6 +71,9 @@ pub enum Op {
         /// The job runs on a terminal.
         #[serde(default)]
         pty: bool,
+        /// The command writes past its share of the running jobs' output, so its oldest is deleted as it runs.
+        #[serde(default)]
+        overflow: bool,
     },
     /// A command that lives no longer than its request: one-shot, or streamed.
     Exec {
@@ -136,6 +139,18 @@ pub enum Op {
         tail: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        /// Go on from the cursor the logs call of this id was answered with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u32>,
+        /// The most lines an answer may hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// The page before the one the logs call of this id was answered with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u32>,
+        /// Wait this long for something to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_ms: Option<u32>,
     },
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
@@ -222,6 +237,9 @@ pub enum Answer {
         /// The answer was cut short and says there is more.
         #[serde(default)]
         more: bool,
+        /// The answer says there is a page before it.
+        #[serde(default)]
+        older: bool,
     },
     /// A stat: the file's size, `None` for no file.
     Size(Option<u64>),
@@ -276,6 +294,8 @@ pub struct Chunk {
 pub enum Fault {
     KillExecd,
     RestartExecd,
+    /// execd is killed, its ledger's files are overwritten with what does not parse, and it is started again.
+    DamageLedger,
     /// Stopped and continued, as a sleeping machine.
     PauseExecd {
         ms: u64,
@@ -332,6 +352,14 @@ pub enum PointFault {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Witness {
+    /// The director held a thread that serves requests, at this point: `/livez`, a list and a stat were not
+    /// timed while it did.
+    Unprobed { point: String },
+    /// After a damaged ledger and the start that followed: the spools that were there before and are not now.
+    Spools { lost: Vec<String> },
+    /// At a power cut, before what was not synced was lost: the runs whose ended row the syncs had put on
+    /// the disk.
+    DurableEnded { runs: Vec<String> },
     /// The command of `run` began, as process `pid`: once per spawn.
     Ran { run: String, pid: u32 },
     /// The command's own record of what it writes, made before the write, in order per stream.

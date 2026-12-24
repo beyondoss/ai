@@ -12,6 +12,8 @@ use execd_sim::plan::Thing;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
+use serde_json::Value;
+
 use crate::job::{LABEL, RUN};
 
 const CGROUPS: &str = "/sys/fs/cgroup/execd-sim";
@@ -162,6 +164,55 @@ impl Machine {
             }
             self.record()
         })
+    }
+
+    /// The scope, id and mark of every job whose row says `ended` in the ledger as the syncs left it: the
+    /// table and, where it sits on that table, its log (`ledger.rs`).
+    pub fn synced_ended(&self) -> Vec<(String, String, String)> {
+        let Ok(state) = fs::metadata(self.disk().join("state")) else {
+            return Vec::new();
+        };
+        let cut = Cut {
+            seed: 0,
+            short: &[],
+            shadow: self.shadow(),
+        };
+        let listing = cut.listing(&shadow_key(&state));
+        let bytes = |name: &str| {
+            listing
+                .get(name)
+                .map_or_else(Vec::new, |s| cut.bytes(&s.key))
+        };
+        ended_rows(&bytes("execd-jobs.json"), &bytes("execd-jobs.log"))
+    }
+
+    /// Every job's spool directory, by its path under the jobs directory.
+    pub fn spools(&self) -> BTreeSet<String> {
+        let jobs = self.disk().join("jobs");
+        let mut out = BTreeSet::new();
+        for server in fs::read_dir(&jobs).into_iter().flatten().flatten() {
+            for job in fs::read_dir(server.path()).into_iter().flatten().flatten() {
+                if job.path().join("log").is_dir() {
+                    out.insert(format!(
+                        "{}/{}",
+                        server.file_name().to_string_lossy(),
+                        job.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Overwrite every file of execd's state directory with what parses as nothing.
+    pub fn damage_ledger(&self) -> io::Result<()> {
+        for e in fs::read_dir(self.disk().join("state"))? {
+            let path = e?.path();
+            if path.is_file() {
+                fs::write(path, b"\0not a ledger\n")?;
+            }
+        }
+        Ok(())
     }
 
     /// Every process of this run but the director: its pid and environment.
@@ -338,12 +389,63 @@ pub fn environ(pid: u32, name: &str) -> Option<String> {
     })
 }
 
-/// Not a zombie.
+/// A thread of it still runs. The leader alone says too little: it is a zombie while the others are still
+/// exiting, and one of them may still be in a write.
 pub fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-        s.rsplit_once(')')
+    let runs = |stat: String| {
+        stat.rsplit_once(')')
             .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+    };
+    fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|threads| {
+        threads
+            .flatten()
+            .any(|t| fs::read_to_string(t.path().join("stat")).is_ok_and(runs))
     })
+}
+
+fn ended_rows(table: &[u8], log: &[u8]) -> Vec<(String, String, String)> {
+    let mut rows: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let key = |row: &Value| {
+        let text = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+        (text("scope"), text("id"))
+    };
+    let saved: Value = serde_json::from_slice(table).unwrap_or(Value::Null);
+    for row in saved["jobs"].as_array().into_iter().flatten() {
+        rows.insert(key(row), row.clone());
+    }
+    let mut lines = log.splitn(2, |b| *b == b'\n');
+    let head: Value =
+        serde_json::from_slice(lines.next().unwrap_or_default()).unwrap_or(Value::Null);
+    let mut rest = lines.next().unwrap_or_default();
+    // The log is of this table only if it names its number too: two tables of the same rows are one length.
+    if head["len"].as_u64() != Some(table.len() as u64) || head["table"] != saved["table"] {
+        rest = &[];
+    }
+    // Each record: its length and checksum, four bytes each, then its JSON.
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        let Some(body) = after.get(4..4 + len) else {
+            break;
+        };
+        rest = &after[4 + len..];
+        let Ok(Value::Object(record)) = serde_json::from_slice(body) else {
+            break;
+        };
+        for (kind, row) in record {
+            if kind.eq_ignore_ascii_case("put") {
+                rows.insert(key(&row), row);
+            } else {
+                rows.remove(&key(&row));
+            }
+        }
+    }
+    rows.into_iter()
+        .filter(|(_, row)| row["phase"] == "ended")
+        .map(|((scope, id), row)| {
+            let mark = row["mark"].as_str().unwrap_or_default().to_string();
+            (scope, id, mark)
+        })
+        .collect()
 }
 
 /// The key of a synced file or directory, as execd writes its records (`fault.rs`).

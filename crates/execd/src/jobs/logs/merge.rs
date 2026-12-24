@@ -9,9 +9,9 @@ use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
 use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
+use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
-    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
-    vanished_owes,
+    INDEX_GAP_NS, Key, given, item_time, mark_advance, merge_lt, over_budget, vanished_owes,
 };
 use logs_query::with_summary;
 use std::borrow::Cow;
@@ -56,6 +56,8 @@ pub(crate) struct Reader {
     /// Runs the cursor names that are gone and not yet told.
     pub(super) vanished: Vec<Named>,
     pub(super) srcs: Vec<Src>,
+    /// [`Src::buf`].
+    buf: super::source::Buf,
     /// Each job's next entry.
     pub(super) heap: BinaryHeap<Reverse<Ranked<usize>>>,
     pub(super) cin: Given,
@@ -72,8 +74,14 @@ pub(crate) struct Reader {
     /// When this answer began, and how long a search may read.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
+    /// [`turn::SEARCH_CAP`].
+    pub(super) cap: std::time::Duration,
     /// The mark of the cursor this answer began from.
     pub(super) asked: Key,
+    /// The log bytes this answer read, and those of them read to get back to where the runs it resumed by the
+    /// mark were ([`reread_paid`]).
+    pub(super) read: u64,
+    pub(super) again: u64,
     /// This read, among those sharing what is loaded: from its first load until it holds nothing.
     pub(super) live: Option<turn::Live>,
     /// A search's turn, while it reads.
@@ -129,6 +137,7 @@ impl Reader {
             cuts: Vec::new(),
             range_over: false,
             srcs: Vec::new(),
+            buf: Default::default(),
             heap: BinaryHeap::new(),
             mark: cin.mark.unwrap_or(ZERO),
             seen: cin.seen,
@@ -138,7 +147,10 @@ impl Reader {
             skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
+            cap: turn::SEARCH_CAP,
             asked: ZERO,
+            read: 0,
+            again: 0,
             turn: None,
             live: None,
             held_since: Instant::now(),
@@ -191,10 +203,11 @@ impl Reader {
             j.stamp_end();
             let born = j.born;
             let mut src = Src::new(cell.clone(), born, scope, name.clone(), j.run);
+            src.buf = self.buf.clone();
             src.mark = self.marks.then(|| j.mark.clone());
             src.span = self.span;
             src.page = self.page;
-            (src.over, src.timed) = (j.k.ended(), !j.times_lost);
+            src.over = j.k.ended();
             if let Some(&[_, out, err]) = self.cuts.iter().find(|c| c[0] == born) {
                 src.cut_at = [out, err];
             }
@@ -208,7 +221,6 @@ impl Reader {
                     src.resumed = [OUT, ERR].map(|s| mid_line(left.at[s], left.line[s]));
                     src.frag = left.at;
                     src.skip = left.skip;
-                    src.saw = left.seen;
                     src.exited = left.exited;
                     src.ctx.cut = left.short;
                     src.ctx.owed = left.owed.map(|n| n.min(self.want.context));
@@ -224,7 +236,7 @@ impl Reader {
                 }
                 Some(_) => {}
                 // Not named and not new: what is at or before the mark was given.
-                None if by_mark(born, self.cin.seen, !j.times_lost) => {
+                None if born <= self.cin.seen => {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
@@ -312,7 +324,7 @@ impl Reader {
         let src = &self.srcs[i];
         out.entry(&Entry {
             kind,
-            t: &times::rfc3339(key.time),
+            t: &stamp::rfc3339(key.time),
             ns: key.time,
             job: &src.job,
             run: src.run,
@@ -329,7 +341,7 @@ impl Reader {
     pub(super) fn vanished_event<A: Answer>(&mut self, out: &mut A, at: &Named) {
         out.entry(&Entry {
             kind: "gap",
-            t: &times::rfc3339(item_time(self.mark.time, at.born())),
+            t: &stamp::rfc3339(item_time(self.mark.time, at.born())),
             ns: item_time(self.mark.time, at.born()),
             job: at.job(),
             run: at.run(),
@@ -368,7 +380,7 @@ impl Reader {
         // Lines of one read share its time: the text is made once for a run of them.
         let shows = out.shows();
         if shows && (self.tbuf.0 != l.ns || self.tbuf.1.is_empty()) {
-            self.tbuf = (l.ns, times::rfc3339(l.ns));
+            self.tbuf = (l.ns, stamp::rfc3339(l.ns));
         }
         // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
         let line: Cow<'_, str> = match std::str::from_utf8(&l.text) {
@@ -439,9 +451,25 @@ impl Reader {
                     let runs = self.srcs.iter().filter(|s| s.fin.is_none() && !s.dry);
                     let runs = runs.count();
                     let piece = self.live.get_or_insert_with(turn::Live::new).piece(runs);
-                    match self.srcs[i].fill(&self.want, piece).await {
+                    let cell = self.srcs[i].cell.clone();
+                    if locked(&cell).unseen {
+                        super::super::output::catch_up(&self.ctx, &cell).await;
+                    }
+                    let src = &mut self.srcs[i];
+                    let again = src.back_by_mark();
+                    let taken = src.taken;
+                    let filled = src.fill(&self.want, piece).await;
+                    let taken = src.taken - taken;
+                    self.read += taken;
+                    if again {
+                        self.again += taken;
+                    }
+                    match filled {
                         Ok(true) => {}
-                        Ok(false) => self.srcs[i].dry = true,
+                        Ok(false) => {
+                            self.srcs[i].dry = true;
+                            fault::point(At::LogsDry, Who::Execd).await;
+                        }
                         Err(why) => {
                             self.failed = Some(why);
                             return Round::Failed;
@@ -504,8 +532,7 @@ impl Reader {
     /// The range's end has passed: wait out any batch now being written, whose bytes may be timed before it.
     pub(super) async fn settle(&self) {
         for s in &self.srcs {
-            let output = locked(&s.cell).output.clone();
-            drop(output.lock().await);
+            super::super::output::catch_up(&self.ctx, &s.cell).await;
         }
     }
 
@@ -520,7 +547,7 @@ impl Reader {
     pub(super) fn until_over(&self) -> Option<Duration> {
         (self.times[1] < u64::MAX).then(|| {
             let at = self.times[1].saturating_add(INDEX_GAP_NS);
-            Duration::from_nanos(at.saturating_sub(times::now_ns()))
+            Duration::from_nanos(at.saturating_sub(stamp::now_ns()))
         })
     }
 

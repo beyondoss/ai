@@ -163,9 +163,8 @@ async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_l
     );
 }
 
-/// An end is told only with its final offset: a job that ended while no execd ran is not said to be over
-/// until the last read of its files is done. Red under `mut_end_told_before_output` (the first read after the
-/// restart answers `ended` with no bytes).
+/// An end is told only with its final offset: a job that ended while no execd ran is never said to be over with
+/// less than all it wrote.
 #[tokio::test]
 async fn an_end_found_by_a_restart_is_told_only_with_all_its_output() {
     let state = tempfile::tempdir().unwrap();
@@ -190,16 +189,20 @@ async fn an_end_found_by_a_restart_is_told_only_with_all_its_output() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The last read is held: what a client sees meanwhile is a job that is not over.
-    let points = Points::new();
-    points.hold("tail.batch");
-    let second = Execd::start(&settings, &[points.env()]);
+    let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    points.reached("tail.batch", 1).await;
-    let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
-    assert_ne!(read["state"], json!("ended"), "{read}");
-    assert_ne!(state_of(a2, "j").await.unwrap().0, "ended");
-    points.release("tail.batch");
+    loop {
+        let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
+        if read["state"] == json!("ended") {
+            assert_eq!(
+                read["end"],
+                json!(6),
+                "an end with no bytes behind it: {read}"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // No execd saw the shell end: its status is the one its keeper left.
     assert_eq!(until(a2, "j", "ended").await, json!(4));
     let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
@@ -312,89 +315,6 @@ fn wait_for(flag: &std::path::Path) -> String {
         "while [ ! -e {} ]; do sleep 0.02; done",
         flag.to_str().unwrap()
     )
-}
-
-/// A journal append that fails half way leaves a fragment; the appends after it must not go behind it. A crash
-/// then recovers the exact bytes. Red under `mut_journal_appends_behind_fragment` (the recovery reads across the
-/// fragment and serves wrong bytes at valid offsets).
-#[tokio::test]
-async fn a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_bytes() {
-    let state = tempfile::tempdir().unwrap();
-    let ctl = tempfile::tempdir().unwrap();
-    let s = state.path().join("ledger");
-    let points = Points::new();
-    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
-    let mut first = Execd::start(&settings, &[points.env()]);
-    let a1 = SocketAddr::V4(first.addr);
-    let (two, three) = (ctl.path().join("two"), ctl.path().join("three"));
-    let script = format!(
-        "echo one; {}; echo two; {}; echo three; exec sleep 300",
-        wait_for(&two),
-        wait_for(&three)
-    );
-    start(a1, "j", &script).await;
-    assert_eq!(output_of(a1, "j", 4).await.0, b"one\n");
-    points.short_half("journal.append");
-    std::fs::write(&two, b"").unwrap();
-    assert_eq!(output_of(a1, "j", 8).await.0, b"one\ntwo\n");
-    points.clear();
-    std::fs::write(&three, b"").unwrap();
-    assert_eq!(output_of(a1, "j", 14).await.0, b"one\ntwo\nthree\n");
-    crash(&mut first);
-
-    let second = Execd::start(&settings, &[]);
-    let a2 = SocketAddr::V4(second.addr);
-    let (data, from) = output_of(a2, "j", 14).await;
-    assert_eq!(
-        (from, String::from_utf8_lossy(&data).as_ref()),
-        (0, "one\ntwo\nthree\n")
-    );
-    job(
-        a2,
-        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
-    )
-    .await;
-}
-
-/// While the journal cannot be written at all, the bytes read stay in the job's spool files: a crash then
-/// recovers them. Red under `mut_journal_punches_while_broken` (they were returned to the filesystem, and the
-/// recovery serves later bytes at the first offsets).
-#[tokio::test]
-async fn output_the_journal_could_not_take_is_still_there_after_a_crash() {
-    let state = tempfile::tempdir().unwrap();
-    let ctl = tempfile::tempdir().unwrap();
-    let s = state.path().join("ledger");
-    let points = Points::new();
-    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
-    let mut first = Execd::start(&settings, &[points.env()]);
-    let a1 = SocketAddr::V4(first.addr);
-    let go = ctl.path().join("go");
-    let script = format!(
-        "{}; awk 'BEGIN{{for(i=0;i<20000;i++) printf \"%09d\\n\", i}}'; exec sleep 300",
-        wait_for(&go)
-    );
-    start(a1, "j", &script).await;
-    points.short_half("journal.append");
-    points.fail("journal.rewrite", nix::libc::ENOSPC);
-    std::fs::write(&go, b"").unwrap();
-    let want: String = (0..20_000).map(|i| format!("{i:09}\n")).collect();
-    assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());
-    crash(&mut first);
-
-    let second = Execd::start(&settings, &[]);
-    let a2 = SocketAddr::V4(second.addr);
-    let (data, from) = output_of(a2, "j", want.len()).await;
-    assert_eq!(from, 0);
-    assert!(
-        data == want.as_bytes(),
-        "wrong bytes after the crash: {:?}",
-        String::from_utf8_lossy(&data[..40])
-    );
-    job(
-        a2,
-        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
-    )
-    .await;
 }
 
 /// S1: a job's output is a file it inherits, not a pipe execd reads. Red under `mut_job_output_pipe`
@@ -511,6 +431,69 @@ fn term(execd: &mut Execd, patience: Duration) -> Duration {
     let t = Instant::now();
     signal_term(execd);
     exited(execd, t, patience)
+}
+
+fn signal_hup(execd: &Execd) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+}
+
+/// A removal that runs into a graceful stop is done or never begun: the next execd never has the job with its
+/// files gone. Both orders: under way when the stop looks, and begun after the stop's last save.
+#[tokio::test]
+async fn a_removal_is_never_halved_by_a_sighup() {
+    for late in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let s = state.path().join("ledger");
+        let settings = [
+            ("EXECD_STATE_DIR", s.to_str().unwrap()),
+            ("EXECD_WORKER_THREADS", "4"),
+        ];
+        let points = Points::new();
+        let mut first = Execd::start(&settings, &[points.env()]);
+        let a1 = SocketAddr::V4(first.addr);
+        start(a1, "gone", "echo hi").await;
+        until(a1, "gone", "ended").await;
+        saved(&s, "gone", 0).await;
+        points.hold("remove.save");
+        points.hold("stop.saved");
+        if late {
+            points.hold("remove.take");
+        }
+        let body =
+            json!({ "command": "true", "job": { "op": "remove", "scope": "s", "ids": ["gone"] } });
+        let asked = tokio::spawn(async move { try_post(a1, &[], &body).await });
+        let held = if late { "remove.take" } else { "remove.save" };
+        points.reached(held, 1).await;
+        // A stop waits for a client that is still there, so this one leaves: the removal goes on without it.
+        asked.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal_hup(&first);
+        if late {
+            points.reached("stop.saved", 1).await;
+            points.release("remove.take");
+        }
+        // Long enough for the files to go, where the removal is let run.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !late {
+            points.release("remove.save");
+        }
+        points.release("stop.saved");
+        first.child.wait().unwrap();
+
+        let second = Execd::start(&settings, &[]);
+        let a2 = SocketAddr::V4(second.addr);
+        let listed = state_of(a2, "gone").await;
+        if late {
+            assert!(listed.is_some(), "the removal began after the last save");
+            read_until(a2, "gone", "hi").await;
+        } else {
+            assert_eq!(listed, None, "the removal under way was not finished");
+        }
+    }
 }
 
 fn signal_term(execd: &Execd) {
@@ -656,9 +639,8 @@ async fn a_stops_jobs_and_their_output_are_read_after_it() {
     assert_eq!((run("b"), run("d")), (json!(1), json!(2)));
 }
 
-/// S6, the output still unread when the next execd answers: a stopped job's row says `exited` with the status
-/// its shell left, or with the lost one where none was left, never `running`; it says `ended` once the output is
-/// read, and every line is there.
+/// S6: a job a stop ended is never listed running by the next execd, with the status it left or without one: its
+/// first answer has the code, which does not change after, and its lines are read.
 #[tokio::test]
 async fn a_stopped_job_is_not_running_while_its_output_is_read() {
     for status_left in [true, false] {
@@ -668,21 +650,20 @@ async fn a_stopped_job_is_not_running_while_its_output_is_read() {
         let settings = [
             ("EXECD_STATE_DIR", s.to_str().unwrap()),
             ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
-            // A held point holds its thread.
-            ("EXECD_WORKER_THREADS", "8"),
         ];
-        let points = Points::new();
-        let mut first = Execd::start(&settings, &[points.env()]);
+        let mut first = Execd::start(&settings, &[]);
         let a1 = SocketAddr::V4(first.addr);
-        // Nothing is taken from the jobs' files, by this execd or the next, until the point is let go.
-        points.hold("tail.batch");
         for i in 0..2 {
             let script = "echo 1; echo 2; exec sleep 300";
             start_named(a1, &format!("j{i}"), &format!("n{i}"), script, false).await;
         }
-        points
-            .until("both tails to be held", |p| p.held("tail.batch") == 2)
-            .await;
+        for name in ["n0", "n1"] {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while lines(&logs(a1).await, name) != ["1", "2"] {
+                assert!(Instant::now() < deadline, "{name} never printed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         term(&mut first, Duration::from_secs(10));
         if !status_left {
             let mut gone = 0;
@@ -695,20 +676,21 @@ async fn a_stopped_job_is_not_running_while_its_output_is_read() {
             }
             assert_eq!(gone, 2, "the statuses the jobs left");
         }
-        let second = Execd::start(&settings, &[points.env()]);
+        let second = Execd::start(&settings, &[]);
         let a2 = SocketAddr::V4(second.addr);
-        let code = if status_left { 143 } else { -1 };
+        // Without the status file, the job has what the stop saved in its row, or the lost status.
+        let may: &[i64] = if status_left { &[143] } else { &[143, -1] };
+        let mut first_said = Vec::new();
         for i in 0..2 {
-            let row = state_of(a2, &format!("j{i}")).await.unwrap();
-            assert_eq!(
-                row,
-                ("exited".into(), json!(code)),
-                "status left: {status_left}"
-            );
+            let (now, code) = state_of(a2, &format!("j{i}")).await.unwrap();
+            assert_ne!(now, "running", "status left: {status_left}");
+            let known = code.as_i64().is_some_and(|c| may.contains(&c));
+            assert!(known, "status left: {status_left}, {code}");
+            first_said.push((format!("j{i}"), code));
         }
-        points.release("tail.batch");
         for row in all_ended(a2).await {
-            assert_eq!(row["code"], code, "{row}");
+            let said = first_said.iter().find(|(id, _)| row["id"] == id.as_str());
+            assert_eq!(Some(&row["code"]), said.map(|(_, c)| c), "{row}");
         }
         let entries = logs(a2).await;
         for name in ["n0", "n1"] {
@@ -742,9 +724,15 @@ async fn a_stop_on_a_slow_disk_ends_in_time_and_loses_no_job() {
     let a2 = SocketAddr::V4(second.addr);
     let rows = all_ended(a2).await;
     assert_eq!(rows.len(), N, "{rows:?}");
-    let entries = logs(a2).await;
+    // Job by job: a tail is capped at 1 MiB, and 64 jobs print more than that where they are slow to start.
     for i in 0..N {
-        let got = lines(&entries, &format!("n{i}"));
+        let path = format!("/v1/logs?scope=s&job=n{i}&tail=10000");
+        let one = Rest::new(a2, None)
+            .call("GET", &path, &[], b"")
+            .await
+            .json();
+        assert!(one["before"].is_null(), "n{i}: not all of it in one answer");
+        let got = lines(one["entries"].as_array().unwrap(), &format!("n{i}"));
         let want: Vec<String> = (1..=got.len()).map(|n| n.to_string()).collect();
         assert!(!got.is_empty() && got == want, "n{i}: {got:?}");
     }
@@ -1160,6 +1148,42 @@ async fn a_job_saved_running_by_another_boot_ends_lost_and_its_group_is_left_alo
         .unwrap();
 }
 
+/// R6 after a machine crash: the status a keeper left while no execd ran is not synced, and another boot does not
+/// believe it. The job is lost (`-1`), not ended with a status over output that may be gone.
+#[tokio::test]
+async fn a_status_left_in_another_boot_is_not_the_jobs() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
+    let a1 = SocketAddr::V4(first.addr);
+    let pgid = start(a1, "gone", "sleep 1; exit 3").await;
+    saved_running(&s, "gone").await;
+    crash(&mut first);
+    until_group_gone(pgid).await;
+
+    let other = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
+    let a2 = SocketAddr::V4(other.addr);
+    assert_eq!(
+        state_of(a2, "gone").await.unwrap(),
+        ("ended".to_string(), json!(-1))
+    );
+}
+
+/// The job's group has no process left: its keeper has collected the shell and left its status.
+async fn until_group_gone(pgid: impl std::fmt::Display) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(Instant::now() < deadline, "group {pgid} never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A job lost at a memory-loss wake (saved running by another boot, ended `-1`) keeps its output: the lines it wrote
 /// before the sleep are read after it. Red on main (the spool of a restored job was swept) and under
 /// `mut_lost_job_drops_output`.
@@ -1459,133 +1483,6 @@ async fn a_restart_on_a_full_disk_keeps_every_line_of_kept_output() {
     std::fs::remove_file(fill).unwrap();
 }
 
-/// The journal of the job whose mark is `mark`, under the jobs directory.
-fn journal_of(jobs: &std::path::Path, mark: &str) -> std::path::PathBuf {
-    std::fs::read_dir(jobs)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path().join(mark).join("journal"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("no journal for {mark} under {jobs:?}"))
-}
-
-/// A restart that finds no journal reads again what the files hold, after one gap: no offset goes back, an old
-/// cursor is told the gap and skips no line. So again after a second such restart, and a good restart between
-/// them changes nothing. Red under `mut_cold_restart_at_zero` and `mut_cold_restart_forgets_skew`.
-#[tokio::test]
-async fn a_missing_journal_is_one_gap_and_no_offset_goes_back() {
-    let root = tempfile::tempdir().unwrap();
-    let ledger = root.path().join("ledger");
-    let jobs = root.path().join("jobs");
-    std::fs::create_dir(&jobs).unwrap();
-    let settings = [
-        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
-        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
-    ];
-    let mut execd = Execd::start(&settings, &[]);
-    let a = SocketAddr::V4(execd.addr);
-    let body = json!({
-        "command": "sh", "args": ["-c", "echo one; sleep 0.1; echo two >&2; sleep 0.1; echo three; exec sleep 300"],
-        "job": { "op": "start", "scope": "s", "id": "j", "hold": false },
-    });
-    let started = post(a, &[], &body).await;
-    let mark = started.json()["mark"].as_str().unwrap().to_string();
-    let (data, from) = output_of(a, "j", 14).await;
-    let mut end = from + data.len() as u64;
-    let (lines, gaps, mut cursor) = log_of(a, None).await;
-    assert_eq!((lines.join(" "), gaps), ("one two three".to_string(), 0));
-
-    for _ in 0..2 {
-        crash(&mut execd);
-        std::fs::remove_file(journal_of(&jobs, &mark)).unwrap();
-        execd = Execd::start(&settings, &[]);
-        let a = SocketAddr::V4(execd.addr);
-        let (data, from) = output_of(a, "j", 14).await;
-        assert!(from > end, "offset went back: {from} <= {end}");
-        let (lines, gaps, next) = log_of(a, Some(&cursor)).await;
-        assert_eq!(gaps, 1, "an old cursor is told: {lines:?}");
-        for l in ["one", "two", "three"] {
-            assert!(lines.iter().any(|x| x == l), "{l} skipped: {lines:?}");
-        }
-        let (lines, gaps, _) = log_of(a, None).await;
-        assert_eq!((lines.len(), gaps), (3, 1), "{lines:?}");
-
-        // A restart that has its journal keeps all of it.
-        crash(&mut execd);
-        execd = Execd::start(&settings, &[]);
-        let a = SocketAddr::V4(execd.addr);
-        assert_eq!(output_of(a, "j", 14).await, (data.clone(), from));
-        let (lines, gaps, _) = log_of(a, None).await;
-        assert_eq!((lines.len(), gaps), (3, 1), "{lines:?}");
-        (end, cursor) = (from + data.len() as u64, next);
-    }
-    job(
-        SocketAddr::V4(execd.addr),
-        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
-    )
-    .await;
-}
-
-/// A crash between a chunk's write and the journal's record of it loses nothing: the chunk is cut, the journal
-/// rebuilds what it holds of it and the files give the rest again, so every line is there once, on its own
-/// stream, with no gap. Red under `mut_chunks_past_journal_kept` (the whole ring is dropped).
-#[tokio::test]
-async fn a_crash_between_a_chunk_and_its_journal_record_loses_nothing() {
-    let state = tempfile::tempdir().unwrap();
-    let ledger = state.path().join("ledger");
-    let go = state.path().join("go");
-    let points = Points::new();
-    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
-    let mut first = Execd::start(&settings, &[points.env()]);
-    let a1 = SocketAddr::V4(first.addr);
-    // Several chunks first, so that most of the output is no longer in the spool files; then more than a chunk,
-    // every tenth line on stderr.
-    let script = format!(
-        "awk 'BEGIN{{for(i=1;i<=20000;i++) printf \"out-%07d\\n\", i}}'; {}; \
-         awk 'BEGIN{{for(i=20001;i<=30000;i++) if (i%10) printf \"out-%07d\\n\", i; \
-         else printf \"err-%07d\\n\", i | \"cat >&2\"}}'; exec sleep 300",
-        wait_for(&go)
-    );
-    start(a1, "j", &script).await;
-    output_of(a1, "j", 20_000 * 12).await;
-    points.hold("ring.chunk.written");
-    std::fs::write(&go, b"").unwrap();
-    points.reached("ring.chunk.written", 1).await;
-    points.die("journal.before_record");
-    points.release("ring.chunk.written");
-    support::points::assert_died(first.child.wait().unwrap());
-
-    let second = Execd::start(&settings, &[]);
-    let a2 = SocketAddr::V4(second.addr);
-    let (data, from) = output_of(a2, "j", 30_000 * 12).await;
-    assert_eq!((from, data.len()), (0, 30_000 * 12), "{}", second.log());
-    let (lines, gaps, _) = log_of(a2, None).await;
-    assert_eq!((lines.len(), gaps), (30_000, 0), "{}", second.log());
-    // Each stream's lines, in order, once; `read` says which bytes were stderr's.
-    let (_, ranges) = read_all(a2, "j").await;
-    let (mut out, mut err, mut at) = (Vec::new(), Vec::new(), 0);
-    for (start, len) in ranges {
-        let (start, end) = (start as usize, (start + len) as usize);
-        out.extend_from_slice(&data[at..start]);
-        err.extend_from_slice(&data[start..end]);
-        at = end;
-    }
-    out.extend_from_slice(&data[at..]);
-    let want = |tag: &str, on_err: bool| -> String {
-        (1..=30_000)
-            .filter(|i| on_err == (*i > 20_000 && i % 10 == 0))
-            .map(|i| format!("{tag}-{i:07}\n"))
-            .collect()
-    };
-    assert!(out == want("out", false).as_bytes(), "stdout changed");
-    assert!(err == want("err", true).as_bytes(), "stderr changed");
-    job(
-        a2,
-        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
-    )
-    .await;
-}
-
 /// The pid of the output keeper `execd` started: the one whose errors go to its log.
 fn keeper_of(execd: &Execd) -> String {
     let log = execd.dir.path().join("execd.log");
@@ -1621,89 +1518,52 @@ async fn read_at(addr: SocketAddr, id: &str, offset: u64) -> (u64, Vec<u8>, u64)
     )
 }
 
-/// A power cut can keep the punch of a spool file and lose the journal appends that allowed it: the punch is
-/// metadata and the appends are data nothing synced. What the next execd would read is then a hole. It is a gap,
-/// never zeros, and no offset moves. The disk state is made by hand: the journal loses what was appended to it.
+/// An end once told never moves. A job lost with its keeper while no execd ran has its loss said by the
+/// restart that finds it, and said the same by every one after: a client that read up to the loss goes on from
+/// its place each time.
 #[tokio::test]
-async fn a_punch_that_outlived_the_journal_is_a_gap_and_never_zeros() {
-    let root = tempfile::tempdir().unwrap();
-    let ledger = root.path().join("ledger");
-    let jobs = root.path().join("jobs");
-    std::fs::create_dir(&jobs).unwrap();
-    let settings = [
-        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
-        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
-    ];
-    let mut first = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
-    let a = SocketAddr::V4(first.addr);
-    let (go_out, go_more) = (root.path().join("out"), root.path().join("more"));
-    // Stderr first, so that stdout's offsets in its file and in the output differ. The second write ends the
-    // output on a chunk boundary, where the journal is rewritten with no pieces; the third is only appended.
-    let script = format!(
-        "printf '%1000s' '' | tr ' ' e >&2; {}; head -c 195608 /dev/zero | tr '\\0' a; {}; \
-         head -c 2000 /dev/zero | tr '\\0' b; exec sleep 300",
-        wait_for(&go_out),
-        wait_for(&go_more),
-    );
-    let body = json!({
-        "command": "sh", "args": ["-c", script],
-        "job": { "op": "start", "scope": "s", "id": "j", "hold": false },
-    });
-    let started = post(a, &[], &body).await.json();
-    let (mark, pgid) = (
-        started["mark"].as_str().unwrap().to_string(),
-        started["started"].as_i64().unwrap(),
-    );
-    output_of(a, "j", 1000).await;
-    std::fs::write(&go_out, "").unwrap();
-    output_of(a, "j", 196_608).await;
-    let journal = journal_of(&jobs, &mark);
-    let durable = std::fs::metadata(&journal).unwrap().len();
-    std::fs::write(&go_more, "").unwrap();
-    output_of(a, "j", 198_608).await;
-    let spool = std::fs::File::open(journal.with_file_name("out")).unwrap();
+async fn a_loss_found_by_a_restart_is_the_same_at_every_one_after() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "printf 0123456789; exec sleep 300").await;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while nix::unistd::lseek(&spool, 0, nix::unistd::Whence::SeekData).unwrap() < 196_608 {
-        assert!(Instant::now() < deadline, "the spool was never punched");
+    while read_at(a, "j", 0).await.1.len() < 10 {
+        assert!(Instant::now() < deadline, "nothing was printed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    saved_running(&ledger, "j").await;
-    let keeper = keeper_of(&first);
-    crash(&mut first);
-    let killed = std::process::Command::new("kill")
-        .args(["-KILL", "--", &keeper, &format!("-{pgid}")])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&journal)
-        .unwrap()
-        .set_len(durable)
-        .unwrap();
-
-    let kept = [vec![b'e'; 1000], vec![b'a'; 195_608]].concat();
-    let mut execd = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
-    // And again, from what that start saved.
-    for _ in 0..2 {
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    for restart in 1..=2 {
+        let mut execd = Execd::start(&settings, &[]);
         let a = SocketAddr::V4(execd.addr);
         until(a, "j", "ended").await;
-        let (from, data, end) = read_at(a, "j", 0).await;
-        assert!(!data.contains(&0), "zeros served\n{}", execd.log());
-        assert!(data == kept, "{} bytes", data.len());
-        assert_eq!((from, end), (0, 198_608));
-        assert_eq!(read_at(a, "j", 196_608).await, (198_608, vec![], 198_608));
-        let (_, gaps, _) = log_of(a, None).await;
-        assert_eq!(gaps, 1);
+        // The loss is of unknown size: one byte past the last the log holds.
+        for _ in 0..3 {
+            let (from, data, end) = read_at(a, "j", 0).await;
+            assert_eq!(
+                (from, data.as_slice(), end),
+                (0, &b"0123456789"[..], 11),
+                "restart {restart}"
+            );
+            let (from, data, end) = read_at(a, "j", 10).await;
+            assert_eq!((from, data.len(), end), (11, 0, 11), "restart {restart}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         crash(&mut execd);
-        execd = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
     }
 }
 
-/// A restart that cannot open a job's kept output for writing still has it: every byte at its offset, no gap. It
-/// started the output over, which deleted what the chunks held.
+/// A log a restart cannot look at is not an empty one: its reads are refused and nothing is deleted, and once it
+/// can be looked at every kept byte comes back at its offset. So for a job that ended and for one that runs.
 #[tokio::test]
-async fn a_restart_that_cannot_open_the_chunks_for_writing_keeps_them() {
+async fn a_restart_that_cannot_read_a_log_keeps_it_and_refuses_the_reads() {
     let state = tempfile::tempdir().unwrap();
     let ledger = state.path().join("ledger");
     let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
@@ -1712,15 +1572,157 @@ async fn a_restart_that_cannot_open_the_chunks_for_writing_keeps_them() {
     start(a1, "j", "seq 1 60000").await;
     until(a1, "j", "ended").await;
     saved(&ledger, "j", 0).await;
+    start(a1, "r", "echo running; exec sleep 300").await;
     let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
     assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());
+    assert!(output_of(a1, "r", 8).await.0 == b"running\n");
     crash(&mut first);
 
     let points = Points::new();
-    points.fail("ring.create", nix::libc::EIO);
+    points.fail("log.list", nix::libc::EIO);
     let second = Execd::start(&settings, &[points.env()]);
     let a2 = SocketAddr::V4(second.addr);
+    for id in ["j", "r"] {
+        let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": id, "offset": 0, "max": 100 } });
+        let refused = post(a2, &[], &body).await;
+        assert_eq!(refused.status, 500, "{id}: {}", second.log());
+    }
+    points.pass_new("log.list");
     let (from, data, end) = read_at(a2, "j", 0).await;
     assert_eq!((from, end), (0, want.len() as u64), "{}", second.log());
     assert!(data == want.as_bytes(), "kept output changed");
+    assert!(output_of(a2, "r", 8).await.0 == b"running\n");
+}
+
+/// A power cut after which the newest segment has a name and no data, and the one below it is missing: the job
+/// ends, its kept output is read, and what is gone is told as a loss of unknown size.
+#[tokio::test]
+async fn a_power_cut_that_took_the_newest_segments_ends_the_job_with_a_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let jobs = root.path().join("jobs");
+    std::fs::create_dir(&jobs).unwrap();
+    let settings = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "head -c 700000 /dev/zero; exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_at(a, "j", 0).await.2 < 700_000 {
+        assert!(Instant::now() < deadline, "nothing was printed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    let log = std::fs::read_dir(&jobs)
+        .unwrap()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .map(|d| d.path().join("log"))
+        .find(|p| p.is_dir())
+        .expect("the log");
+    let mut segments: Vec<_> = std::fs::read_dir(&log)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    segments.sort();
+    let [first, second, third] = &segments[..] else {
+        panic!("{segments:?}");
+    };
+    let header = std::fs::read(second).unwrap();
+    let kept = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(third)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    std::fs::remove_file(second).unwrap();
+    assert!(first.is_file());
+
+    let execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let (from, data, end) = read_at(a, "j", 0).await;
+    assert_eq!((from, data.len() as u64, end), (0, kept, kept + 1));
+    assert_eq!(
+        read_at(a, "j", kept).await,
+        (kept + 1, Vec::new(), kept + 1)
+    );
+}
+
+/// The end of a job comes from its keeper's word, never from a look that failed: a job that ends while its log
+/// cannot be listed is told with the end it has, or refused, never `done` with less, and once the log can be
+/// read every byte comes. With a ledger (the keeper's verdict is a name in the spool) and without (its answer).
+#[tokio::test]
+async fn a_job_that_ends_while_its_log_cannot_be_read_loses_nothing() {
+    let want = b"0123456789012345678901234567890123456789";
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    for settings in [vec![], vec![("EXECD_STATE_DIR", ledger.to_str().unwrap())]] {
+        let points = Points::new();
+        points.fail("log.list", nix::libc::EIO);
+        let execd = Execd::start(&settings, &[points.env()]);
+        let a = SocketAddr::V4(execd.addr);
+        start(a, "j", "printf 0123456789012345678901234567890123456789").await;
+        until(a, "j", "ended").await;
+        let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } });
+        let refused = post(a, &[], &body).await;
+        assert_eq!(refused.status, 500, "{}", execd.log());
+        points.clear();
+        let (from, data, end) = read_at(a, "j", 0).await;
+        assert_eq!(
+            (from, data.as_slice(), end),
+            (0, &want[..], 40),
+            "{}",
+            execd.log()
+        );
+    }
+}
+
+/// With no verdict (the keeper died) and a log that cannot be read, the end is not made up: the job is over, its
+/// reads are refused, its row saves no end, and the next start that can read the log settles it.
+#[tokio::test]
+async fn a_lost_job_whose_log_cannot_be_read_is_settled_by_a_start_that_can() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "printf 0123456789; exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_at(a, "j", 0).await.1.len() < 10 {
+        assert!(Instant::now() < deadline, "nothing was printed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    let points = Points::new();
+    points.fail("log.list", nix::libc::EIO);
+    let mut execd = Execd::start(&settings, &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } });
+    assert_eq!(post(a, &[], &body).await.status, 500, "{}", execd.log());
+    crash(&mut execd);
+    let execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let (from, data, end) = read_at(a, "j", 0).await;
+    assert_eq!(
+        (from, data.as_slice(), end),
+        (0, &b"0123456789"[..], 11),
+        "{}",
+        execd.log()
+    );
 }
