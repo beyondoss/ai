@@ -12,7 +12,7 @@ use super::source::Bound;
 use super::source::{CHUNK, Src, bounds, line_key, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
-    AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
+    AnswerEnd, GAP, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
     older_page, page_ceil, page_holds, search_stops, tail_holds, tail_reads, tail_start,
 };
 use std::cmp::Reverse;

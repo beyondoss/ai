@@ -1379,7 +1379,7 @@ async fn a_loss_at_a_runs_end_is_told_by_the_pages_back() {
         let head = counted("lost", 20, false);
         let script = format!("{head}; {}; echo 0123456789abcde", until(&go));
         start_in(a, "s", "lost", &script).await;
-        written(a, "lost", 171).await;
+        written(a, "lost", 151).await;
         if other > 0 {
             start_in(a, "s", "other", &counted("other", other, false)).await;
             ended(a, "s", &["other"]).await;
