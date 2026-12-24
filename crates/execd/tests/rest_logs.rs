@@ -1241,3 +1241,67 @@ async fn every_entry_and_frame_is_as_the_document_says() {
         }
     }
 }
+
+/// A job whose log cannot be looked at when it ends still has every line once the disk answers again: a tail,
+/// the pages back from it and a read from the start. Its newest line was written while every look failed, so the
+/// time it is told apart from another job's by is one no look took in.
+#[tokio::test]
+async fn lines_written_while_the_log_could_not_be_read_are_in_every_read_after() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(a, None);
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let script = format!(
+        "echo a-old; while [ ! -e {} ]; do sleep 0.01; done; echo a-late",
+        go.display()
+    );
+    start_in(a, "s", "a", &script).await;
+    let old = get(&rest, "scope=s&tail=1&follow_ms=20000").await;
+    assert_eq!(texts(&old), ["a-old"]);
+    // Two lines: a tail of one looks for one more, to say whether there is anything older.
+    start_in(a, "s", "b", "echo b-1; echo b-2").await;
+    ended(a, "s", &["b"]).await;
+
+    for point in ["log.open", "log.nowait"] {
+        points.fail(point, nix::libc::EIO);
+    }
+    std::fs::write(&go, "").unwrap();
+    ended(a, "s", &["a"]).await;
+    // The end's looks go on for a while, then give up.
+    let looks = || points.count("log.open") + points.count("log.nowait");
+    let (mut seen, mut since) = (looks(), Instant::now());
+    while since.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if looks() != seen {
+            (seen, since) = (looks(), Instant::now());
+        }
+    }
+    points.clear();
+
+    let newest = get(&rest, "scope=s&tail=1").await;
+    assert_eq!(texts(&newest), ["a-late"], "{newest}");
+    let mut doc = newest;
+    for line in ["b-2", "b-1", "a-old"] {
+        let before = doc["before"].as_str().expect("older lines");
+        doc = get(&rest, &format!("scope=s&tail=1&before={before}")).await;
+        assert_eq!(texts(&doc), [line], "{doc}");
+    }
+    assert_eq!(
+        texts(&get(&rest, "scope=s&tail=2").await),
+        ["b-2", "a-late"]
+    );
+    assert_eq!(
+        texts(&get(&rest, "scope=s").await),
+        ["a-old", "b-1", "b-2", "a-late"]
+    );
+}
+
+/// The text of a document's lines.
+fn texts(doc: &Value) -> Vec<String> {
+    lines_of(doc)
+        .iter()
+        .map(|l| l["line"].as_str().unwrap().to_string())
+        .collect()
+}

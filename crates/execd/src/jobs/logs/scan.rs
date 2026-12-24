@@ -461,16 +461,25 @@ impl Reader {
         // Per job: how far down it was scanned, the next step's depth, and each stream's last whole line.
         let mut at: Vec<(u64, u64, [Option<u64>; 2])> = Vec::with_capacity(self.srcs.len());
         for (i, src) in self.srcs.iter_mut().enumerate() {
-            let (base, end, sealed, last_ns, output) = {
+            let (base, end, sealed, unseen, last_ns, output) = {
                 let j = locked(&src.cell);
                 let output = j.output.clone();
                 src.over = j.k.ended();
-                (bounds(&j).0, bounds(&j).1, src.over, j.last_ns, output)
+                (
+                    bounds(&j).0,
+                    bounds(&j).1,
+                    src.over,
+                    j.unseen,
+                    j.last_ns,
+                    output,
+                )
             };
             (src.until, src.last_ns) = (end, last_ns);
             ends.push((end, sealed));
             let mut bound = Key {
-                time: if sealed {
+                // A log not looked at since a look failed says nothing of how new its last line is: it is read
+                // first, and says what it holds or why it cannot.
+                time: if sealed && !unseen {
                     item_time(last_ns, src.born)
                 } else {
                     u64::MAX

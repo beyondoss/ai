@@ -1139,7 +1139,11 @@ fn tell_loss(j: &mut Job, stated: Option<u64>, log_end: u64) {
 /// Publish where an ended job's output ends. **The end comes from the keeper's word, never from a look that
 /// failed**: its verdict says it, and only with none (the keeper died) is it what the log shows. `log_end`:
 /// `None` when the log could not be looked at; `unheard`: a loss no verdict says (the keeper ended holding
-/// bytes, or the newest segments say nothing). `false`: the end is not known yet, and nothing is made up.
+/// bytes, or the newest segments say nothing). `false`: the job's output is not known yet ([`Job::unseen`]).
+///
+/// That is so of every look that failed, a verdict or not: the end is only one of what a look publishes, and the
+/// last line's time ([`Job::last_ns`]) is what a tail goes by. Kept from before the failure it would leave the
+/// job's newest lines out of one for good, with no gap to say so.
 pub(crate) fn settle_end(
     j: &mut Job,
     verdict: Option<Verdict>,
@@ -1159,9 +1163,9 @@ pub(crate) fn settle_end(
         }
         (None, Some(log_end)) if unheard => tell_loss(j, None, log_end),
         (None, Some(log_end)) => j.out_end = j.out_end.max(log_end),
-        (None, None) => return false,
+        (None, None) => {}
     }
-    true
+    log_end.is_some()
 }
 
 /// The job's processes are gone and its keeper has answered: publish where its output ends, once and for good.

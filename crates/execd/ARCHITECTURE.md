@@ -1219,7 +1219,9 @@ output was lost, where the verdict's name says it ended (`lost.<16 hex>`), or on
 loss of unknown size). Never a clean end over a loss. An end is moved by a loss once, from the log's end
 (`output::tell_loss`), and is saved in the job's row as soon as it is final, before the row says ended, so an end once told
 never moves. A log that cannot be read at a job's end is tried `READ_TRIES` times (`execd_jobs::tail`, TR4 and TR5) and
-then declared lost; its files are kept.
+then declared lost; its files are kept. Where the verdict gives the end and every look failed, the output is still not
+known (`Job::unseen`): a look publishes the last line's time too, a tail goes by it, and one kept from before the
+failure would leave the newest lines out with no gap. The next reader looks again, and a tail reads such a job first.
 
 **The limit.** A keeper is told what its job may keep when it takes it, and again each time the running jobs' level moves
 it (`jobs::shrink`), a terminal's keeper and one from a previous execd included; a start waits until they have read it.
