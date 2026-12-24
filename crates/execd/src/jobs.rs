@@ -2648,6 +2648,10 @@ pub(crate) async fn patch_job(
         return Patched::NoJob;
     };
     let kept = patch.keep.is_some();
+    if answer {
+        // The row says where the output is as it is asked.
+        output::fresh(ctx, [cell.clone()]).await;
+    }
     // The patched job's own row, made under the lock that patched it (never a lookup of the id after).
     let row = {
         let mut j = locked(&cell);
@@ -5040,6 +5044,7 @@ async fn follow(
     // Bytes read and not yet framed: a window on disk costs a thread, so one read serves up to
     // [`READ_AHEAD`] of them.
     let mut ahead = output::Window::default();
+    let mut watched = None;
     // Where the last read stopped, so that the next one lists nothing.
     let mut place = None;
     loop {
@@ -5193,8 +5198,9 @@ async fn follow(
                 return Ok(StreamEnd::Finished);
             }
             Next::Wait => {
-                if let Some(cell) = bound(ctx, key, attached) {
-                    output::awaited([&cell]);
+                // From the first wait on: the job's follower looks at every write while this stream lasts.
+                if watched.is_none() {
+                    watched = bound(ctx, key, attached).and_then(|cell| output::watched(&cell));
                 }
                 tokio::select! {
                     _ = changed.changed() => {}

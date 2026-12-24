@@ -129,18 +129,27 @@ impl Hub {
 
     /// Wake `wake` whenever `path` is written or, for a directory, a file in it is made, written or deleted.
     pub(crate) fn watch(&self, path: &Path, wake: &Arc<Wake>) -> io::Result<WatchDescriptor> {
-        let wd = self
-            .inner
+        let wd = self.add(path, true)?;
+        locked(&self.inner.wakes).insert(wd, wake.clone());
+        Ok(wd)
+    }
+
+    /// Whether writes under `path`, which [`Hub::watch`] already watches, wake too. Without them only a file
+    /// made or deleted does, and a write makes no event at all: nothing runs for it, here or in the writer.
+    pub(crate) fn writes(&self, path: &Path, on: bool) -> io::Result<()> {
+        // A watch of what is watched replaces its events and keeps its descriptor.
+        self.add(path, on).map(drop)
+    }
+
+    fn add(&self, path: &Path, writes: bool) -> io::Result<WatchDescriptor> {
+        let mut events = AddWatchFlags::IN_CREATE | AddWatchFlags::IN_DELETE;
+        events.set(AddWatchFlags::IN_MODIFY, writes);
+        self.inner
             .fd
             .get_ref()
             .0
-            .add_watch(
-                path,
-                AddWatchFlags::IN_MODIFY | AddWatchFlags::IN_CREATE | AddWatchFlags::IN_DELETE,
-            )
-            .map_err(io::Error::from)?;
-        locked(&self.inner.wakes).insert(wd, wake.clone());
-        Ok(wd)
+            .add_watch(path, events)
+            .map_err(io::Error::from)
     }
 
     pub(crate) fn unwatch(&self, wd: WatchDescriptor) {

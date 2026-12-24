@@ -468,11 +468,18 @@ async fn a_reader_that_starts_to_wait_ends_the_followers_rest() {
     let a = SocketAddr::V4(execd.addr);
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
+    let first_go = dir.path().join("first");
+    // `early` wakes the follower, which then rests.
     let script = format!(
-        "while [ ! -e {} ]; do sleep 0.02; done; echo now; exec sleep 300",
+        "while [ ! -e {} ]; do sleep 0.02; done; echo early; \
+         while [ ! -e {} ]; do sleep 0.02; done; echo now; exec sleep 300",
+        first_go.display(),
         go.display()
     );
     job(a, "quiet", &script).await;
+    std::fs::write(&first_go, "").unwrap();
+    until_end(a, "quiet", 6).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let rest = Rest::new(a, None);
     let first = rest
         .call("GET", "/v1/logs?scope=s&job=quiet", &[], b"")
@@ -494,6 +501,132 @@ async fn a_reader_that_starts_to_wait_ends_the_followers_rest() {
         "after {:?}: {answer}",
         asked.elapsed()
     );
+}
+
+/// Wait until `name`'s output, as `list` says it, ends at `end`.
+async fn until_end(a: SocketAddr, name: &str, end: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !rows(a)
+        .await
+        .iter()
+        .any(|j| j["id"] == name && j["outputEnd"].as_u64() == Some(end))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{name}'s output never ended at {end}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn made(file: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} was never made",
+            file.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// What a resting follower did not hear is looked at when its rest ends: a line written after an attach read the
+/// job and before it began to wait is sent to it.
+#[tokio::test]
+async fn a_line_written_while_a_follower_rests_reaches_the_attach_that_ends_the_rest() {
+    let points = Points::new();
+    points.set("follow.rest", 100);
+    points.hold("attach.decided");
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let script = format!(
+        "while [ ! -e {d}/go0 ]; do sleep 0.02; done; echo z; \\
+         while [ ! -e {d}/go1 ]; do sleep 0.02; done; echo a; \\
+         while [ ! -e {d}/go2 ]; do sleep 0.02; done; echo b; touch {d}/done; exec sleep 300"
+    );
+    job(a, "two", &script).await;
+    // The first line makes the log's segment, with more than one event; short rests let the follower hear the
+    // last of them and wait again. The second line is one write, so nothing is left to wake it after its rest.
+    std::fs::write(dir.path().join("go0"), "").unwrap();
+    until_end(a, "two", 2).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    points.set("follow.rest", 60_000);
+    std::fs::write(dir.path().join("go1"), "").unwrap();
+    until_end(a, "two", 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let attach = tokio::spawn(async move {
+        let body = json!({ "command": "true", "stream": true,
+            "job": { "op": "attach", "scope": "s", "id": "two", "offset": 0 } })
+        .to_string();
+        let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
+        let head = format!(
+            "POST /exec HTTP/1.1\r\nhost: execd\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        sock.write_all((head + &body).as_bytes()).await.unwrap();
+        let mut got = String::new();
+        let mut buf = [0; 4096];
+        // `b\n` in base64.
+        while !got.contains("Ygo=") {
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap();
+            assert!(n > 0, "the stream ended: {got}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    points.reached("attach.decided", 1).await;
+    std::fs::write(dir.path().join("go2"), "").unwrap();
+    made(&dir.path().join("done")).await;
+    points.release("attach.decided");
+    in_time("the second line", attach).await.unwrap();
+}
+
+/// A reader that waits for one job wakes no other job's follower, and a reader that asks about a job which wrote
+/// many segments unheard reads only the last of them for where its output ends.
+#[tokio::test]
+async fn output_nobody_waits_for_is_not_read() {
+    let points = Points::new();
+    points.set("follow.rest", 60_000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go1");
+    let done = dir.path().join("done");
+    let bytes = 4_u64 << 20;
+    let script = format!(
+        "while [ ! -e {d}/go0 ]; do sleep 0.02; done; echo a; while [ ! -e {d}/go1 ]; do sleep 0.02; done; \
+         yes '{line}' | head -c {bytes}; touch {d}/done; exec sleep 300",
+        d = dir.path().display(),
+        line = "y".repeat(99),
+    );
+    let start = json!({ "command": "sh", "args": ["-c", script],
+        "job": { "op": "start", "scope": "s", "id": "much", "name": "much", "hold": false,
+                 "retain_bytes": 16 << 20 } });
+    assert_eq!(post(a, &[], &start).await.status, 200);
+    job(a, "quiet", "exec sleep 300").await;
+    let first = Rest::new(a, None)
+        .call("GET", "/v1/logs?scope=s&job=quiet", &[], b"")
+        .await;
+    let cursor = first.json()["cursor"].as_str().unwrap().to_owned();
+    let on = format!("/v1/logs?scope=s&job=quiet&follow_ms=20000&cursor={cursor}");
+    let waiting = tokio::spawn(async move { Rest::new(a, None).call("GET", &on, &[], b"").await });
+    std::fs::write(dir.path().join("go0"), "").unwrap();
+    until_end(a, "much", 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = read_bytes(execd.pid());
+    std::fs::write(&go, "").unwrap();
+    made(&done).await;
+    until_end(a, "much", 2 + bytes).await;
+    let read = read_bytes(execd.pid()) - before;
+    assert!(
+        read < 1 << 20,
+        "{read} bytes read of {bytes} nobody waited for"
+    );
+    waiting.abort();
 }
 
 /// A job that printed `kib` KiB of 100-byte lines and ended.

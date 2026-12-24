@@ -45,7 +45,7 @@
 //! about a job is [`execd_jobs::keeper::pstep`]'s.
 
 use crate::decided::Decided;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, Write as _};
@@ -426,6 +426,9 @@ struct Server {
     durable: bool,
     conns: HashMap<u64, OwnedFd>,
     jobs: BTreeMap<u64, Job>,
+    /// The jobs with something to do on the clock ([`Server::track`]): all that a turn of the loop looks at, so
+    /// that a turn costs the same whatever the jobs that only write.
+    timed: BTreeSet<u64>,
     marks: HashMap<String, u64>,
     next: u64,
     /// Readable after a child exits, when this process starts jobs.
@@ -490,6 +493,24 @@ impl Server {
         }
     }
 
+    /// Keep [`Self::timed`] true of job `id`: called after whatever may block its log, leave a pipe to fill or
+    /// have a delete refused.
+    fn track(&mut self, id: u64) {
+        let timed = self.jobs.get(&id).is_some_and(|j| {
+            j.blocked() || j.wait.iter().any(Option::is_some) || j.owes().is_some()
+        });
+        if timed {
+            self.timed.insert(id);
+        } else {
+            self.timed.remove(&id);
+        }
+    }
+
+    /// The jobs of [`Self::timed`].
+    fn clocked(&self) -> impl Iterator<Item = &Job> {
+        self.timed.iter().filter_map(|id| self.jobs.get(id))
+    }
+
     /// Answer who can be answered, and drop a job nothing more is to be done with.
     fn answer(&mut self, id: u64) {
         let Some(j) = self.jobs.get_mut(&id) else {
@@ -529,6 +550,7 @@ impl Server {
         } else {
             self.arm(id);
         }
+        self.track(id);
     }
 
     /// Whether the answer was sent.
@@ -599,6 +621,7 @@ impl Server {
     fn forget(&mut self, mark: &str) {
         if let Some(id) = self.marks.remove(mark) {
             self.jobs.remove(&id);
+            self.track(id);
         }
     }
 
@@ -764,12 +787,15 @@ impl Server {
                 self.tell(conn, &numbers(b'X', v, n, 0, mark));
             }
             b'L' => {
-                if let Some(j) = self.marks.get(mark).and_then(|id| self.jobs.get_mut(id))
-                    && let Some(log) = j.log.as_mut()
+                let Some(&id) = self.marks.get(mark) else {
+                    return;
+                };
+                if let Some(log) = self.jobs.get_mut(&id).and_then(|j| j.log.as_mut())
                     && let Err(e) = log.set_limit(limit)
                 {
                     say!("execd keeper: cannot delete a job's old output mark={mark}: {e}");
                 }
+                self.track(id);
             }
             op @ (b'S' | b'C') => {
                 // What has exited is collected, and its status left, before anything is answered.
@@ -799,18 +825,22 @@ impl Server {
 
     /// The deletes a disk refused whose time has come, again.
     fn delete_owed(&mut self) {
-        for log in self.jobs.values_mut().filter_map(|j| j.log.as_mut()) {
-            log.retire_due();
+        let ids: Vec<u64> = self.timed.iter().copied().collect();
+        for id in ids {
+            if let Some(log) = self.jobs.get_mut(&id).and_then(|j| j.log.as_mut()) {
+                log.retire_due();
+                self.track(id);
+            }
         }
     }
 
     /// The writes a full disk refused, again.
     fn retry(&mut self, buf: &mut [u8]) {
         let ids: Vec<u64> = self
-            .jobs
+            .timed
             .iter()
-            .filter(|(_, j)| j.blocked())
-            .map(|(&id, _)| id)
+            .copied()
+            .filter(|id| self.jobs.get(id).is_some_and(Job::blocked))
             .collect();
         for id in ids {
             let Some(j) = self.jobs.get_mut(&id) else {
@@ -834,17 +864,21 @@ impl Server {
 
     /// The soonest a pipe's wait is over.
     fn due(&self) -> Option<Instant> {
-        self.jobs.values().flat_map(|j| j.wait).flatten().min()
+        self.clocked().flat_map(|j| j.wait).flatten().min()
     }
 
     /// Read the pipes whose wait is over.
     fn waited(&mut self, buf: &mut [u8]) {
         let now = Instant::now();
         let ids: Vec<u64> = self
-            .jobs
+            .timed
             .iter()
-            .filter(|(_, j)| j.wait.iter().flatten().any(|&at| at <= now))
-            .map(|(&id, _)| id)
+            .copied()
+            .filter(|id| {
+                self.jobs
+                    .get(id)
+                    .is_some_and(|j| j.wait.iter().flatten().any(|&at| at <= now))
+            })
             .collect();
         for id in ids {
             if let Some(j) = self.jobs.get_mut(&id) {
@@ -948,6 +982,7 @@ fn serve(
         durable,
         conns: HashMap::new(),
         jobs: BTreeMap::new(),
+        timed: BTreeSet::new(),
         marks: HashMap::new(),
         next: LISTENER,
         signals,
@@ -982,13 +1017,13 @@ fn serve(
     let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
     while !s.over() {
-        let held = s.jobs.values().any(Job::blocked);
+        let held = s.clocked().any(Job::blocked);
         let due = s.due();
         if due != set_for {
             set_timer(&timer, due)?;
             set_for = due;
         }
-        let owed = s.jobs.values().filter_map(Job::owes).min();
+        let owed = s.clocked().filter_map(Job::owes).min();
         let again = owed.map(|at| at.saturating_duration_since(Instant::now()));
         let timeout = held
             .then_some(RETRY)

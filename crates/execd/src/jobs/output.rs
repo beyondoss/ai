@@ -5,8 +5,10 @@
 //! is never one a later read calls ahead of the job. Every read is disk, so every read is off the runtime.
 //!
 //! **Publishing.** A running job's `out_base`, `out_end` and `last_ns` are published by its [`Follower`], woken
-//! by a watch on `log/`. It keeps the reader's place, so a wake costs the new records and nothing else. Its end
-//! is published once, by [`finish`], with what was lost.
+//! by a watch on `log/`. It keeps the reader's place, so a wake costs the new records and nothing else. While a
+//! reader waits for the job ([`watched`]) every write wakes it; while none does it looks once in a [`rest`] and
+//! hears no write in between, and a reader that asks looks for itself ([`fresh`]). Its end is published once, by
+//! [`finish`], with what was lost.
 //!
 //! **A failure to look is never an empty log.** A read refused is an error that keeps the position; a follower
 //! keeps looking; nothing is deleted for it.
@@ -23,7 +25,7 @@
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -742,6 +744,8 @@ impl Look {
         // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
         let mut log = reader.follow(&at.dir, place)?;
         self.torn = log.torn();
+        // Only where the output ends is looked for: what is far behind that is the readers' to read.
+        let place = log.near_end(place)?;
         self.take_in(at, log.read(place))
     }
 
@@ -821,7 +825,8 @@ async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
 const FRESH: Duration = Duration::from_secs(1);
 
 /// Look at each job's log before a reader is told where its output ends, so that what the log holds when the
-/// reader asks is in the answer ([`UNWATCHED`] delays only looks nobody asked for). A look that outlasts
+/// reader asks is in the answer ([`UNWATCHED`] delays only looks nobody asked for). **Every answer that says
+/// where a running job's output begins or ends comes after this.** A look that outlasts
 /// [`FRESH`] goes on, and is published when it ends.
 pub(crate) async fn fresh(ctx: &Arc<Ctx>, cells: impl IntoIterator<Item = JobCell>) {
     let looks: Vec<_> = cells
@@ -875,8 +880,7 @@ pub(crate) struct Follower {
     at: LogAt,
     look: Mutex<Look>,
     wake: Arc<Wake>,
-    /// A reader started to wait ([`awaited`]): ends an [`UNWATCHED`] rest.
-    awaited: tokio::sync::Notify,
+    readers: Arc<Readers>,
     done: CancellationToken,
     watch: Option<(Arc<Hub>, WatchDescriptor)>,
 }
@@ -892,12 +896,12 @@ impl Drop for Follower {
 /// How often a log with no watch is looked at, and the longest wait between tries of a refused read.
 const POLL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
-/// How long a log nobody is waiting on is left after a look: a program writing flat out wakes its follower by
-/// the write, and each wake costs more than what it reads. A reader that waits is told of every change, and one
-/// that asks looks for itself first ([`fresh`]). What may lag by this much is what nobody asked for: the running
-/// total the levels are set from, a job's lowest offset after its keeper dropped segments, and the activity an
-/// end's publication raises.
-const UNWATCHED: Duration = Duration::from_millis(5);
+/// How long a job nobody waits for is left between looks. A program that writes would otherwise wake its
+/// follower by every write, and each wake costs far more than what it reads. A reader that waits is told of
+/// every change, and one that asks looks for itself first ([`fresh`]). What may lag by this much is what nobody
+/// asked for: a job's lowest offset after its keeper dropped segments, and the disk of a segment held for a
+/// reader. It also bounds what a reader that asks has left to read: what was written in this long.
+const UNWATCHED: Duration = Duration::from_secs(1);
 
 fn rest() -> Duration {
     fault::knob(At::FollowRest, Who::Execd)
@@ -905,19 +909,34 @@ fn rest() -> Duration {
         .map_or(UNWATCHED, Duration::from_millis)
 }
 
-/// A reader is about to wait for these jobs to write: none of their followers rests on. A permit is stored for
-/// one that is not resting yet, so there is no moment at which this is lost; what was written during a rest
-/// woke its follower and is looked at now. Not for a reader that only asks ([`fresh`]): the rest is what keeps a
-/// writing job cheap.
-pub(crate) fn awaited<'a>(cells: impl IntoIterator<Item = &'a JobCell>) {
+/// Who waits for one job to write.
+#[derive(Default)]
+struct Readers {
+    waiting: AtomicUsize,
+    /// One started to: ends the rest under way.
+    came: tokio::sync::Notify,
+}
+
+/// A reader that waits for one job to write, for as long as it is held: that job's follower looks at every
+/// write. No other job's follower is woken by it.
+pub(crate) struct Watched(Arc<Readers>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Watch `cell`'s job; `None` while it has no follower. Not for a reader that only asks ([`fresh`]).
+pub(crate) fn watched(cell: &JobCell) -> Option<Watched> {
     if cfg!(feature = "mut_log_awaited_rests") {
-        return;
+        return None;
     }
-    for cell in cells {
-        if let Some(f) = &locked(cell).follow {
-            f.awaited.notify_one();
-        }
-    }
+    let readers = locked(cell).follow.as_ref()?.readers.clone();
+    readers.waiting.fetch_add(1, Ordering::AcqRel);
+    // A permit is stored for a follower that is not resting yet, so there is no moment at which this is lost.
+    readers.came.notify_one();
+    Some(Watched(readers))
 }
 
 /// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
@@ -943,7 +962,7 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
         at,
         look: Mutex::default(),
         wake,
-        awaited: tokio::sync::Notify::new(),
+        readers: Arc::default(),
         done: CancellationToken::new(),
         watch,
     });
@@ -958,9 +977,11 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
     let (looked, first) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut failed = 0u32;
-        let mut done = follower.catch_up(&ctx, &cell).await;
+        let mut done = follower.catch_up(&ctx, &cell).await.map(drop);
         // The caller may have stopped waiting.
         let _ = looked.send(());
+        // Whether writes wake this: off only while it rests.
+        let mut heard = follower.watch.is_some();
         loop {
             match done {
                 Ok(()) => failed = 0,
@@ -972,24 +993,37 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
                     failed = failed.saturating_add(1);
                 }
             }
-            if failed == 0 && ctx.jobs.changed.receiver_count() == 0 {
-                tokio::select! {
-                    () = tokio::time::sleep(rest()) => {}
-                    () = follower.awaited.notified() => {}
-                    () = follower.done.cancelled() => return,
-                }
-            }
             let poll = if failed > 0 {
                 Some(read_backoff(failed))
             } else {
-                follower.watch.is_none().then_some(POLL)
+                (!heard).then_some(POLL)
             };
             tokio::select! {
                 () = follower.wake.notified() => {}
                 () = tokio::time::sleep(poll.unwrap_or(POLL)), if poll.is_some() => {}
                 () = follower.done.cancelled() => return,
             }
-            done = follower.catch_up(&ctx, &cell).await;
+            done = follower.catch_up(&ctx, &cell).await.map(drop);
+            // It wrote, and nobody waits to be told: it is likely to write again, so it is left alone, and
+            // looked at once a rest for as long as that finds more. A job that stops is waited for again.
+            while done.is_ok() && heard && follower.readers.waiting.load(Ordering::Acquire) == 0 {
+                heard = !follower.hear_writes(false);
+                if heard {
+                    break;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(rest()) => {}
+                    () = follower.readers.came.notified() => {}
+                    () = follower.done.cancelled() => return,
+                }
+                heard = follower.hear_writes(true);
+                // What was written unheard.
+                match follower.catch_up(&ctx, &cell).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => done = Err(e),
+                }
+            }
         }
     });
     // Before anyone is told of the job, what it already printed is there; but a disk that does not answer
@@ -998,8 +1032,25 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
 }
 
 impl Follower {
-    /// Publish what the log holds now.
-    pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<()> {
+    /// Have writes to the log wake the follower, or not. Whether that was done: a watch that cannot be changed
+    /// is said, and the follower polls.
+    fn hear_writes(&self, on: bool) -> bool {
+        let Some((hub, _)) = &self.watch else {
+            return false;
+        };
+        match hub.writes(&self.at.dir, on) {
+            Ok(()) => true,
+            // Stopped under us: a removed job's directory is gone, and nothing more is written.
+            Err(_) if self.done.is_cancelled() => false,
+            Err(e) => {
+                crate::log_warn!("cannot change the watch of a job's log: {e}");
+                false
+            }
+        }
+    }
+
+    /// Publish what the log holds now. Whether it held more than at the last look.
+    pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<bool> {
         let look = self.look.lock().await;
         self.look_held(look, ctx, cell, true).await
     }
@@ -1010,11 +1061,12 @@ impl Follower {
         ctx: &Ctx,
         cell: &JobCell,
         woken: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         // The end is [`finish`]'s to publish from here.
         if self.done.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
+        let before = look.end;
         // Taken first: a change after it is seen by the next look.
         let listed = self.watch.is_some() && !self.wake.listed();
         let done = if listed && look.again_here(&self.at) {
@@ -1035,7 +1087,7 @@ impl Follower {
         if moved {
             ctx.jobs.bump_output();
         }
-        done
+        done.map(|()| look.end > before)
     }
 
     pub(crate) fn stop(&self) {
@@ -1058,7 +1110,7 @@ pub(crate) async fn catch_up(ctx: &Arc<Ctx>, cell: &JobCell) {
         return;
     }
     let done = match follower {
-        Some(f) => f.catch_up(ctx, cell).await,
+        Some(f) => f.catch_up(ctx, cell).await.map(drop),
         None if unseen => match out.lock().await.log() {
             Some(at) => {
                 let mut look = Look::default();
