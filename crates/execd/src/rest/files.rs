@@ -145,9 +145,9 @@ fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
     call.parts.headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn flag(q: &Query, key: &str) -> Result<bool, ApiError> {
+fn flag(q: &Query, key: &str, default: bool) -> Result<bool, ApiError> {
     match q.get(key) {
-        None => Ok(false),
+        None => Ok(default),
         Some("true") => Ok(true),
         Some("false") => Ok(false),
         Some(_) => Err(ApiError::invalid_request(format!(
@@ -184,7 +184,8 @@ fn limit(q: &Query, default: usize) -> Result<usize, ApiError> {
 
 async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
     let allowed: &[&str] = match op {
-        Op::FileRead | Op::FileWrite | Op::FileStat => &["path"],
+        Op::FileRead | Op::FileStat => &["path", "etag"],
+        Op::FileWrite => &["path", "parents"],
         Op::FileDelete => &["path", "recursive"],
         Op::FileList => &["path", "glob", "depth", "limit"],
         _ => &[
@@ -221,10 +222,22 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
         }
     };
     let glob = q.get("glob").map(str::to_owned);
+    // `etag=false` hashes nothing, so a condition on the ETag cannot be honoured: refused, never ignored.
+    let etag = flag(&q, "etag", true)?;
+    if !etag
+        && ["if-match", "if-none-match", "if-range"]
+            .iter()
+            .any(|h| call.parts.headers.contains_key(*h))
+    {
+        return Err(ApiError::invalid_request(
+            "`etag=false` cannot be used with `If-Match`, `If-None-Match` or `If-Range`",
+        ));
+    }
     let req = match op {
         Op::FileStat => Req::Stat {
             path: path.clone(),
             shown,
+            etag,
         },
         Op::FileRead => Req::Read {
             path: path.clone(),
@@ -232,6 +245,7 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
             if_none_match: header(&call, "if-none-match")
                 .map(parse_tags)
                 .unwrap_or_default(),
+            etag,
         },
         Op::FileWrite => Req::Write {
             path: path.clone(),
@@ -240,10 +254,11 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
                 if_match: header(&call, "if-match").map(parse_tags),
                 if_none_match: header(&call, "if-none-match").map(parse_tags),
             },
+            parents: flag(&q, "parents", true)?,
         },
         Op::FileDelete => Req::Delete {
             path: path.clone(),
-            recursive: flag(&q, "recursive")?,
+            recursive: flag(&q, "recursive", false)?,
         },
         Op::FileList => Req::List {
             path: path.clone(),
@@ -266,8 +281,8 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
                 path: path.clone(),
                 shown,
                 q: text.to_owned(),
-                literal: flag(&q, "literal")?,
-                ignore_case: flag(&q, "ignore_case")?,
+                literal: flag(&q, "literal", false)?,
+                ignore_case: flag(&q, "ignore_case", false)?,
                 glob,
                 before: count(&q, "before", MAX_CONTEXT)?.unwrap_or(0),
                 after: count(&q, "after", MAX_CONTEXT)?.unwrap_or(0),
@@ -403,14 +418,18 @@ fn launch(
             // What waits on its client is a task, which takes a thread for each piece of work.
             req @ (Req::Write { .. } | Req::Read { .. }) => {
                 let job: Pin<Box<dyn Future<Output = ()> + Send>> = match req {
-                    Req::Write { path, shown, cond } => {
-                        Box::pin(write_job(Upload::new(path, shown, cond), rx, out))
-                    }
+                    Req::Write {
+                        path,
+                        shown,
+                        cond,
+                        parents,
+                    } => Box::pin(write_job(Upload::new(path, shown, cond, parents), rx, out)),
                     Req::Read {
                         path,
                         range,
                         if_none_match,
-                    } => Box::pin(read_job(path, range, if_none_match, out, conn)),
+                        etag,
+                    } => Box::pin(read_job(path, range, if_none_match, etag, out, conn)),
                     _ => Box::pin(async {}),
                 };
                 tokio::spawn(async move {
@@ -592,12 +611,14 @@ fn read_job(
     path: PathBuf,
     range: Option<String>,
     if_none_match: Vec<String>,
+    etag: bool,
     mut out: ChanOut,
     conn: Option<Transport>,
 ) -> impl Future<Output = ()> + Send {
     let sink = Sink::new(out.tx.clone(), conn);
     let mut left = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
-        let (head, download) = fsops::begin_read(&path, range.as_deref(), &if_none_match, &out);
+        let (head, download) =
+            fsops::begin_read(&path, range.as_deref(), &if_none_match, etag, &out);
         // The head first, so it is on its way while the first piece is read.
         out.head(&head).ok()?;
         pump(download, &out.tx)
