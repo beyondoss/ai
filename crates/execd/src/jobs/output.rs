@@ -36,7 +36,7 @@ use super::{Job, JobCell};
 use crate::Ctx;
 use crate::fault::{self, At, Who};
 use crate::log::format::{RECORD_MAX, Stream};
-use crate::log::read::{Cursor, Held, Hint, Item, Place, Reader, lowest};
+use crate::log::read::{Carry, Cursor, Held, Hint, Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
 use crate::reads;
@@ -91,6 +91,8 @@ struct Warm {
     /// While pinned: `(number, first offset)` of segments the requests have seen, so that a read below them
     /// lists nothing ([`Reader::below`]).
     starts: Vec<(u64, u64)>,
+    /// While pinned: what the last read took of the file and gave none of.
+    carry: Carry,
     /// Somebody read since the follower's last look.
     read: bool,
     /// The job writes no more: what is held stays the log's until the job is removed.
@@ -111,6 +113,7 @@ impl Drop for Pin {
         warm.pins -= 1;
         if warm.pins == 0 {
             warm.starts = Vec::new();
+            warm.carry = Carry::default();
             if !warm.finished || warm.removed {
                 warm.older = None;
             }
@@ -162,6 +165,7 @@ fn hold(places: &Places, held: Held) {
         if let Some(oldest) = holders.remove(0).upgrade() {
             let mut oldest = locked(&oldest);
             (oldest.held, oldest.older) = (None, None);
+            oldest.carry = Carry::default();
         }
     }
 }
@@ -193,6 +197,20 @@ impl Warm {
     fn near(&self, off: u64) -> Option<Hint> {
         let i = self.hints.partition_point(|h| h.off <= off);
         i.checked_sub(1).map(|i| self.hints[i])
+    }
+
+    /// For a read of a request that will read again: it is given back with [`Self::put_carry`].
+    fn take_carry(&mut self) -> Option<Carry> {
+        (self.pins > 0).then(|| std::mem::take(&mut self.carry))
+    }
+
+    fn put_carry(&mut self, carry: Option<Carry>) {
+        if let Some(carry) = carry
+            && self.pins > 0
+            && self.held.is_some()
+        {
+            self.carry = carry;
+        }
     }
 
     /// Keep the records a read passed, the last first: what is kept last is never the one let go of to make room,
@@ -349,7 +367,10 @@ fn read_log(
     let (mut reader, mut listed) = (Reader::new(), Reader::new());
     let at_place = place.take().filter(|p| p.off == offset && !upto.ended);
     let near = locked(&at.warm).near(offset);
-    let mut starts = locked(&at.warm).starts.clone();
+    let (mut starts, carry) = {
+        let mut warm = locked(&at.warm);
+        (warm.starts.clone(), warm.take_carry())
+    };
     // As far as this read can go: its window, and in whole records the one that ends it.
     let reach = (max as u64).saturating_add(RECORD_MAX as u64);
     let known = match at_place {
@@ -366,13 +387,20 @@ fn read_log(
         None => offset.into(),
     });
     let newest = log.newest_held();
+    log.keep_carry(carry);
     let mut cursor = log.read(from);
     let mut passed = Vec::new();
     let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed)?;
     *place = whole.then(|| cursor.place());
     let older = cursor.older_held();
     cursor.add_starts(&mut starts);
+    let carry = cursor.take_carry();
+    // Held first: what is kept beside a newest segment is kept only while that one is, so [`HELD_MAX`] bounds it.
+    if let Some(held) = newest {
+        hold(&at.warm, held);
+    }
     let mut warm = locked(&at.warm);
+    warm.put_carry(carry);
     warm.note_all(passed);
     warm.finished |= upto.ended;
     if warm.pins > 0 {
@@ -381,14 +409,10 @@ fn read_log(
         }
         warm.starts = starts;
     }
-    // A finished program's stays with its newest, which is what bounds how many are held.
-    if warm.pins > 0 || (warm.finished && (newest.is_some() || warm.held.is_some())) {
+    if (warm.pins > 0 || warm.finished) && warm.held.is_some() {
         warm.older = older.or_else(|| warm.older.take());
     }
     drop(warm);
-    if let Some(held) = newest {
-        hold(&at.warm, held);
-    }
     Ok(w)
 }
 
@@ -546,6 +570,7 @@ fn read_held(
     HERE.with(|reader| {
         let mut reader = reader.try_borrow_mut().ok()?;
         let mut log = reader.held(&held);
+        log.keep_carry(locked(&at.warm).take_carry());
         let mut cursor = log.read(from);
         let mut w = Window {
             from: offset,
@@ -553,7 +578,9 @@ fn read_held(
             ..Window::default()
         };
         let mut passed = Vec::new();
-        let whole = match gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed) {
+        let gathered = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed);
+        locked(&at.warm).put_carry(cursor.take_carry());
+        let whole = match gathered {
             Ok(whole) => whole,
             Err(e) if owes_the_disk(&e) => {
                 give_back(w, into);

@@ -111,6 +111,18 @@ pub struct Reader {
     pieces: Vec<Piece>,
     /// `(number, first text offset)` of the segments whose headers the last cursor read.
     starts: Vec<(u64, u64)>,
+    /// Of a request that reads on: what the last read took of its segment and gave none of.
+    pub(crate) carry: Option<Carry>,
+}
+
+/// Bytes of a segment from `at` on, which a read took and gave no record of: the next read, which begins with
+/// that record, does not ask the file for them again. A segment is never written over, so they stand; every read
+/// of them checks them as one of the file does.
+#[derive(Default)]
+pub(crate) struct Carry {
+    number: u64,
+    at: u64,
+    bytes: Vec<u8>,
 }
 
 /// The log's directory, and its path for a director to know it by.
@@ -588,6 +600,7 @@ impl Reader {
             + self.blocks.iter().map(|b| b.recs.capacity()).sum::<usize>() * size_of::<Look>()
             + self.pieces.capacity() * size_of::<Piece>()
             + self.starts.capacity() * size_of::<(u64, u64)>()
+            + self.carry.as_ref().map_or(0, |c| c.bytes.capacity())
     }
 }
 
@@ -614,6 +627,11 @@ impl Log<'_> {
         let mut cursor = self.cursor(next, hi, from);
         cursor.failed = failed;
         cursor
+    }
+
+    /// Read from `carry` what it has of the record a read begins with ([`Cursor::take_carry`]).
+    pub(crate) fn keep_carry(&mut self, carry: Option<Carry>) {
+        self.reader.carry = carry;
     }
 
     /// The newest segment this listing opened, to hold on to.
@@ -807,6 +825,19 @@ impl Cursor<'_> {
         }
     }
 
+    /// What [`Log::keep_carry`] gave, as this read leaves it: what the buffer holds past the last record given.
+    pub(crate) fn take_carry(&mut self) -> Option<Carry> {
+        let mut carry = self.reader.carry.take()?;
+        // Where no segment is left open, what an earlier read left stands.
+        if let Some(seg) = &self.seg {
+            let rest = &self.reader.buf[seg.start..seg.filled];
+            (carry.number, carry.at) = (seg.number, seg.read - rest.len() as u64);
+            carry.bytes.clear();
+            carry.bytes.extend_from_slice(rest);
+        }
+        Some(carry)
+    }
+
     pub(crate) fn older_held(&mut self) -> Option<Held> {
         self.older.take()
     }
@@ -913,6 +944,17 @@ impl Cursor<'_> {
         buf.copy_within(seg.start..seg.filled, 0);
         seg.filled -= seg.start;
         seg.start = 0;
+        let kept = self.reader.carry.as_ref().filter(|c| {
+            seg.filled == 0
+                && c.number == seg.number
+                && c.at == seg.read
+                && c.bytes.len() <= buf.len()
+        });
+        if let Some(c) = kept.filter(|_| !cfg!(feature = "mut_log_carry_dropped")) {
+            buf[..c.bytes.len()].copy_from_slice(&c.bytes);
+            seg.filled = c.bytes.len();
+            seg.read += c.bytes.len() as u64;
+        }
         let got = dir.fill(file, &mut buf[seg.filled..], seg.read)?;
         seg.eof = got < buf.len() - seg.filled;
         seg.filled += got;

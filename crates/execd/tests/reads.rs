@@ -503,6 +503,22 @@ async fn printed(a: SocketAddr, name: &str, kib: usize) {
     ended(a, name).await;
 }
 
+/// The most bytes of one read of a pipe.
+const RECORD_MAX: usize = 64 << 10;
+
+/// A job that printed `kib` KiB, `write` bytes at a time with a pause after each, so that each is one record, and
+/// ended.
+async fn printed_in(a: SocketAddr, name: &str, kib: usize, write: usize) {
+    let script = format!(
+        "y=$(head -c 99 /dev/zero | tr '\\0' y); l=$(for j in $(seq {}); do printf '%s\\n' $y; done); \
+         i=0; while [ $i -lt {} ]; do printf '%s\\n' \"$l\"; sleep 0.003; i=$((i+1)); done",
+        write / 100,
+        (kib << 10) / write,
+    );
+    job(a, name, &script).await;
+    ended(a, name).await;
+}
+
 /// Bytes execd has asked the kernel to read.
 fn read_bytes(pid: u32) -> u64 {
     let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
@@ -514,21 +530,28 @@ fn read_bytes(pid: u32) -> u64 {
 /// record about once each way: beyond that, only the walk from a segment's start to where each step back begins.
 /// `mut_log_windows_split`: a record cut by a chunk's end is read again. `mut_log_places_lowest`: going back, a
 /// segment is walked from its start for every chunk. `mut_log_held_notes_nothing`: a read on the runtime starts over
-/// from the last record a thread's read kept.
+/// from the last record a thread's read kept. `mut_log_carry_dropped`: the record the buffer ended inside is asked
+/// of the file again by the read that gives it.
 #[tokio::test]
 async fn a_search_reads_a_record_once_each_way() {
     let execd = Execd::start(&[], &[]);
     let a = SocketAddr::V4(execd.addr);
     let kib = 6 << 10;
-    printed(a, "big", kib).await;
-    let rest = Rest::new(a, None);
-    let before = read_bytes(execd.pid());
-    let r = rest
-        .call("GET", "/v1/logs?scope=s&query=absent", &[], b"")
-        .await;
-    assert_eq!(r.status, 200, "{}", r.json());
-    let read = (read_bytes(execd.pid()) - before) >> 10;
-    assert!(read < (kib as u64) * 5 / 2, "{read} KiB read of {kib}");
+    // How large the records are is how the pipe was read, which a busy machine changes. Two sizes: a read of a
+    // pipe at its fullest, and just over half that, where the buffer holds the most that is of no record it gives.
+    for (name, record) in [("full", RECORD_MAX), ("half", 33_000)] {
+        printed_in(a, name, kib, record).await;
+        let rest = Rest::new(a, None);
+        let before = read_bytes(execd.pid());
+        let search = format!("/v1/logs?scope=s&job={name}&query=absent");
+        let r = rest.call("GET", &search, &[], b"").await;
+        assert_eq!(r.status, 200, "{}", r.json());
+        let read = (read_bytes(execd.pid()) - before) >> 10;
+        assert!(
+            read < (kib as u64) * 5 / 2,
+            "{read} KiB read of {kib}, in records of {record}"
+        );
+    }
 }
 
 /// The segments below one a search has seen are written no more: going back through them it finds each by its
