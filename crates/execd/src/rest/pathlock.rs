@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 
 use crate::fault::{self, At, Who};
 use crate::file_kernel::LockTable;
+use crate::http::Transport;
 
 struct Table {
     locks: Mutex<LockTable>,
@@ -157,6 +158,22 @@ pub(crate) async fn lock(path: &Path) -> Result<PathGuard, Stuck> {
         }
         wake.await;
     }
+}
+
+/// [`lock`] for a request: refused when its turn has come and its client is gone, so that a queue left behind
+/// by clients that gave up is over without any work for them.
+pub(crate) async fn lock_for(
+    path: &Path,
+    conn: Option<&Transport>,
+) -> Result<PathGuard, super::ApiError> {
+    let guard = lock(path).await?;
+    if conn.is_some_and(Transport::left) {
+        crate::log_info!("files kind=client_left");
+        return Err(super::ApiError::invalid_request(
+            "the client left before its turn at the path came",
+        ));
+    }
+    Ok(guard)
 }
 
 /// The lock key of `path`: what the kernel would resolve it to, links followed (at most 40) as they
