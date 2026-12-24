@@ -11,7 +11,7 @@ use execd::__points::{DIE, FAIL, SHORT, TABLE};
 use execd_sim::coverage::Coverage;
 use execd_sim::files;
 use execd_sim::generate::{Rng, generate};
-use execd_sim::history::{Event, History, Op, PointFault};
+use execd_sim::history::{Event, History, Op, PointFault, Witness};
 use execd_sim::ops::OpKind;
 use execd_sim::oracle::{Verdict, judge};
 use execd_sim::plan::{Act, After, Plan, Step};
@@ -256,6 +256,9 @@ pub struct Tally {
     pub broken: BTreeMap<String, (u64, PathBuf, String)>,
     pub director: Vec<String>,
     pub not_judged: BTreeMap<String, u64>,
+    /// Runs where the director held a thread that serves requests: their P7 is not judged, by the plan's own
+    /// doing, so it is no gap.
+    pub held_servers: u64,
     pub stalled: u64,
     /// Where a few of the runs that stalled are.
     stalls: Vec<PathBuf>,
@@ -300,6 +303,13 @@ impl Tally {
         if !outcome.notes.stalled.is_empty() && self.stalls.len() < 5 {
             self.stalls.extend(c.keep(ran).ok());
         }
+        self.held_servers += u64::from(
+            outcome
+                .history
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Witness(Witness::Unprobed { .. }))),
+        );
         for p in &verdict.not_judged {
             *self.not_judged.entry(format!("{p:?}")).or_default() += 1;
         }
@@ -347,6 +357,10 @@ impl Tally {
         }
         println!("director errors: {}", self.director.len());
         println!("not judged, by promise: {:?}", self.not_judged);
+        println!(
+            "of those P7, runs where the director held a serving thread: {}",
+            self.held_servers
+        );
         println!("runs that stalled: {} {:?}", self.stalled, self.stalls);
         println!(
             "faults applied to an inexact arrival, by point: {:?}",
@@ -372,7 +386,10 @@ impl Tally {
             crate::DIRECTOR
         } else if self.blocks() {
             crate::BROKEN
-        } else if !self.not_judged.is_empty()
+        } else if self
+            .not_judged
+            .iter()
+            .any(|(p, n)| p != "P7" || *n > self.held_servers)
             || !self.unreached.is_empty()
             || !self.not_applied.is_empty()
         {

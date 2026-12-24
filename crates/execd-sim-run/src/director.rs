@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use execd::__points::{SHORT, TABLE};
+use execd::__points::{Form, SHORT, TABLE};
 use execd_sim::history::{Answer, Event, Fault, History, Leftover, Op, PointFault, Witness};
 use execd_sim::plan::{Act, After, ClientFault, JobFault, Plan, Thing};
 use tokio::sync::{mpsc, oneshot};
@@ -69,6 +69,27 @@ const DISK: [&str; 8] = [
 
 fn disk(point: &str) -> bool {
     DISK.iter().any(|p| point.starts_with(p))
+}
+
+/// The step points execd makes on a thread that serves requests. Where such a point also holds its thread
+/// (`Blocking`), a hold at it is the director's own block of that thread: what waits in that thread's queue
+/// is answered by nobody, and no code of execd's waits there.
+const SERVING_STEPS: [&str; 8] = [
+    "start.reserved",
+    "start.spawned",
+    "start.saved",
+    "start.supervised",
+    "end.group_empty",
+    "end.output_finished",
+    "end.output_synced",
+    "end.saved",
+];
+
+fn blocks_a_server(point: &str) -> bool {
+    SERVING_STEPS.contains(&point)
+        && TABLE
+            .iter()
+            .any(|r| r.name == point && r.form == Form::Blocking)
 }
 
 /// What a stop or a signal sent while the disk is held must still do, within [`PROBE_BOUND_MS`] (P2,
@@ -194,7 +215,7 @@ struct Director<'p> {
     idle_cgroups: BTreeSet<String>,
     power_losses: u32,
     probes: u32,
-    /// Times every thread came to be held.
+    /// Times every thread came to be held, or a serving thread was held by the director itself.
     voided: usize,
     paused: bool,
     calm: bool,
@@ -872,6 +893,13 @@ impl Director<'_> {
         let row = TABLE.iter().find(|r| r.name == point);
         let word = match fault {
             PointFault::Hold => {
+                if blocks_a_server(&point) {
+                    // P7 is not judged while this lasts, for what is already being measured too.
+                    self.voided += 1;
+                    self.saw(Witness::Unprobed {
+                        point: point.clone(),
+                    });
+                }
                 self.held.push(Hold {
                     step: of,
                     point,
@@ -968,7 +996,12 @@ impl Director<'_> {
     /// `/livez`, a list and a stat of nothing, each timed.
     fn probe(&mut self) {
         // Holds may be on every thread there is: that stall would be the director's own.
-        if !self.life.up || self.paused || self.held.len() >= threads(self.plan) {
+        // Nor while the director itself holds a serving thread.
+        if !self.life.up
+            || self.paused
+            || self.held.len() >= threads(self.plan)
+            || self.held.iter().any(|h| blocks_a_server(&h.point))
+        {
             return;
         }
         for (what, target) in [
@@ -2129,7 +2162,20 @@ fn unexplained<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::unexplained;
+    use super::{blocks_a_server, unexplained};
+
+    /// Only a step a serving thread makes is the director's own block: a held effect stays execd's to answer
+    /// for, wherever it is made, and so does a step made off those threads.
+    #[test]
+    fn only_a_held_serving_step_leaves_p7_unjudged() {
+        assert!(blocks_a_server("end.output_finished"));
+        for effect in ["cgroup.rmdir", "ledger.append", "log.append", "fsync"] {
+            assert!(!blocks_a_server(effect), "{effect}");
+        }
+        for elsewhere in ["search.visit", "ledger.synced", "output.sync.begin"] {
+            assert!(!blocks_a_server(elsewhere), "{elsewhere}");
+        }
+    }
 
     #[test]
     fn a_cgroup_execd_said_it_left_does_not_take_the_pools_place() {

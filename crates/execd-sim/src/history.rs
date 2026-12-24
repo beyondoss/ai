@@ -349,6 +349,9 @@ pub enum PointFault {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Witness {
+    /// The director held a thread that serves requests, at this point: `/livez`, a list and a stat were not
+    /// timed while it did.
+    Unprobed { point: String },
     /// After a damaged ledger and the start that followed: the spools that were there before and are not now.
     Spools { lost: Vec<String> },
     /// At a power cut, before what was not synced was lost: the runs whose ended row the syncs had put on

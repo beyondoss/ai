@@ -1625,7 +1625,11 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
     let calm = ix.h.events.iter().position(|e| *e == Event::Calm);
     let slowed = |at: usize| no_threads.is_some_and(|n| n < at && calm.is_none_or(|c| at < c));
     let probed = |w: &Witness| matches!(w, Witness::Probe { .. });
-    if !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
+    let unprobed = ix
+        .seen
+        .iter()
+        .any(|(_, w)| matches!(w, Witness::Unprobed { .. }));
+    if unprobed || !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
         v.not_judged.insert(Promise::P7);
     }
     for (at, w) in &ix.seen {
