@@ -1446,3 +1446,65 @@ async fn a_loss_in_a_runs_middle_is_told_once_by_the_pages_back() {
         pages_back_tell_it_all(&rest, &[after - 1, after, after + 1, 1000]).await;
     }
 }
+
+/// LG44: a page back over far more running programs than a read holds output of (`LOADED_MAX`), each with an
+/// unfinished line, is answered, and the pages down to the first give every finished line once.
+/// `mut_read_ties_unbroken`: the first page is never answered.
+#[tokio::test]
+async fn a_page_back_over_many_running_programs_is_answered() {
+    const N: usize = 240;
+    let (_execd, rest, a) = rig();
+    let names: Vec<String> = (0..N).map(|i| format!("p{i:03}")).collect();
+    for name in &names {
+        start_in(a, "s", name, "echo a; echo b; printf c; exec sleep 600").await;
+    }
+    // Every program has written its three pieces, the last of them no line yet.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "list", "scope": "s" } }),
+        )
+        .await;
+        let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+        if rows.iter().filter(|j| j["outputEnd"] == 5).count() == N {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the programs did not write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut doc = get(&rest, "scope=s&tail=1").await;
+    let mut lines = lines_of(&doc);
+    let mut pages = 0;
+    while let Some(before) = doc["before"].as_str() {
+        let query = format!("scope=s&before={before}");
+        doc = tokio::time::timeout(Duration::from_secs(30), get(&rest, &query))
+            .await
+            .expect("a page back is answered");
+        lines.extend(lines_of(&doc));
+        pages += 1;
+        assert!(pages < 20, "the pages do not end");
+    }
+    let mut got: Vec<(String, String)> = lines
+        .iter()
+        .map(|l| {
+            let of = |k: &str| l[k].as_str().unwrap().to_owned();
+            (of("job"), of("line"))
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String)> = names
+        .iter()
+        .flat_map(|n| ["a", "b"].map(|l| (n.clone(), l.to_owned())))
+        .collect();
+    assert_eq!(got, want);
+    for name in &names {
+        post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": [format!("log-{name}")] } }),
+        )
+        .await;
+    }
+}

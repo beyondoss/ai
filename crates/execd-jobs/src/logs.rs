@@ -20,6 +20,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`reads_before`] | the order runs are read and let go of in, ties broken, so that a read ends |
 //! | [`insight_step`] | whether a chart or a list of fields counted every line, or says it did not |
 //! | [`long_part`] | a search leaves out a line over the cap and counts it once |
 //! | [`read_piece`] | how much of a run one log read takes, so that all reads together load a bounded amount |
@@ -287,6 +288,40 @@ pub fn merge_lt(a: &Key, b: &Key) -> (r: bool)
         return a.pos < b.pos;
     }
     a.rank < b.rank
+}
+
+/// The order a read takes its runs in: by the key each is queued at, and by place among runs queued at one key.
+pub open spec fn turn_lt(a: Key, i: usize, b: Key, j: usize) -> bool {
+    key_lt(a, b) || (a == b && i < j)
+}
+
+/// LG44, LG44-live: whether the run at place `i`, queued at `a`, goes before the run at `j`, queued at `b`. The
+/// merge takes the first of this order and, over budget, lets go of the last loaded in it. Runs resumed by one
+/// mark share a key: were they left tied, the merge could take another between the two reads one of them needs,
+/// which lets go of the first, and so on with none ever done.
+pub fn reads_before(a: &Key, i: usize, b: &Key, j: usize) -> (r: bool)
+    ensures
+        r == turn_lt(*a, i, *b, j),
+{
+    if cfg!(feature = "mut_read_ties_unbroken") {
+        return merge_lt(a, b);
+    }
+    proof {
+        lemma_key_order(*a, *b, *a);
+    }
+    merge_lt(a, b) || (!merge_lt(b, a) && i < j)
+}
+
+/// LG44: of two runs exactly one goes first, and the order carries through a third: whichever is first stays
+/// first until its own key moves, whatever else is queued at it.
+pub proof fn lemma_turns_are_total(a: Key, i: usize, b: Key, j: usize, c: Key, l: usize)
+    ensures
+        !turn_lt(a, i, a, i),
+        i != j ==> (turn_lt(a, i, b, j) <==> !turn_lt(b, j, a, i)),
+        turn_lt(a, i, b, j) && turn_lt(b, j, c, l) ==> turn_lt(a, i, c, l),
+{
+    lemma_key_order(a, b, c);
+    lemma_key_order(b, c, a);
 }
 
 // ---------------------------------------------------------------------------------------------
