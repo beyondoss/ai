@@ -501,7 +501,10 @@ dir = "sdk/ts"
 
 [tasks."generate:ts-types"]
 description = "Regenerate the TypeScript SDK's types from crates/execd/src/rest/openapi.json."
-run = ["npm ci --prefix tools/generate", "npm run generate --prefix tools/generate"]
+run = [
+  "npm ci --prefix tools/generate",
+  "npm run generate --prefix tools/generate",
+]
 dir = "sdk/ts"
 
 [tasks."test:ts"]
