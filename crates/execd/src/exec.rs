@@ -292,8 +292,8 @@ async fn capture<R: tokio::io::AsyncRead + AsFd + Unpin>(
     }
 }
 
-/// What a one-shot command killed at its deadline is answered with: `timeout(1)`'s status, and a note
-/// ending its stderr (the agent's own words for a streaming `timed_out`).
+/// What a one-shot command killed at its deadline is answered with: `timeout(1)`'s status, a note
+/// ending its stderr (the agent's own words for a streaming `timed_out`), and `timed_out: true`.
 const TIMEOUT_EXIT: i32 = 124;
 const TIMEOUT_NOTE: &str = "command exceeded its timeout";
 
@@ -521,7 +521,10 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
                 stderr.push(b'\n');
             }
             stderr.extend_from_slice(TIMEOUT_NOTE.as_bytes());
-            answer(TIMEOUT_EXIT, &take(&out), &stderr)
+            let mut answer = answer(TIMEOUT_EXIT, &take(&out), &stderr);
+            // A program can exit 124 by itself: only this says the limit ended it.
+            answer["timed_out"] = Value::Bool(true);
+            answer
         }
         Ok(s) => {
             line.done(200, "exit");
