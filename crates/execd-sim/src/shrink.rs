@@ -114,11 +114,13 @@ fn simpler_acts(act: &Act) -> Vec<Act> {
                     run,
                     key,
                     pty: true,
+                    overflow,
                 } => ops.push(Op::Start {
                     job,
                     run,
                     key,
                     pty: false,
+                    overflow,
                 }),
                 Op::Exec { run, stream: true } => ops.push(Op::Exec { run, stream: false }),
                 Op::Write {

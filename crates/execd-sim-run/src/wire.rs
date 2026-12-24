@@ -230,6 +230,7 @@ impl Wire {
                 key,
                 pty,
                 job: id,
+                ..
             } if on_job_wire(run) => {
                 let mut job = json!({
                     "op": "start", "scope": scope, "id": id, "hold": false,
@@ -255,6 +256,7 @@ impl Wire {
                 key,
                 pty,
                 job: id,
+                ..
             } => {
                 let input = lock(&self.book).inputs.contains(run);
                 let mut body = json!({

@@ -40,12 +40,15 @@ pub struct Go {
     pub ignores_term: bool,
     pub forks: bool,
     pub floods: bool,
+    pub overflows: bool,
 }
 
 /// The code of a command that finishes by itself: not 0, so that a lost status shows.
 pub const CODE: i32 = 3;
 /// What a flooding job writes: 24 blocks of 8 KiB.
 const FLOOD_BLOCKS: usize = 24;
+/// What a job that overflows writes, enough for four segments of its log: 128 blocks of 8 KiB.
+const OVERFLOW_BLOCKS: usize = 128;
 
 /// The next line. One reader for a connection: a second would lose what the first had buffered.
 fn line(stream: &mut impl std::io::BufRead) -> Option<String> {
@@ -248,6 +251,11 @@ pub fn main(sock: &Path, daemon: bool, spawn: bool) -> std::io::Result<i32> {
     }
     if go.floods {
         for _ in 0..FLOOD_BLOCKS {
+            job.say(false, 1000);
+        }
+    }
+    if go.overflows {
+        for _ in 0..OVERFLOW_BLOCKS {
             job.say(false, 1000);
         }
     }
