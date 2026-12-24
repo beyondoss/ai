@@ -1305,3 +1305,116 @@ fn texts(doc: &Value) -> Vec<String> {
         .map(|l| l["line"].as_str().unwrap().to_string())
         .collect()
 }
+
+/// The lines and gaps of a document, as `(job, line or lost bytes)`, in its order.
+fn told(doc: &Value) -> Vec<(String, String)> {
+    doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            let what = match e["type"].as_str() {
+                Some("line") => e["line"].as_str().unwrap().to_owned(),
+                Some("gap") => format!("gap {}", e["bytes"]),
+                _ => return None,
+            };
+            Some((e["job"].as_str().unwrap().to_owned(), what))
+        })
+        .collect()
+}
+
+/// Every page back from `tail=n` holds at most `n` lines, and together they tell what a read from the start
+/// tells: each line and each gap once, in its order.
+async fn pages_back_tell_it_all(rest: &Rest, sizes: &[usize]) {
+    let full = told(&get(rest, "scope=s&limit=10000").await);
+    assert!(
+        full.iter().any(|(_, what)| what.starts_with("gap ")),
+        "no loss: {full:?}"
+    );
+    for &n in sizes {
+        let mut doc = get(rest, &format!("scope=s&tail={n}")).await;
+        let mut pages = Vec::new();
+        loop {
+            assert!(lines_of(&doc).len() <= n, "tail={n}: {doc}");
+            pages.push(told(&doc));
+            let Some(before) = doc["before"].as_str() else {
+                break;
+            };
+            assert!(pages.len() <= full.len() + 2, "tail={n}: no end");
+            doc = get(rest, &format!("scope=s&tail={n}&before={before}")).await;
+        }
+        pages.reverse();
+        assert_eq!(pages.concat(), full, "tail={n}");
+    }
+}
+
+/// Wait until the file is there, in a job's script.
+fn until(go: &std::path::Path) -> String {
+    format!("while [ ! -e {} ]; do sleep 0.02; done", go.display())
+}
+
+/// Have the job do what `go` lets it, with its log refusing the bytes: they are lost.
+async fn lose_at(points: &Points, go: &std::path::Path) {
+    let tried = points.count("log.append");
+    points.fail("log.append", nix::libc::ENOSPC);
+    std::fs::write(go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while points.count("log.append") == tried {
+        assert!(Instant::now() < deadline, "nothing was appended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A loss at the end of a run is told by the pages back as by a read from the start, when another run's newer
+/// lines fill the newest page and when the run's own lines do.
+#[tokio::test]
+async fn a_loss_at_a_runs_end_is_told_by_the_pages_back() {
+    for other in [0, 10] {
+        let points = Points::new();
+        let execd = Execd::start(&[], &[points.env()]);
+        let a = SocketAddr::V4(execd.addr);
+        let rest = Rest::new(a, None);
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let head = counted("lost", 20, false);
+        let script = format!("{head}; {}; echo 0123456789abcde", until(&go));
+        start_in(a, "s", "lost", &script).await;
+        written(a, "lost", 171).await;
+        if other > 0 {
+            start_in(a, "s", "other", &counted("other", other, false)).await;
+            ended(a, "s", &["other"]).await;
+        }
+        lose_at(&points, &go).await;
+        ended(a, "s", &["lost"]).await;
+        points.clear();
+        pages_back_tell_it_all(&rest, &[1, 3, 7, 19, 20, 21, 100]).await;
+    }
+}
+
+/// A loss in the middle of a run: the lines before it are still reached by the pages back, and its gap is on one
+/// of them. Enough follows it that a tail's first step begins past it.
+#[tokio::test]
+async fn a_loss_in_a_runs_middle_is_told_once_by_the_pages_back() {
+    for (after, sizes) in [(5, &[1, 3, 5, 6, 7][..]), (3000, &[700, 3000, 3005][..])] {
+        let points = Points::new();
+        let execd = Execd::start(&[], &[points.env()]);
+        let a = SocketAddr::V4(execd.addr);
+        let rest = Rest::new(a, None);
+        let dir = tempfile::tempdir().unwrap();
+        let (go, on) = (dir.path().join("go"), dir.path().join("on"));
+        let script = format!(
+            "{}; {}; echo 0123456789abcde; {}; {}",
+            counted("head", 5, false),
+            until(&go),
+            until(&on),
+            counted("tail", after, false),
+        );
+        start_in(a, "s", "lost", &script).await;
+        written(a, "lost", 35).await;
+        lose_at(&points, &go).await;
+        points.clear();
+        std::fs::write(&on, "").unwrap();
+        ended(a, "s", &["lost"]).await;
+        pages_back_tell_it_all(&rest, sizes).await;
+    }
+}

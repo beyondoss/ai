@@ -723,6 +723,8 @@ struct Look {
     last: u64,
     /// The newest segments say nothing ([`crate::log::read::Log::torn`]).
     torn: bool,
+    /// The last thing found was a loss.
+    gap_last: bool,
 }
 
 impl Look {
@@ -782,6 +784,7 @@ impl Look {
                     return Err(e);
                 }
             };
+            self.gap_last = time.is_none();
             self.end = self.end.max(end);
             self.last = time.unwrap_or(self.last).max(self.last);
         }
@@ -858,6 +861,7 @@ fn publish(j: &mut Job, look: &Look) -> bool {
     }
     let (base, end) = (j.out_base, j.out_end);
     j.out_end = j.out_end.max(look.end);
+    j.end_lost = look.gap_last || j.out_end > look.end;
     if let Some((_, lo)) = look.lo {
         j.out_base = j.out_base.max(lo.min(j.out_end));
     }
@@ -1165,6 +1169,8 @@ pub(crate) fn settle_end(
         (None, Some(log_end)) => j.out_end = j.out_end.max(log_end),
         (None, None) => {}
     }
+    // Past what the log shows is a loss too.
+    j.end_lost |= log_end.is_none_or(|log_end| j.out_end > log_end);
     log_end.is_some()
 }
 

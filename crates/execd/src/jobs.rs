@@ -116,6 +116,8 @@ pub(crate) struct Job {
     end_ns: u64,
     /// When the last record of its output was read, as last published.
     last_ns: u64,
+    /// Its output, as last looked at, ends in a loss: a gap is told after its last line.
+    end_lost: bool,
     /// Publishes the output while the job runs ([`output::follow`]).
     follow: Option<Arc<output::Follower>>,
     /// Its numbers say nothing yet: its log has not been looked at since this execd started, or, of an ended
@@ -3167,6 +3169,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 last_ns: 0,
                                 follow: None,
                                 unseen: false,
+                                end_lost: false,
                                 said: None,
                                 told: 0,
                                 notify: None,
@@ -4556,6 +4559,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             last_ns: 0,
             follow: None,
             unseen: false,
+            end_lost: false,
             said: None,
             told: 0,
             mark: e.mark.clone(),
@@ -5289,6 +5293,7 @@ mod retention_policy_tests {
             last_ns: 0,
             follow: None,
             unseen: false,
+            end_lost: false,
             said: None,
             told: 0,
             notify: None,
@@ -5680,6 +5685,7 @@ mod answer_tests {
             last_ns: 0,
             follow: None,
             unseen: false,
+            end_lost: false,
             said: None,
             told: 0,
             notify: None,

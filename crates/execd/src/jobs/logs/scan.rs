@@ -81,6 +81,16 @@ impl Newest {
 /// How often a tail looks again at a job that wrote past everything it was about to scan.
 const TAIL_RESCANS: u8 = 3;
 
+/// Output a scan found gone with output still held before or after it: a loss, as the forward read tells one.
+pub(super) struct Loss {
+    /// Where to read each stream from to meet it: its open line's start, else where the loss begins.
+    from: [u64; 2],
+    /// Where the output goes on.
+    to: u64,
+    /// The time and offset of the first line after it that the scan met.
+    after: Option<(u64, u64)>,
+}
+
 /// One step of a tail's scan of a job: the lines of `[lo, c)`.
 pub(super) struct Window {
     pub(super) lines: Vec<Cand>,
@@ -93,6 +103,8 @@ pub(super) struct Window {
     pub(super) tops: [Option<u64>; 2],
     /// The first parts of the lines of this step a search leaves out.
     pub(super) skipped: Vec<Cand>,
+    /// The losses the step met. None of the lines before one is dropped for it.
+    pub(super) lost: Vec<Loss>,
     /// The scan read to `end`.
     pub(super) ended: bool,
     /// `lo` was the log's first byte: there is nothing older.
@@ -224,6 +236,9 @@ pub(super) async fn window(
     let mut skipped = Vec::new();
     let mut unfinished: [Option<u64>; 2] = [None; 2];
     let mut later: Vec<(Found, Bytes)> = Vec::new();
+    let mut lost: Vec<Loss> = Vec::new();
+    // The first offset this step was given output at, and whether each stream has found where a line starts.
+    let (mut read_from, mut synced) = (None, [false; 2]);
     loop {
         if w.searches() {
             fault::point(At::LogsChunk, Who::Execd).await;
@@ -245,6 +260,8 @@ pub(super) async fn window(
             newest = Newest::new(n, span);
             (verdict, unfinished) = ([None; 2], [None; 2]);
             skipped.clear();
+            lost.clear();
+            (read_from, synced) = (None, [false; 2]);
             begun = true;
         }
         let pending = open.iter().flatten().any(|o| o.line < c);
@@ -288,10 +305,12 @@ pub(super) async fn window(
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
                     None if !has[s] && line_next[s] => Some(end),
+                    // Its line was lost: no line of it that was given goes past.
+                    None if !lost.is_empty() => Some(end),
                     None => None,
                 };
             }
-            let inside = (0..2).any(|s| w.stream[s] && has[s] && skip[s]);
+            let inside = (0..2).any(|s| w.stream[s] && has[s] && !synced[s]);
             let from = if bottom {
                 Some(lo)
             } else if inside {
@@ -322,6 +341,7 @@ pub(super) async fn window(
                 from,
                 at_from,
                 tops,
+                lost,
                 ended: at >= end,
                 bottom,
             }));
@@ -329,19 +349,67 @@ pub(super) async fn window(
         let max = usize_of(end - at).min(CHUNK);
         let (guard, window) = src.read_on(out, at, max, end).await?;
         out = guard;
-        // Nothing, or all that was to be scanned is gone: the run is read from its start.
-        if window.data.is_empty() || (window.from > at && window.from >= c) {
+        // Nothing to go on. Of a job still writing, where its output goes on is not published yet.
+        if window.data.is_empty() && (window.from <= at || !sealed) {
             return Ok(None);
         }
-        // Output dropped under the scan: begin again at what is held, which is further on each time.
+        // Output is gone from here to `window.from`: a loss, or the log let go of its oldest under the scan.
         if window.from > at {
-            (held, begun) = (window.from, false);
-            continue;
+            // Let go: what this step was given is gone too.
+            let mut evicted = false;
+            if let Some(first) = read_from {
+                let (guard, probe) = src.read(out, first, 1).await?;
+                out = guard;
+                evicted = probe.from > first;
+            }
+            if evicted {
+                // All that was to be scanned is gone: the run is read from its start.
+                if window.from >= c {
+                    return Ok(None);
+                }
+                // Begin again at what is held, which is further on each time.
+                (held, begun) = (window.from, false);
+                continue;
+            }
+            // Where it began is not in this step: a longer one finds it.
+            if read_from.is_none() && at == lo && lo > base {
+                return Ok(Some(Window {
+                    lines: Vec::new(),
+                    skipped: Vec::new(),
+                    lost: Vec::new(),
+                    from: None,
+                    at_from: 0,
+                    tops: [None; 2],
+                    ended: false,
+                    bottom: false,
+                }));
+            }
+            if !sealed && read_from.is_none() && window.from >= c {
+                return Ok(None);
+            }
+            // The forward read's rule ([`Src::evict`]): a line open across it is dropped, and what comes
+            // after is read from where a line begins.
+            lost.push(Loss {
+                from: [OUT, ERR].map(|s| open[s].as_ref().map_or(at, |o| o.start)),
+                to: window.from,
+                after: None,
+            });
+            open = [None, None];
+            unfinished = [None; 2];
+            line_next = window.starts;
+            skip = window.starts.map(|starts| !starts);
+            synced = [true; 2];
+            at = window.from;
+            if window.data.is_empty() {
+                continue;
+            }
         }
+        read_from.get_or_insert(window.from);
         if at == lo {
             line_next = window.starts;
             if bottom {
                 skip = window.starts.map(|s| !s);
+                synced = window.starts;
             }
         }
         let next = window.from + window.data.len() as u64;
@@ -365,7 +433,14 @@ pub(super) async fn window(
                     skip[s] = false;
                     piece = piece.slice(i + 1..);
                     a += i as u64 + 1;
-                    first[s] = a;
+                    if !synced[s] {
+                        (synced[s], first[s]) = (true, a);
+                    }
+                }
+                if !piece.is_empty() {
+                    for loss in lost.iter_mut().filter(|l| l.after.is_none() && l.to <= a) {
+                        loss.after = Some((line_key(&marks, born, a).time, a));
+                    }
                 }
                 split_lines(&mut open[s], a, piece, &mut |start, line, text, partial| {
                     let found = Found {
@@ -440,11 +515,13 @@ pub(super) async fn step_back(
         let mut lines: Vec<u64> = win.lines.iter().map(|l| l.line).collect();
         lines.sort_unstable();
         lines.dedup();
-        lines.retain(|&line| line < of);
+        // Context does not reach across a loss.
+        let past = win.lost.iter().map(|l| l.to).filter(|&to| to <= of).max();
+        lines.retain(|&line| line < of && past.is_none_or(|to| line >= to));
         found += lines.len() as u64;
         start = start.min(lines.first().copied().unwrap_or(start));
         c = from.min(c);
-        if win.bottom {
+        if win.bottom || past.is_some() {
             break;
         }
     }
@@ -461,16 +538,19 @@ impl Reader {
         // Per job: how far down it was scanned, the next step's depth, and each stream's last whole line.
         let mut at: Vec<(u64, u64, [Option<u64>; 2])> = Vec::with_capacity(self.srcs.len());
         for (i, src) in self.srcs.iter_mut().enumerate() {
-            let (base, end, sealed, unseen, last_ns, output) = {
+            let (base, end, sealed, unseen, last_ns, newest_ns, output) = {
                 let j = locked(&src.cell);
                 let output = j.output.clone();
                 src.over = j.k.ended();
+                j.stamp_end();
                 (
                     bounds(&j).0,
                     bounds(&j).1,
                     src.over,
                     j.unseen,
                     j.last_ns,
+                    // A loss at its end is told at the end, after its last line.
+                    if j.end_lost { j.end_ns } else { j.last_ns },
                     output,
                 )
             };
@@ -480,7 +560,7 @@ impl Reader {
                 // A log not looked at since a look failed says nothing of how new its last line is: it is read
                 // first, and says what it holds or why it cannot.
                 time: if sealed && !unseen {
-                    item_time(last_ns, src.born)
+                    item_time(newest_ns, src.born)
                 } else {
                     u64::MAX
                 },
@@ -521,6 +601,8 @@ impl Reader {
         let mut tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         // What the steps met that a search leaves out.
         let mut skipped: Vec<Cand> = Vec::new();
+        // The losses they met, each with its run and the key its gap is told at.
+        let mut lost: Vec<(usize, [u64; 2], Key)> = Vec::new();
         // Where a search out of time stopped: every line at or after it was read, none before it.
         let mut stopped = None;
         while let Some(Ranked(bound, i)) = unread.pop() {
@@ -587,6 +669,25 @@ impl Reader {
                         newest.hold(line);
                     }
                     skipped.extend(win.skipped);
+                    for loss in win.lost {
+                        // With no line met after it: the one the last step began at, or the run's end.
+                        let (time, pos) = loss.after.unwrap_or_else(|| {
+                            if c < end {
+                                (bound.time, c)
+                            } else if sealed {
+                                (locked(&self.srcs[i].cell).end_ns, end)
+                            } else {
+                                (u64::MAX, end)
+                            }
+                        });
+                        let key = Key {
+                            time,
+                            job: self.srcs[i].born,
+                            pos,
+                            rank: GAP,
+                        };
+                        lost.push((i, loss.from, key));
+                    }
                     bottomed[i] = win.bottom;
                     (
                         from,
@@ -681,6 +782,17 @@ impl Reader {
                         }
                     }
                     src.resumed[s] = None;
+                }
+            }
+            // A loss whose gap is on this page is read from where it began, so the forward read meets it.
+            for (_, from, _) in lost
+                .iter()
+                .filter(|(run, _, key)| *run == i && !given(key, &mark) && span.holds(key))
+            {
+                for s in [OUT, ERR] {
+                    if self.want.stream[s] && from[s] < src.below[s] {
+                        (src.below[s], src.resumed[s]) = (from[s], None);
+                    }
                 }
             }
             src.at = (0..2)
