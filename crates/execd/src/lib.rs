@@ -880,11 +880,13 @@ impl Handle {
             use fault::{At, Who};
             fault::point(At::StopSaved, Who::Execd).await;
         }
+        // A cgroup whose removal is still queued, a finished command's too, would outlive the process. One wait for
+        // all of them, so they share what a late stop still gets.
         if stop == job_kernel::Stop::Term {
             jobs::release_stopped(ended, by).await;
+        } else {
+            let _ = tokio::time::timeout_at(jobs::at_least_once(by), fence::removed()).await;
         }
-        // A finished command's cgroup may still be queued: it would outlive the process.
-        let _ = tokio::time::timeout_at(jobs::at_least_once(by), fence::removed()).await;
         // Off the runtime: a disk that does not answer must not hold the caller past `by`. What is left is
         // removed by the next start.
         let ctx = self.ctx.clone();

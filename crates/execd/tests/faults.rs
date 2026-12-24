@@ -1410,6 +1410,8 @@ async fn a_keeper_that_does_not_answer_holds_nobody_when_no_thread_can_be_made()
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     let points = Points::new();
+    // From the start, so that no thread is left over from before to read the job's output with.
+    points.fail("proc.thread", nix::libc::EAGAIN);
     let e = Execd::start(&settings, &[points.env()]);
     // Stopped before the job's end asks it, continued however the test ends.
     struct Cont(Pid);
@@ -1420,7 +1422,6 @@ async fn a_keeper_that_does_not_answer_holds_nobody_when_no_thread_can_be_made()
     }
     let _cont = Cont(keeper);
     kill(keeper, Signal::SIGSTOP).unwrap();
-    points.fail("proc.thread", nix::libc::EAGAIN);
     let to = addr(&e);
     let body = job_op(json!({ "op": "kill", "ids": ["j"], "grace_ms": 100 }));
     let stopped = tokio::spawn(async move { post(to, &[], &body).await });
@@ -1442,6 +1443,8 @@ async fn a_keeper_that_does_not_answer_holds_nobody_when_no_thread_can_be_made()
     assert_eq!(call(&e, job_op(json!({ "op": "list" }))).await.status, 200);
     kill(keeper, Signal::SIGCONT).unwrap();
     assert_eq!(stopped.await.unwrap().status, 200);
+    // Output is read on a thread of its own, and a read is refused while none can be made.
+    points.release("proc.thread");
     until("the job's end", || async {
         read(&e, "j", 0).await.state == "ended"
     })
