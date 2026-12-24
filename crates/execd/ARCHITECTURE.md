@@ -2011,10 +2011,16 @@ for a signal in one-shot, a late background write possibly lost in one-shot) are
     Ledger writes have a thread of their own. `tests/faults.rs` (`..._when_no_thread_can_be_made`), `tests/job_fence.rs`
     (`a_held_cgroup_call_holds_no_request`, `a_stop_reaches_its_group_while_a_removal_hangs_and_no_thread_can_be_made`,
     `a_held_cgroup_kill_in_a_signal_does_not_hold_the_reaper`).
-    **Still on a serving thread**: a job start's spool (`Spool::create`, its directories and room), reads of `cgroup.procs`
-    and `cgroup.events`, `log.list` on the follow path, a restart's recovery (before anything is served), and the making
-    of threads themselves. The reaper takes `REAPING` exclusively on a serving thread; a signal holds it shared across a
-    `/proc` scan, never across `cgroup.kill`.
+  - a job start makes its spool on a thread that makes spawns (`proc::on_disk`), at most half of them at once, so a
+    hung jobs directory leaves commands their spawns. The pipes' keeper gets the directory as that thread opened it. A
+    spool made for a start that was called off is removed on `execd-wait` (`spool::Fresh`). `tests/spawn_threads.rs`
+    (`a_start_held_at_its_spool_directory_holds_no_request` and the tests after it).
+    **Still on a serving thread**: a restart's recovery (before anything is served), the making of threads themselves,
+    and the watch put on a job's log directory when it is first followed. Reads of `cgroup.procs` and `cgroup.events`
+    stay there: in Linux 6.12 they take `css_set_lock`, a spinlock, or nothing, never `cgroup_mutex`
+    (`kernel/cgroup/cgroup.c`: `css_task_iter_start`, `cgroup_events_show`). A follower's read on the runtime takes only
+    what the page cache holds (`log.nowait`); it lists and opens logs on reader threads. The reaper takes `REAPING`
+    exclusively on a serving thread; a signal holds it shared across a `/proc` scan, never across `cgroup.kill`.
 
 ### Descriptor exhaustion, the cap on requests in flight, and job output off the runtime
 

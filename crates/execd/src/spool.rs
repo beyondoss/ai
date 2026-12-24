@@ -379,9 +379,15 @@ mod tests {
         let _ = &base;
         let root = jobs.stable().path().to_path_buf();
         std::os::unix::fs::symlink(victim.path(), root.join("planted")).unwrap();
-        let gone = Spool::create(jobs.stable(), "gone").unwrap();
+        let (gone, _) = Spool::create(jobs.stable(), "gone")
+            .unwrap()
+            .take()
+            .unwrap();
         // A job's directory name replaced by a link, then the job removed.
-        let swapped = Spool::create(jobs.stable(), "swapped").unwrap();
+        let (swapped, _) = Spool::create(jobs.stable(), "swapped")
+            .unwrap()
+            .take()
+            .unwrap();
         fs::rename(root.join("swapped"), root.join("swapped.moved")).unwrap();
         std::os::unix::fs::symlink(victim.path(), root.join("swapped")).unwrap();
         swapped.remove();
@@ -494,6 +500,26 @@ mod tests {
     }
 }
 
+/// A spool just made, which no job holds yet, and its directory held open. Dropped (its start was called off), it is
+/// removed on a spare, wherever the drop is.
+pub(crate) struct Fresh(Option<(Spool, OwnedFd)>);
+
+impl Fresh {
+    /// The job's from here: its removal is the job's.
+    pub fn take(mut self) -> Option<(Spool, OwnedFd)> {
+        self.0.take()
+    }
+}
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        if let Some((spool, _)) = self.0.take() {
+            let remove = fault::context::carried_fn(move || spool.remove());
+            crate::proc::on_spare(crate::proc::Spare::Wait, Box::new(remove));
+        }
+    }
+}
+
 /// One job's spool directory, named relative to its held base (`spool::Base`): its files are made
 /// through a descriptor of the directory itself, and every later open goes through the base's
 /// descriptor (`/proc/self/fd/<base>/<mark>`), so no name swapped in above the base is followed.
@@ -509,7 +535,7 @@ pub(crate) struct Spool {
 impl Spool {
     /// Create `<base>/<mark>`, `0700`: the keeper makes the job's log in it. **A disk with no room for that
     /// refuses the start** rather than leaving a job that only waits: a byte is written and taken away.
-    pub fn create(base: &Base, mark: &str) -> io::Result<Self> {
+    pub fn create(base: &Base, mark: &str) -> io::Result<Fresh> {
         const ROOM: &str = "room";
         let dir = base.make_dir(mark)?;
         let spool = Self {
@@ -542,7 +568,7 @@ impl Spool {
             .map_err(io::Error::from)
         });
         match room {
-            Ok(()) => Ok(spool),
+            Ok(()) => Ok(Fresh(Some((spool, dir)))),
             Err(e) => {
                 spool.remove();
                 Err(e)

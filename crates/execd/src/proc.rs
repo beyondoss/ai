@@ -151,6 +151,10 @@ static SPAWNER_THREADS: (Mutex<Spawners>, std::sync::Condvar) = (
     std::sync::Condvar::new(),
 );
 
+/// The other calls a spawner thread may be in at once ([`on_disk`]): the rest are left to spawns, which a hung jobs
+/// directory must not stop.
+static DISK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SPAWNS_AT_ONCE / 2);
+
 /// The reaper has left something for when no spawn is under way: a spawn's end wakes it.
 static OWED: AtomicBool = AtomicBool::new(false);
 
@@ -408,6 +412,25 @@ impl Drop for Birth {
             BORN.notify_one();
         }
     }
+}
+
+/// `f`, a start's calls on the jobs directory, on a thread that makes spawns: its disk can hang, and no thread that
+/// serves waits on it. Not begun for a caller that has left. A caller that leaves later drops the answer, here or
+/// there, so `T`'s drop must neither block nor leave anything behind. `None`: it panicked.
+pub(crate) async fn on_disk<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    // Never closed: the permit is there. It goes with the thread, which may outlive the caller.
+    let permit = DISK.acquire().await;
+    let f = crate::fault::context::carried_fn(f);
+    let (tx, rx) = oneshot::channel();
+    on_spawner(Box::new(move || {
+        let _permit = permit;
+        if !tx.is_closed() {
+            drop(tx.send(f()));
+        }
+    }));
+    rx.await.ok()
 }
 
 /// `make`, a spawn, on a thread that is not one that serves ([`on_spawner`]): the caller waits for the
