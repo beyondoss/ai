@@ -973,7 +973,7 @@ process, and the group number may be an unrelated group's, so a different boot's
 | ------------------------ | ----- | ------------------------------------------------------------------------------ |
 | ended                    | any   | in the table exactly as it ended: code, signal and time (R1)                   |
 | running or exited        | alive | adopted as saved, its group held for signals and watched until it empties (R2) |
-| running                  | gone  | ended with the status its parent left (R6), else `-1` (`LOST_CODE`) (R3)       |
+| running                  | gone  | ended with the status its parent left this boot (R6), else `-1` (R3)           |
 | exited                   | gone  | ended with the shell's saved code and signal (R3)                              |
 | no group yet, or removed |       | not in the table (R4)                                                          |
 
@@ -1064,7 +1064,8 @@ output. So an end a caller has seen:
   added to an end, n=150) and about 5 ms on an EC2 gp3 root volume, and as long as the disk takes on a slow one. It comes
   back with whatever of the output reached the disk. A start has the same window. A job whose shell had exited before its
   group did, and whose row already said so durably, comes back with the shell's status instead, its output best effort
-  like a running job's.
+  like a running job's. The status a keeper left in the spool is not synced and is believed only in the boot that
+  saved the row (`left_in_boot`): a power loss can keep that file and take the output.
 
 Waiting for the sync before the announcement cost every job's end that much (p50 2.2 to 18.2 ms, p95 3.1 to 26.6 ms),
 and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its

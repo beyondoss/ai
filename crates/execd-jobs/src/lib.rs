@@ -1455,6 +1455,16 @@ pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option
     }
 }
 
+/// R6: what a job's parent left in its spool is believed only in the boot that saved the row (`same_boot`). The
+/// status file is not synced: a power loss can keep it and take the output written before it.
+pub fn left_in_boot(same_boot: bool, left: Option<(i32, Option<i32>)>) -> (r: Option<(i32, Option<i32>)>)
+    ensures
+        same_boot ==> r == left,
+        !same_boot ==> r is None,
+{
+    if same_boot { left } else { None }
+}
+
 /// R3b: whether a saved job's processes can still be running: only if the machine is the boot that saved
 /// them (`same_boot`) and the OS finds them (`os_alive`). A different boot (a sandbox woken from a memory-loss
 /// sleep boots again) kills every process, and its group numbers are free to be anyone's, so the OS's answer
@@ -3925,7 +3935,13 @@ impl<C: Eq> Eq for Table<C> {}
 
 #[cfg(test)]
 mod adopted_status_tests {
-    use super::adopted_status;
+    use super::{adopted_status, left_in_boot};
+
+    #[test]
+    fn a_status_left_in_another_boot_is_not_believed() {
+        assert_eq!(left_in_boot(true, Some((3, None))), Some((3, None)));
+        assert_eq!(left_in_boot(false, Some((3, None))), None);
+    }
 
     /// R6 (red under `mut_adopted_status_lost`): what the job's parent left is the job's status where the row
     /// has none; the row's own stands before it; with neither, none, or the lost one

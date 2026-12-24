@@ -1085,6 +1085,42 @@ async fn a_job_saved_running_by_another_boot_ends_lost_and_its_group_is_left_alo
         .unwrap();
 }
 
+/// R6 after a machine crash: the status a keeper left while no execd ran is not synced, and another boot does not
+/// believe it. The job is lost (`-1`), not ended with a status over output that may be gone.
+#[tokio::test]
+async fn a_status_left_in_another_boot_is_not_the_jobs() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
+    let a1 = SocketAddr::V4(first.addr);
+    let pgid = start(a1, "gone", "sleep 1; exit 3").await;
+    saved_running(&s, "gone").await;
+    crash(&mut first);
+    until_group_gone(pgid).await;
+
+    let other = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
+    let a2 = SocketAddr::V4(other.addr);
+    assert_eq!(
+        state_of(a2, "gone").await.unwrap(),
+        ("ended".to_string(), json!(-1))
+    );
+}
+
+/// The job's group has no process left: its keeper has collected the shell and left its status.
+async fn until_group_gone(pgid: impl std::fmt::Display) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(Instant::now() < deadline, "group {pgid} never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A job lost at a memory-loss wake (saved running by another boot, ended `-1`) keeps its output: the lines it wrote
 /// before the sleep are read after it. Red on main (the spool of a restored job was swept) and under
 /// `mut_lost_job_drops_output`.

@@ -190,6 +190,14 @@ impl<'h> Index<'h> {
                 Event::Calm => {}
             }
         }
+        // An answer to a request sent before execd died was made before it died, whenever it was read.
+        for c in &mut calls {
+            if let Some((at, _)) = &mut c.answer
+                && let Some(d) = deaths.iter().find(|d| (c.sent + 1..*at).contains(d))
+            {
+                *at = d - 1;
+            }
+        }
         Self {
             h,
             calls,
@@ -213,12 +221,8 @@ impl<'h> Index<'h> {
     /// Whether what the ledger held at event `at` is still held after every later power loss. `claim`:
     /// a keyed start's, which is synced before anything is spawned. Any other change is held once a sync
     /// pass that began after it has ended: a slow pass under way at the time does not cover it.
-    ///
-    /// `sent` is where the change was asked for and `at` where its answer was read. A cut between the two
-    /// takes the change as well: an answer on its way when execd died is read after the cut, and no sync
-    /// that began after it can have ended before.
-    fn kept_through_loss(&self, sent: usize, at: usize, claim: bool) -> bool {
-        self.losses.iter().filter(|l| **l > sent).all(|l| {
+    fn kept_through_loss(&self, at: usize, claim: bool) -> bool {
+        self.losses.iter().filter(|l| **l > at).all(|l| {
             let mut began = false;
             self.h.ledger_durable
                 && (claim
@@ -1787,7 +1791,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         // Where it was first accepted, and whether by a claim.
         let accepted = ix.calls.iter().find_map(|c| match c.answer {
             Some((at, Answer::Started { run: r, .. })) if r == run && c.scope == scope => {
-                Some((c.sent, at, matches!(c.op, Op::Start { key: Some(_), .. })))
+                Some((at, matches!(c.op, Op::Start { key: Some(_), .. })))
             }
             _ => None,
         });
@@ -1801,10 +1805,10 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
             matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
         }) && ix.faulted.is_some();
         // An accepted job stays listed until a removal, with its own status or the one that says it is lost.
-        if let Some((sent, at, claim)) = accepted
+        if let Some((at, claim)) = accepted
             && !ix.removal_asked(run)
         {
-            let kept = ix.kept_through_loss(sent, at, claim) && !unsaved;
+            let kept = ix.kept_through_loss(at, claim) && !unsaved;
             match ix.list(scope) {
                 None => {
                     v.not_judged.insert(Promise::P10);
@@ -1840,7 +1844,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         for c in &ix.calls {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
             let lost = c.answer.is_some_and(|a| {
-                !ix.kept_through_loss(c.sent, a.0, false)
+                !ix.kept_through_loss(a.0, false)
                     || (*a.1 == Answer::Unsaved && ix.faulted.is_some())
             });
             // A loss that is said is not a silent one: the caller asks again.

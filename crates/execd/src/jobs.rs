@@ -4333,7 +4333,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             }
             _ => None,
         };
-        let left = dir.and_then(term::read_status);
+        // Everything below reads the keeper's file through this. The read above (`owed`) does not: it only says
+        // whether a status is still to come, and no job of another boot is alive whatever it says
+        // (`alive_in_boot`). Those of a supervisor follow a start or an adoption, both of this boot. A keeper's
+        // verdict on the output (`pipes::verdict_left`) is read in any boot: it can only add a gap, or say where
+        // the output ended, past which the reader is told a gap.
+        let left = kernel::left_in_boot(same_boot, dir.and_then(term::read_status));
         let status = left.filter(|_| e.term.is_some());
         let keeper =
             kernel::keeper_of(e.term.is_some(), met.as_ref().map(term::Met::reply), status);
@@ -4384,7 +4389,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     break;
                 }
                 for pid in marked {
-                    if let Ok(raw) = i32::try_from(pid) {
+                    // 0 is a process outside our pid namespace, and `kill(0)` is our own group.
+                    if let Ok(raw @ 1..) = i32::try_from(pid) {
                         let _ = nix::sys::signal::kill(
                             nix::unistd::Pid::from_raw(raw),
                             Signal::SIGKILL,

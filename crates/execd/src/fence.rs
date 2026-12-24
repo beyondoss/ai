@@ -434,7 +434,13 @@ impl Fence {
             if members.is_empty() {
                 return;
             }
-            for pid in members.into_iter().filter_map(|p| i32::try_from(p).ok()) {
+            // 0 is a process outside our pid namespace: `kill(0)` would signal our own group. It stays a
+            // member, so the cgroup is not taken for empty.
+            for pid in members
+                .into_iter()
+                .filter_map(|p| i32::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
                 // Already gone is as good.
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid),

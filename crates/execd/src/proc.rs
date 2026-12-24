@@ -866,7 +866,8 @@ pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
         others
     };
     for pid in others {
-        if let Ok(raw) = i32::try_from(pid) {
+        // 0 is a process outside our pid namespace, and `kill(0)` is our own group.
+        if let Ok(raw @ 1..) = i32::try_from(pid) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), sig);
         }
     }
