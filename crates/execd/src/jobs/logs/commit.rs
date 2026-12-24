@@ -9,7 +9,7 @@ use super::order::Ranked;
 use super::source::Src;
 use execd_jobs::logs::{
     AnswerEnd, CURSOR_BYTES, Key, answer_more, cursor_lists, judged_mark, may_omit, page_cuts,
-    search_stops, vanished_owes,
+    reread_paid, search_stops, vanished_owes,
 };
 
 impl Reader {
@@ -164,6 +164,11 @@ impl Reader {
     /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
     pub(super) fn may_stop(&self) -> bool {
         if !self.spent() {
+            return false;
+        }
+        // A run resumed by the mark is read before anything after it: one not read yet is still to be got back to.
+        let caught_up = !self.srcs.iter().any(|s| s.started && s.back_by_mark());
+        if !reread_paid(self.again, self.read, caught_up) {
             return false;
         }
         let doc = self.cursor_doc();

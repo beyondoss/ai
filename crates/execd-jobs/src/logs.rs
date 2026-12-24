@@ -979,6 +979,17 @@ pub fn long_part(searching: bool, too_long: bool, first: bool) -> (r: LongPart)
 // A search's time budget.
 // ---------------------------------------------------------------------------------------------
 
+/// LG29, LG43: whether an answer has read enough to end. A cursor names only so many runs, so an answer reads
+/// the others `again` to get back to where the last one ended. It ends once it has read all of those (`caught_up`)
+/// and as much besides: however little time an answer has, all of them read at most twice what one would, where
+/// ending at the first entry read the same bytes once for each run.
+pub fn reread_paid(again: u64, read: u64, caught_up: bool) -> (r: bool)
+    ensures
+        r <==> (again == 0 || (caught_up && again <= read && again <= read - again)),
+{
+    again == 0 || (caught_up && again <= read && again <= read - again)
+}
+
 /// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `later`: the
 /// cursor it would give is past the one it was given (its mark is later, or a run it names is further on), so an
 /// answer that says `more` always comes with a cursor that is different and later.

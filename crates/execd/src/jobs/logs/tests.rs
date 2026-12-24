@@ -1119,9 +1119,23 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
 #[tokio::test]
 async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side() {
     let _shared = CROWD.read().await;
+    gets_through_side_by_side(1000, None).await;
+}
+
+/// LG29, LG43: the same on a machine so slow that an answer's time is gone at its first read. What an answer
+/// reads again to get back to where the last one ended does not come out of that time.
+#[tokio::test]
+async fn a_search_whose_answers_have_no_time_reads_little_more_than_is_held() {
+    let _shared = CROWD.read().await;
+    gets_through_side_by_side(100, Some(Duration::ZERO)).await;
+}
+
+/// `runs` runs that wrote side by side and ended, searched for what none says, by answers that each read for
+/// `budget`.
+async fn gets_through_side_by_side(runs: u64, budget: Option<Duration>) {
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
-    let mut jobs: Vec<Modelled> = (0..1000)
+    let mut jobs: Vec<Modelled> = (0..runs)
         .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
         .collect();
     let chunk = format!("{}\n", "h".repeat(200)).repeat(5);
@@ -1132,7 +1146,7 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
         }
         j.end(3_000_000_000);
     }
-    let held = 4 * 1000 * chunk.len() as u64;
+    let held = 4 * runs * chunk.len() as u64;
     let before = super::source::READ.get();
     let mut cursor: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
@@ -1141,7 +1155,7 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
         let mut query = absent();
         query.cursor.clone_from(&cursor);
         let began = std::time::Instant::now();
-        let a = ask(&ctx, query).await;
+        let a = ask_reading(&ctx, query, budget).await;
         answers += 1;
         assert!(
             began.elapsed() < Duration::from_secs(10),
@@ -1157,7 +1171,7 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
         assert!(answers < 100, "reading on does not end");
     }
     let read = super::source::READ.get() - before;
-    println!("1000 runs: {answers} answers, {read} bytes read of {held} held");
+    println!("{runs} runs: {answers} answers, {read} bytes read of {held} held");
     assert!(read < 4 * held, "{read} bytes read of {held} held");
 }
 
