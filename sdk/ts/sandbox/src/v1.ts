@@ -91,6 +91,14 @@ export function errorOf(
   return {};
 }
 
+/** What an error says for a refusal: execd's own `message` when `body` is its error shape, else `body` as it is. */
+export function said(body: string): string {
+  const { message } = errorOf(body);
+  return typeof message === "string" && message !== ""
+    ? message.slice(0, 400)
+    : body;
+}
+
 /** A `/v1/files*` refusal as the error class of its code. `prefix` says what was being done. */
 export function fileError(
   prefix: string,

@@ -68,6 +68,7 @@ import {
   isObject,
   type Operations,
   predates,
+  said,
   type Schemas,
   target,
   type Unchecked,
@@ -370,8 +371,10 @@ export class HttpTransport implements Transport {
       ex.close();
     }
     if (status === 405) throw predates();
-    const detail = excerpt(body);
-    const msg = `exec endpoint ${this.url} returned ${status}: ${detail}`;
+    const quoted = excerpt(body);
+    const msg = `exec endpoint ${this.url} returned ${status}: ${
+      said(refusalText(body))
+    }`;
     const after = retryAfterOf(ex.res);
     const typed = <E extends SandboxError>(e: E): E =>
       withAnswer(e, status, text(body), after);
@@ -380,7 +383,7 @@ export class HttpTransport implements Transport {
     }
     // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so `over` is then the
     // client's own verdict that the answer was too large (the command ran).
-    if (status === 422 && (over || detail.includes("cap"))) {
+    if (status === 422 && (over || quoted.includes("cap"))) {
       throw typed(withStatus(new TooLargeError(msg), status));
     }
     throw typed(new EndpointError(msg, status));
@@ -1291,6 +1294,15 @@ export function excerpt(body: Uint8Array): string {
   return out;
 }
 
+/**
+ * A refusal's body, for the layer that reads its `code` and words the error (`said`): execd's error shape whole, so
+ * that it still parses, and anything else as much as an error quotes.
+ */
+function refusalText(body: Uint8Array): string {
+  const whole = text(body);
+  return errorOf(whole).message === undefined ? excerpt(body) : whole;
+}
+
 /** The error for an answer past the response cap: the command ran. */
 function tooLarge(url: string, cap: number): TooLargeError {
   return new TooLargeError(
@@ -1711,7 +1723,7 @@ class HttpJobs implements JobOps {
         return {
           status,
           retryAfterS: retryAfterOf(ex.res),
-          detail: excerpt(r.body),
+          detail: refusalText(r.body),
           refusal: refusalOf(status, r.body, this.t.sandboxId),
           lines: (async function*() {})(),
           close: () => {},
@@ -1930,10 +1942,7 @@ class HttpJobs implements JobOps {
         if (markMismatch(e)) throw otherJob(id, e);
         // A `DELETE` that could not stop everything keeps the job and names what is left.
         if (e instanceof EndpointError && e.code === "survivors") {
-          const said: Unchecked<Schemas["Error"]["error"]> = errorOf(
-            e.detail.slice(e.detail.indexOf("{")),
-          );
-          return parseSurvivors(said.survivors);
+          return parseSurvivors(errorOf(e.wire?.body ?? "").survivors);
         }
         throw e;
       }
@@ -2064,7 +2073,7 @@ class HttpJobs implements JobOps {
           error: STDIN_WORDS.get(code)
             ?? (typeof said.message === "string" ? said.message : ""),
         },
-        detail: excerpt(r.body),
+        detail: refusalText(r.body),
       };
     } finally {
       ex.close();

@@ -15,6 +15,7 @@ import { Kernel } from "./kernel/kernel.js";
 import type { WEvent, WFault } from "./kernel/kernel.js";
 import { pause } from "./time.js";
 import type { StdinWritten } from "./transport.js";
+import { said } from "./v1.js";
 
 /**
  * A stdin write, followed by the client kernel (`crates/job-client`, `write.rs`, proven in Verus, run as WASM).
@@ -58,11 +59,11 @@ function faultClass(
   detail: string,
   id: string,
 ): SandboxError {
-  const said = detail === "" ? `status ${status}` : detail;
-  const stdin = `job stdin: ${said}`;
+  const words = detail === "" ? `status ${status}` : said(detail);
+  const stdin = `job stdin: ${words}`;
   switch (fault) {
     case "job_gone":
-      return new JobGoneError(`job ${id}: ${said}`, id);
+      return new JobGoneError(`job ${id}: ${words}`, id);
     case "no_stdin":
       return new StdinClosedError(stdin, "never_opened");
     case "closed":
@@ -73,16 +74,16 @@ function faultClass(
       return new StdinGapError(stdin, held);
     case "too_large":
     case "invalid":
-      return new InvalidRequestError(said);
+      return new InvalidRequestError(words);
     case "auth":
-      return new AuthError(said);
+      return new AuthError(words);
     case "protocol":
       return status === 0
-        ? new ProtocolError(said)
-        : new EndpointError(said, status);
+        ? new ProtocolError(words)
+        : new EndpointError(words, status);
     case "sandbox_gone":
     case "session_ended":
-      return new EndpointError(said, status);
+      return new EndpointError(words, status);
     case "cancelled":
       return new TransportError(`job ${id}: the write was stopped`);
   }

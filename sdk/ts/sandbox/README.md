@@ -119,7 +119,7 @@ Trees move as one `tar` stream over `/v1/files/archive`: modes, mtimes and symli
 
 An upload overwrites what has the same name, keeps the rest, and is all or nothing: nothing changes until the whole tar has arrived and been checked. A file where a directory is, or the reverse, is `ArchiveConflictError`. If applying it fails part-way, `PartialUploadError` says what is in place (`applied`) and what is not (`notApplied`).
 
-The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A name that is not UTF-8 is written by its bytes (a system that refuses such a name says which one). A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
+The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), a symlink whose target is absolute or leads out of `localDir`, or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A name that is not UTF-8 is written by its bytes (a system that refuses such a name says which one). A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
 
 ### Jobs
 

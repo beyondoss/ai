@@ -298,19 +298,33 @@ function unsafeMember(name: Uint8Array, why: string): SandboxError {
 function components(name: Uint8Array): Uint8Array[] | string {
   if (name.includes(0)) return "it has a NUL";
   if (name[0] === 0x2f) return "it is absolute";
+  const out = split(name);
+  return out.some(isParent) ? "it has a \"..\" component" : out;
+}
+
+const isParent = (c: Uint8Array): boolean =>
+  c.length === 2 && c[0] === 0x2e && c[1] === 0x2e;
+
+/** The components of a path, without the empty ones and `.`. */
+function split(path: Uint8Array): Uint8Array[] {
   const out: Uint8Array[] = [];
   let start = 0;
-  for (let i = 0; i <= name.length; i++) {
-    if (i < name.length && name[i] !== 0x2f) continue;
-    const c = name.subarray(start, i);
+  for (let i = 0; i <= path.length; i++) {
+    if (i < path.length && path[i] !== 0x2f) continue;
+    const c = path.subarray(start, i);
     start = i + 1;
-    if (c.length === 0 || (c.length === 1 && c[0] === 0x2e)) continue;
-    if (c.length === 2 && c[0] === 0x2e && c[1] === 0x2e) {
-      return "it has a \"..\" component";
-    }
-    out.push(c);
+    if (c.length > 0 && !(c.length === 1 && c[0] === 0x2e)) out.push(c);
   }
   return out;
+}
+
+/** Whether `path` is a directory itself, not a link to one. */
+function isRealDirectory(path: Buffer): boolean {
+  try {
+    return fs.lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** `dir` and the components below it, as a path of bytes. */
@@ -394,6 +408,34 @@ export class Extractor implements TarSink {
     return false;
   }
 
+  /**
+   * Refuse a link that leads out of the root, read from where it stands. A `..` is followed only out of a
+   * directory that is there as itself: such a directory is never replaced, while any other name may be, or become,
+   * a link whose own target is what `..` would then leave. Every link written passes this, so going through one
+   * stays inside.
+   */
+  private contain(
+    name: Uint8Array,
+    target: Uint8Array,
+    comps: Uint8Array[],
+  ): void {
+    const refuse = (why: string) =>
+      unsafeMember(name, `its link target ${shown(target)} ${why}`);
+    if (target[0] === 0x2f) throw refuse("is absolute");
+    const at = comps.slice(0, -1);
+    for (const c of split(target)) {
+      if (!isParent(c)) {
+        at.push(c);
+      } else if (
+        at.length > 0 && isRealDirectory(below(Buffer.from(this.root), at))
+      ) {
+        at.pop();
+      } else {
+        throw refuse("leads out of the folder");
+      }
+    }
+  }
+
   private isDirectory(path: Buffer): SandboxError {
     return new IsDirectoryError(
       `${shown(path)}: Is a directory (os error 21)`,
@@ -446,6 +488,7 @@ export class Extractor implements TarSink {
       }
       case T_SYMLINK: {
         const path = this.parents(e.name, comps);
+        this.contain(e.name, e.link, comps);
         if (this.clear(path)) throw this.isDirectory(path);
         try {
           fs.symlinkSync(Buffer.from(e.link), path);
