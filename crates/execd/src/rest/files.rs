@@ -306,12 +306,12 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
             }
         }
     };
+    let conn = call.parts.extensions.get::<Transport>().cloned();
     // One writer at a time per path (K4): taken before the body is read, held by the job until it is done.
     let guard = match op {
-        Op::FileWrite | Op::FileDelete => Some(pathlock::lock(&path).await?),
+        Op::FileWrite | Op::FileDelete => Some(pathlock::lock_for(&path, conn.as_ref()).await?),
         _ => None,
     };
-    let conn = call.parts.extensions.get::<Transport>().cloned();
     let Link {
         input,
         mut head,

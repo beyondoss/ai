@@ -467,6 +467,88 @@ async fn dropped_upload_leaves_new_target_absent() {
     assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 77 3");
 }
 
+/// Clients that leave while their requests wait for a path cost nothing when their turn comes: no journal, no
+/// stage and no process for an upload, no temporary file for a write. One that stayed behind them is served.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_left_while_waiting_for_a_path_costs_no_disk_work() {
+    const LEFT: usize = 50;
+    let points = Points::new();
+    let state = tempfile::tempdir().unwrap();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let r = rest(&e);
+    let parent = e.dir.path().join("work");
+    std::fs::create_dir(&parent).unwrap();
+    let d = parent.join("D");
+    seed(&d);
+    let tar = tar_of(b'L');
+    let f = parent.join("f");
+    let body = blob(b'L');
+
+    // Each holder has sent half its body: its path is locked until the rest arrives.
+    for upload in [true, false] {
+        let (path, url, content, whole) = if upload {
+            (&d, archive_url(&d), "application/x-tar", &tar)
+        } else {
+            (&f, files_url(&f), "application/octet-stream", &body)
+        };
+        let head = format!(
+            "PUT {url} HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Type: {content}\r\n\
+             Content-Length: {}\r\n\r\n",
+            whole.len()
+        );
+        let half = &whole[..whole.len() / 2];
+        let start = async || {
+            let mut sock = tokio::net::TcpStream::connect(r.addr).await.unwrap();
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&half[..1024]).await.unwrap();
+            sock
+        };
+        let waiting = || {
+            points
+                .arrivals("path.waiting")
+                .iter()
+                .filter(|a| a.who == path.display().to_string())
+                .count()
+        };
+        let mut holder = start().await;
+        points.reached_by("path.granted", path).await;
+        let mut left = Vec::new();
+        for _ in 0..LEFT {
+            left.push(start().await);
+        }
+        points
+            .until("every client waits", |_| waiting() == LEFT)
+            .await;
+        drop(left);
+        let stays = {
+            let (r, url, whole) = (r.clone(), url.clone(), whole.clone());
+            tokio::spawn(async move {
+                r.call_big("PUT", &url, &[("Content-Type", content)], &whole)
+                    .await
+            })
+        };
+        points
+            .until("the one that stays waits", |_| waiting() == LEFT + 1)
+            .await;
+        holder.write_all(&whole[1024..]).await.unwrap();
+        let mut raw = Vec::new();
+        holder.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 20"), "the holder: {raw:?}");
+        let a = tokio::time::timeout(Duration::from_secs(60), stays)
+            .await
+            .expect("the one that stayed was not answered")
+            .unwrap();
+        assert!(a.status < 300, "{}", String::from_utf8_lossy(&a.body));
+    }
+    // The holder's and the one that stayed, of each kind, and none for the {LEFT} that left.
+    assert_eq!(points.count("upload.journal.mkdir"), 2, "journals made");
+    assert_eq!(points.count("files.create"), 2, "files staged");
+}
+
 /// A corrupt tar is `400 invalid_archive` and leaves an existing target as it was, or an absent one absent, with no
 /// temp.
 /// row: K5

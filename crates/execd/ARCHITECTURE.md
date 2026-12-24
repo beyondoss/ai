@@ -150,7 +150,10 @@ choice and its numbers are in `docs/rest/DESIGN.md` ("Open implementation questi
 
 The operation runs as an owned job (a blocking thread or a task) that holds the path's lock, so a client that hangs up mid-body
 releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a process-wide `file_kernel::LockTable` (held paths, and waiters in arrival order), waiters woken on every release
-and on a waiter giving up. Among conflicting paths it is first come, first served, so an upload to `D` is not passed for ever by writes under `D`.
+and on a waiter giving up. A request takes it with `pathlock::lock_for`, which looks, once its turn has come, whether the client has closed its end
+(`Transport::left`, the socket's readiness, nothing read) and if so ends the request before any disk work. It has to look: on HTTP/1.1
+hyper reads nothing while a request's body is not asked for, so a client that left while queued stays queued until its turn. Not seen: a FIN
+still behind body bytes the client could not send yet; that request does the work and fails as a cut upload does. Among conflicting paths it is first come, first served, so an upload to `D` is not passed for ever by writes under `D`.
 The key is the path the kernel would reach: every link followed where it stands, the last component's included (so a write through a link and a
 write to its target are one key), and `..` applied after that (`w/link/../f` is beside the link's target). A write and a delete take it; reads do not (a replace is
 a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` drives the table production holds), so an upload holding `D` until it commits keeps out a write to `D/sub/f`. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
@@ -239,7 +242,7 @@ as it was read"). A client whose connection takes nothing for 60 s is cut off (`
 killed and an HTTP/1.1 connection closed. On any other exit the held tail is dropped and the stream ends in a `0xFF` block when it stands at a header
 (`tarcheck::Tracker`), or simply stops inside a member's data: both fail a client's `tar -x`.
 
-`PUT /v1/files/archive?path=` runs, under `pathlock::lock(canonical target)`:
+`PUT /v1/files/archive?path=` runs, under `pathlock::lock_for(canonical target)`:
 
 1. the stage: a `.upload-<pid>-<nanos>-<n>` directory (the name does not hold the target's, which may be as long as a name can be)
    beside the target, or in its deepest existing ancestor when the target is absent, made by the run-as identity, so the identity's

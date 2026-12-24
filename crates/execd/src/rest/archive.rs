@@ -408,12 +408,13 @@ async fn run(ctx: &Ctx, cmd: std::process::Command) -> Result<(), ApiError> {
 
 async fn put(mut call: Call) -> Result<Resp, ApiError> {
     let abs = query_path(&call)?;
+    let conn = call.parts.extensions.get::<Transport>().cloned();
     // The lock is keyed by the canonical target. What the lock waited behind may have made the path exist, so
     // look again once it is held, and again until the key stands still.
     let (anchor, rest, lock) = loop {
         let (anchor, rest) = split(&abs).await?;
         let key = join(&anchor, &rest);
-        let lock = pathlock::lock(&key).await?;
+        let lock = pathlock::lock_for(&key, conn.as_ref()).await?;
         let (a2, r2) = split(&abs).await?;
         if join(&a2, &r2) == key {
             break (a2, r2, lock);

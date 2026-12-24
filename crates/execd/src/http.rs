@@ -14,8 +14,8 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -27,7 +27,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, Interest, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -167,7 +167,7 @@ pub(crate) struct Request {
     /// ([`Hold::release`]). Weak: the response body owns it, so a stream that outlives its body never keeps a
     /// request counted.
     #[serde(skip)]
-    pub hold: Option<std::sync::Weak<Hold>>,
+    pub hold: Option<Weak<Hold>>,
     /// Set by the handler: the embedder's [`crate::Options::log_grant`] said yes for this request's headers.
     #[serde(skip)]
     pub log_granted: bool,
@@ -409,9 +409,29 @@ pub(crate) struct Transport {
     /// Bytes the socket has accepted from us.
     accepted: Arc<AtomicU64>,
     ends: Option<(SocketAddr, SocketAddr)>,
+    /// The socket, while the connection lives.
+    peer: Weak<Mutex<tokio::net::TcpStream>>,
 }
 
 impl Transport {
+    /// Whether the client's end is closed: its FIN or reset has arrived. Asked of the socket, without reading
+    /// it: on HTTP/1.1 hyper reads nothing while a request's body is not asked for, so a handler that waits
+    /// before it reads is not otherwise told. A FIN still behind data the client could not send yet is not
+    /// seen.
+    pub(crate) fn left(&self) -> bool {
+        let Some(sock) = self.peer.upgrade() else {
+            return true;
+        };
+        let sock = sock.lock().unwrap_or_else(PoisonError::into_inner);
+        // What the runtime has heard of the socket, without waiting for more. Outside the task's budget, so
+        // a spent one does not read as "nothing heard".
+        let ready = std::pin::pin!(tokio::task::unconstrained(sock.ready(Interest::READABLE)));
+        matches!(
+            ready.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(r)) if r.is_read_closed()
+        )
+    }
+
     /// Whether [`cut`](Self::cut) closes anything: HTTP/1.1 only.
     pub(crate) fn cuts(&self) -> bool {
         self.cut.is_some()
@@ -625,7 +645,8 @@ async fn peer_lost(
 
 /// A socket that counts what it accepts ([`Transport`]) and says that it was written ([`peer_lost`]).
 struct Counted {
-    sock: tokio::net::TcpStream,
+    /// Locked by the connection's task alone, but for [`Transport::left`].
+    sock: Arc<Mutex<tokio::net::TcpStream>>,
     accepted: Arc<AtomicU64>,
     wrote: Arc<Notify>,
     /// Its peer is lost: close with a reset, so the kernel holds nothing for it.
@@ -639,13 +660,20 @@ impl Drop for Counted {
                 l_onoff: 1,
                 l_linger: 0,
             };
-            let _ =
-                nix::sys::socket::setsockopt(&self.sock, nix::sys::socket::sockopt::Linger, &reset);
+            let _ = nix::sys::socket::setsockopt(
+                &*self.sock(),
+                nix::sys::socket::sockopt::Linger,
+                &reset,
+            );
         }
     }
 }
 
 impl Counted {
+    fn sock(&self) -> MutexGuard<'_, tokio::net::TcpStream> {
+        self.sock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn count(&self, r: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
         if let Poll::Ready(Ok(n)) = &r {
             self.accepted.fetch_add(*n as u64, Ordering::Release);
@@ -657,43 +685,43 @@ impl Counted {
 
 impl AsyncRead for Counted {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.sock).poll_read(cx, buf)
+        Pin::new(&mut *self.sock()).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for Counted {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let r = Pin::new(&mut self.sock).poll_write(cx, buf);
+        let r = Pin::new(&mut *self.sock()).poll_write(cx, buf);
         self.count(r)
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let r = Pin::new(&mut self.sock).poll_write_vectored(cx, bufs);
+        let r = Pin::new(&mut *self.sock()).poll_write_vectored(cx, bufs);
         self.count(r)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.sock.is_write_vectored()
+        self.sock().is_write_vectored()
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.sock).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.sock()).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.sock).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.sock()).poll_shutdown(cx)
     }
 }
 
@@ -710,6 +738,8 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let accepted_so_far = accepted.clone();
     let (wrote, gone) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
     let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
+    let sock = Arc::new(Mutex::new(sock));
+    let peer = Arc::downgrade(&sock);
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
@@ -718,6 +748,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             cut: http1.then(|| cut_by_a_request.clone()),
             accepted: counted.clone(),
             ends,
+            peer: peer.clone(),
         });
         async move {
             // The embedder's route hook sees a request after the authorizer and before anything
@@ -1024,7 +1055,7 @@ async fn route(
     req: HttpRequest<Incoming>,
     checked: bool,
     retiring: bool,
-    hold: Option<std::sync::Weak<Hold>>,
+    hold: Option<Weak<Hold>>,
 ) -> Resp {
     let call = req
         .headers()
@@ -1041,7 +1072,7 @@ async fn routed(
     req: HttpRequest<Incoming>,
     checked: bool,
     retiring: bool,
-    hold: Option<std::sync::Weak<Hold>>,
+    hold: Option<Weak<Hold>>,
 ) -> Resp {
     let (parts, body) = req.into_parts();
     // The one unauthenticated answer, and only to a read: it says the process is up and nothing
