@@ -192,18 +192,18 @@ fn kill_group(pgid: i32) {
     );
 }
 
-/// A job that ended, with more output than a ring chunk, and a job still running are both in the next boot's
+/// A job that ended, with more output than one segment of its log, and a job still running are both in the next boot's
 /// table after a power loss, the ended one with every byte. Red under `mut_ledger_sync_skipped`.
 #[tokio::test]
 async fn a_power_loss_keeps_the_jobs_and_an_ended_jobs_output() {
     let m = Machine::new();
     let first = m.boot("boot-a");
     let a = SocketAddr::V4(first.addr);
-    let script = "i=0; while [ $i -lt 4000 ]; do echo line-$i-of-the-ended-job; i=$((i+1)); done; echo oops >&2";
+    let script = "i=0; while [ $i -lt 12000 ]; do echo line-$i-of-the-ended-job; i=$((i+1)); done; echo oops >&2";
     start(a, "done", script).await;
     until_ended(a, "done").await;
     let written = output(a, "done").await;
-    assert!(written.len() > 64 * 1024, "{}", written.len());
+    assert!(written.len() > 256 * 1024, "{}", written.len());
     let live = start(a, "live", "echo up; sleep 30").await;
     eventually("both rows are durable", || {
         let rows = m.surviving_rows();

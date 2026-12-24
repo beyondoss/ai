@@ -1295,7 +1295,7 @@ thread to sync on it is a failed sync (logged, counted), never an `fsync` on the
 A job's output is the log store (ADR 0005, L1): what a reader of several jobs needs from execd besides the bytes is a
 name to filter by, a time for each read, a cursor that resumes exactly, and one order for lines of many jobs. The
 decisions are `execd_jobs::logs` (Verus, no bound; each property has a `mut_*` that is red in the proof and in
-`crates/execd-jobs/tests/logs.rs`), and `jobs.rs`, `times.rs` and `ledger.rs` call them.
+`crates/execd-jobs/tests/logs.rs`), and `jobs.rs`, `ledger.rs` and `src/jobs/logs` call them.
 
 **Name and run (LG1, LG2).** `start` takes an optional `name`: the grammar of an `id` (1 to 64 of `[0-9a-z_-]`, else
 `400`). It is unique among the scope's jobs that have not ended: a start of a name another job holds is `409` and runs
