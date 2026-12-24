@@ -491,8 +491,17 @@ run = "npm run compile -w @beyond.dev/tools"
 dir = "sdk/ts"
 
 [tasks."check:ts"]
-description = "Typecheck the TypeScript SDK (tsc --noEmit, strict). Formatting is dprint's, in check:fmt."
-run = "npm run typecheck"
+description = "Check the TypeScript SDK: the types generated from execd's OpenAPI document are current, and tsc --noEmit (strict). Formatting is dprint's, in check:fmt."
+run = [
+  "npm ci --prefix tools/generate",
+  "npm run check --prefix tools/generate",
+  "npm run typecheck",
+]
+dir = "sdk/ts"
+
+[tasks."generate:ts-types"]
+description = "Regenerate the TypeScript SDK's types from crates/execd/src/rest/openapi.json."
+run = ["npm ci --prefix tools/generate", "npm run generate --prefix tools/generate"]
 dir = "sdk/ts"
 
 [tasks."test:ts"]
