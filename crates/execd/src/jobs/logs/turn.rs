@@ -10,6 +10,10 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 // PLACEHOLDER: the number is set after measuring in the smallest sandbox.
 pub(crate) const SEARCH_BUDGET: Duration = Duration::from_millis(1000);
 
+/// How long an answer reads before it stops at the first later cursor, whatever it has read again
+/// ([`execd_jobs::logs::reread_paid`]): on a slow disk it does not go on to read as much again.
+pub(crate) const SEARCH_CAP: Duration = Duration::from_secs(10);
+
 /// The most one answer of a tail with context writes before it ends with `more: true`: context multiplies what
 /// [`execd_jobs::logs::TAIL_BYTES`] bounds.
 pub(super) const TAIL_ANSWER_BYTES: usize = 1 << 20;

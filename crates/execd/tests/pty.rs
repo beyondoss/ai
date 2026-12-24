@@ -12,6 +12,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 async fn raw(addr: SocketAddr, op: Value) -> (u16, Value) {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -776,24 +777,53 @@ fn fds(pid: u32) -> usize {
         .count()
 }
 
+/// The names of the threads of process `pid`.
+fn threads(pid: u32) -> Vec<String> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim_end().to_owned())
+        .collect()
+}
+
 /// T8: a terminal's descriptors and processes do not outlive its job: after a mixed workload of
 /// terminals (ended, killed, removed) execd holds the same number of fds and threads as before, and
-/// no keeper is left.
+/// no keeper is left. Threads kept for reuse are the exception, each kind to its bound and its end: four
+/// that read logs, idle for 10 s at most, and those that spawn, for 100 ms. The looks of three jobs are
+/// held at once, so that three reading threads are there to be kept.
 #[tokio::test]
 async fn terminals_leave_nothing_behind() {
-    let (e, jobs) = start_execd(&[]);
+    const KEPT: [&str; 2] = ["execd-read", "execd-spawn"];
+    let points = Points::new();
+    let (e, jobs) = start_execd(&[points.env()]);
     let a = SocketAddr::V4(e.addr);
-    let threads = |pid: u32| {
-        std::fs::read_dir(format!("/proc/{pid}/task"))
-            .unwrap()
-            .count()
-    };
+    let pid = e.child.id();
+    let kept = |names: &[String]| names.iter().filter(|n| KEPT.contains(&n.as_str())).count();
     // Warm up: the first job opens the long-lived things (the reaper's, the tail hub's).
     term(a, "warm", "true", 80, 24).await;
     ended(a, "warm").await;
     job(a, json!({"op":"remove","scope":"s","ids":["warm"]})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (f0, t0) = (fds(e.child.id()), threads(e.child.id()));
+    let before = threads(pid);
+    let (f0, t0) = (fds(pid), before.len() - kept(&before));
+    points.hold("log.read");
+    let held = ["h0", "h1", "h2"];
+    for id in held {
+        term(a, id, "echo hi; exec sleep 300", 80, 24).await;
+    }
+    points
+        .until("three looks to be held", |p| p.held("log.read") >= 3)
+        .await;
+    points.release("log.read");
+    job(
+        a,
+        json!({"op":"kill","scope":"s","ids":held,"grace_ms":100}),
+    )
+    .await;
+    for id in held {
+        ended(a, id).await;
+    }
+    job(a, json!({"op":"remove","scope":"s","ids":held})).await;
     for n in 0..10 {
         let id = format!("t{n}");
         term(
@@ -819,13 +849,28 @@ async fn terminals_leave_nothing_behind() {
         job(a, json!({"op":"remove","scope":"s","ids":[id]})).await;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (fds(e.child.id()) != f0 || !keepers(jobs.path()).is_empty()) && Instant::now() < deadline
-    {
+    while (fds(pid) != f0 || !keepers(jobs.path()).is_empty()) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(fds(e.child.id()), f0, "execd leaked descriptors");
+    assert_eq!(fds(pid), f0, "execd leaked descriptors");
     assert!(keepers(jobs.path()).is_empty(), "a keeper outlived its job");
-    assert!(threads(e.child.id()) <= t0 + 1, "execd leaked threads");
+    let now = threads(pid);
+    let readers = now.iter().filter(|n| *n == KEPT[0]).count();
+    assert!(readers <= 4, "more reading threads than are kept: {now:?}");
+    assert!(
+        now.len() - kept(&now) <= t0 + 1,
+        "execd leaked threads: {now:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while kept(&threads(pid)) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = threads(pid);
+    assert_eq!(
+        kept(&after),
+        0,
+        "a thread kept past its idle time: {after:?}"
+    );
 }
 
 /// T-503: with no pseudo-terminal free a start is `503`, nothing runs, and the refusal clears: once
@@ -917,19 +962,34 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
     let jobs = tempfile::tempdir().unwrap();
     let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
     let a = SocketAddr::V4(e.addr);
-    for (i, script) in [
-        "echo up; sleep 100; sleep 100",
-        "echo up; sleep 100",
-        "echo up; exec sleep 100",
-        "echo up; read x",
+    for (i, (script, sleeps)) in [
+        ("sleep 100; sleep 100", true),
+        ("sleep 100", true),
+        ("exec sleep 100", true),
+        ("read x", false),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("i{i}");
-        let started = term(a, &id, script, 80, 24).await;
+        let script = format!("printf 'up %s;' $$; {script}");
+        let started = term(a, &id, &script, 80, 24).await;
         assert_eq!(started["fenced"], json!(true), "{started}");
-        read_until(a, &id, "up").await;
+        let said = read_until(a, &id, ";").await;
+        // `sh` catches SIGINT, and a child it is still starting has its handler until it is the program: one
+        // sent in between is taken by the shell and the program never hears it, at any terminal.
+        if sleeps {
+            let session = said
+                .split_once("up ")
+                .and_then(|(_, rest)| rest.split(';').next())
+                .and_then(|pid| pid.parse().ok())
+                .expect("the shell's pid");
+            let began = std::time::Instant::now();
+            while !runs_in(session, "sleep") {
+                assert!(began.elapsed().as_secs() < 10, "{script}: no sleep");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
         let (s, v) = raw(
             a,
             json!({"op":"signal","scope":"s","ids":[id],"signal":"SIGINT"}),
@@ -943,6 +1003,19 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
             "{script}: {v}"
         );
     }
+}
+
+/// Whether a process of `session` is the program `name`.
+fn runs_in(session: u32, name: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|p| {
+        let stat = std::fs::read_to_string(p.path().join("stat")).unwrap_or_default();
+        // `pid (name) state ppid pgrp session`
+        let Some((head, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        head.split_once('(').is_some_and(|(_, n)| n == name)
+            && rest.split(' ').nth(3) == Some(&session.to_string())
+    })
 }
 
 /// The simulator tells whose work a point is from this: a keeper's output is its job's.

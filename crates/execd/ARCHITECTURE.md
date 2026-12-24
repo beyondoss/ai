@@ -17,7 +17,7 @@ variables alone ([Configuration](#configuration)).
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
 | `src/log/format.rs`            | the one log's bytes (format 4): segment names, headers, records, CRC32C                                                                                                                                                                                                                     |
-| `src/log/write.rs`             | the one log's writer (the output keeper's): append, start a segment, retire, a refused write kept, gathering                                                                                                                                                                                |
+| `src/log/write.rs`             | the one log's writer (the output keeper's): append, start a segment, retire, a refused write kept, gathering (a delete the disk refuses is asked again on the keeper's clock, job writing or not)                                                                                           |
 | `src/log/read.rs`              | the one log's reader (execd's): list, newest opened first, judge, `execd_log::read` in slices from one record's buffer; gaps, mid-line drop, never an empty answer for a failure                                                                                                            |
 | `src/decided.rs`               | the keepers' state, which only the kernel can write: reads through `Deref`, changes by `step`/`pstep`                                                                                                                                                                                       |
 | `src/watch.rs`                 | one `inotify` instance a server, and whom each watch wakes                                                                                                                                                                                                                                  |
@@ -66,7 +66,7 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs/logs/range.rs`       | `since` and `until` as written, resolved once to nanoseconds                                                                                                                                                                                                                                |
 | `src/jobs/budget.rs`           | the running jobs' output budget: their wants and the level each keeper is told (`execd_jobs::running`)                                                                                                                                                                                      |
 | `src/jobs/output.rs`           | a job's output as execd holds it: reading its log, the follower that publishes a running job's offsets, and its end                                                                                                                                                                         |
-| `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it, and the status it leaves in the spool                                                                                                                                                                |
+| `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it (not at all once execd has stopped waiting, `Spec::by`), and the status it leaves in the spool                                                                                                        |
 | `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and writes them to each job's log, and execd's side of it                                                                                                                                                                            |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
@@ -1248,7 +1248,8 @@ such read, and a stream of that job keeps sending heartbeats while it waits. It 
 archive, the journal and the listener), and no stop or restart waits for it. With every place taken, a read fails after 5 s as one
 the disk refused does, and nothing is moved past. A caller that leaves while its read waits never has it begun. Where no thread can
 be made, a read takes a kept one when it is free, and with none it fails the same way: it is never made on the runtime, which a
-disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_no_place_bound`).
+disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_no_place_bound`). A follower's look takes one of a quarter of the places at most, and a start waits 1 s at most for its
+job's first: it goes on, and is published when it ends (`a_hung_look_leaves_readers_a_place`).
 
 **Reads that take no thread** (`jobs/output.rs`). What the page cache already holds is read where it is asked for, on the
 runtime, with `preadv2(RWF_NOWAIT)` (fault point `log.nowait`): from the newest segment, held open, and a record found
@@ -1486,7 +1487,11 @@ It filters lines only. `names` and `run` choose the jobs. `limit` ends the answe
 **Search budget** (`src/jobs/logs/turn.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
 chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given
 (`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs must all be read before
-the mark can move. A follow
+the mark can move. A cursor
+names only so many runs, so an answer reads the finished runs it left out again from the mark. It does not end until it
+has read them all and as much again (`reread_paid`), however little time it had, so all the answers together read at
+most about twice what is held; one that has read for `SEARCH_CAP` (10 s) waits for none of that and ends at its first
+later cursor. A follow
 says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
 says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
 its client takes no batch for as long as the budget, and while a follow has nothing to read. An answer that is past its budget and cannot end yet (`search_stops`) lets those waiting read first and takes the turn again behind them. One that waits

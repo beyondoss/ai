@@ -411,7 +411,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     }
 
     loop {
-        // What to wait for. A fd with nothing to say costs nothing: there is no timeout. The master
+        // What to wait for. A fd with nothing to say costs nothing: there is no timeout but while a delete the
+        // disk refused is owed. The master
         // is read once the session holds the slave (before that it may report a hangup), and not once
         // it read EIO.
         let mut fds = vec![PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN)];
@@ -443,7 +444,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             fds.push(PollFd::new(c, PollFlags::IN));
             fds.len() - 1
         });
-        match poll(&mut fds, None) {
+        let again = log.owes().map(|at| {
+            crate::pipes::timespec(at.saturating_duration_since(std::time::Instant::now()))
+        });
+        match poll(&mut fds, again.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
@@ -457,6 +461,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             rev(parent_at),
         );
         drop(fds);
+        log.retire_due();
 
         if !r_parent.is_empty() {
             parent = None;

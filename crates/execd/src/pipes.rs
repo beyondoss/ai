@@ -102,6 +102,8 @@ const HELLO: Duration = Duration::from_secs(10);
 pub(crate) const STARTUP_ASK: Duration = Duration::from_secs(1);
 /// How long execd waits for a keeper to say it holds a new job's pipes.
 const TAKEN: Duration = Duration::from_secs(10);
+/// How much longer than a start's own limit ([`Spec::by`]) execd waits: a spawn made just inside it is heard.
+const SPAWNED: Duration = Duration::from_secs(1);
 
 /// A log line to stderr, which may have no reader: `eprintln!` panics there, and a panic here is every
 /// job's output.
@@ -223,6 +225,11 @@ struct Job {
 impl Job {
     fn blocked(&self) -> bool {
         self.log.as_ref().is_some_and(Writer::blocked)
+    }
+
+    /// When a delete of its old output that was refused is asked again.
+    fn owes(&self) -> Option<Instant> {
+        self.log.as_ref().and_then(Writer::owes)
     }
 
     fn verdict(&mut self, lost: bool) {
@@ -623,10 +630,25 @@ impl Server {
         if !self.hold(mark, dir, limit, [r_out, r_err]) {
             return (2, 0);
         }
+        // Asked after the disk work: execd has refused a start this late, and nothing may run for it.
+        if crate::kept::now() >= spec.by {
+            say!("execd keeper: a job's start came too late mark={mark}");
+            self.forget(mark);
+            return (2, 0);
+        }
+        fault::point_blocking(At::KeeperExec, Who::Mark(mark));
         rustix::process::umask(self.umask);
+        let by = spec.by;
         let pid = spec.spawn([stdin, w_out, w_err], fds.next());
         rustix::process::umask(Mode::from_raw_mode(0o077));
         match pid {
+            // The spawn hung past the limit: execd has refused this start, so nothing would own the program.
+            Ok(pid) if crate::kept::now() >= by => {
+                say!("execd keeper: a job started too late, killed mark={mark}");
+                kill_late(pid);
+                self.forget(mark);
+                (2, 0)
+            }
             Ok(pid) => {
                 if let Some(j) = self.marks.get(mark).and_then(|id| self.jobs.get_mut(id)) {
                     j.shell = Some((pid, conn));
@@ -772,6 +794,13 @@ impl Server {
                 self.answer(id);
             }
             _ => {}
+        }
+    }
+
+    /// The deletes a disk refused whose time has come, again.
+    fn delete_owed(&mut self) {
+        for log in self.jobs.values_mut().filter_map(|j| j.log.as_mut()) {
+            log.retire_due();
         }
     }
 
@@ -959,11 +988,14 @@ fn serve(
             set_timer(&timer, due)?;
             set_for = due;
         }
-        let timeout = held.then(|| rustix::event::Timespec {
-            tv_sec: 0,
-            // Under a second.
-            tv_nsec: RETRY.subsec_nanos().into(),
-        });
+        let owed = s.jobs.values().filter_map(Job::owes).min();
+        let again = owed.map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = held
+            .then_some(RETRY)
+            .into_iter()
+            .chain(again)
+            .min()
+            .map(timespec);
         events.clear();
         match epoll::wait(
             &s.poll,
@@ -1020,6 +1052,7 @@ fn serve(
         if held {
             s.retry(&mut buf);
         }
+        s.delete_owed();
     }
     if durable {
         let _ = fault::io(At::KeeperSocket, Who::Execd, || {
@@ -1027,6 +1060,14 @@ fn serve(
         });
     }
     Ok(())
+}
+
+/// A wait, as the poll takes it.
+pub(crate) fn timespec(wait: Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_nsec: wait.subsec_nanos().into(),
+    }
 }
 
 /// Fire `timer` at `at`, or never.
@@ -1297,8 +1338,11 @@ impl Keeper {
                                 continue;
                             };
                             if op == b'X' {
-                                if let Some(tx) = locked(&link.starting).remove(&mark) {
-                                    let _ = tx.send((msg[1], a));
+                                let waiter = locked(&link.starting).remove(&mark);
+                                let heard = waiter.is_some_and(|tx| tx.send((msg[1], a)).is_ok());
+                                // Started, and the start was already refused: nobody else would end it.
+                                if !heard && msg[1] == 1 {
+                                    kill_late(a.cast_unsigned());
                                 }
                             } else if let Some(tx) = locked(&link.running).remove(&mark) {
                                 let _ = tx.send(Ended {
@@ -1389,12 +1433,14 @@ impl Keeper {
     pub async fn start(
         &self,
         mark: &str,
-        spec: &Spec,
+        spec: &mut Spec,
         limit: u64,
         [dir, stdin]: [BorrowedFd<'_>; 2],
         procs: Option<BorrowedFd<'_>>,
     ) -> Result<Kept, Refused> {
         let gone = || io::Error::other("the output keeper ended");
+        spec.by =
+            crate::kept::now().saturating_add(u64::try_from(TAKEN.as_nanos()).unwrap_or(u64::MAX));
         let spec = spec.to_file().map_err(Refused::Spawn)?;
         let (tx, started) = oneshot::channel();
         let (done, exit) = oneshot::channel();
@@ -1406,10 +1452,17 @@ impl Keeper {
         let msg = limited(b'X', limit, mark);
         let mut fds = vec![dir, spec.as_fd(), stdin];
         fds.extend(procs);
-        let answer = match self.send(&msg, &fds).await {
-            Ok(()) => started.await.map_err(|_| gone()),
-            Err(e) => Err(e),
+        // Bounded, so a keeper stuck on a disk holds no start; it starts nothing it reads of too late.
+        let asked = async {
+            self.send(&msg, &fds).await?;
+            started.await.map_err(|_| gone())
         };
+        let answer = tokio::time::timeout(TAKEN + SPAWNED, asked)
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("the output keeper did not answer")));
+        if answer.is_err() {
+            locked(&self.link.starting).remove(mark);
+        }
         let refused = match answer {
             Ok((1, pid)) => return Ok(Kept { pid, exit }),
             Ok((0, errno)) if errno != 0 => Refused::Spawn(io::Error::from_raw_os_error(errno)),
@@ -1453,6 +1506,17 @@ impl Keeper {
             )),
             Err(_) => Err(io::Error::other("the output keeper did not answer")),
         }
+    }
+}
+
+/// End the process group of a job that started after its start was refused.
+fn kill_late(pid: u32) {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Some(pid) = pid {
+        // Already over is as good.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
 }
 
