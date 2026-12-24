@@ -612,7 +612,8 @@ fn live_members_scan(pgid: i32) -> Vec<u32> {
 /// two thousand does (`benches/proc_scan.py` counts both).
 fn scan(pgid: i32, mark: Option<&str>, strays_only: bool) -> Vec<u32> {
     let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
+    let who = mark.map_or(Who::Execd, Who::Mark);
+    let Ok(dir) = fault::io(At::ProcList, who, || std::fs::read_dir("/proc")) else {
         return out;
     };
     let me = std::process::id();
@@ -1033,7 +1034,7 @@ fn with_live(proc: &str, asked: &[Ending]) -> Vec<bool> {
         crate::log_error!("cannot read the process table, so no job is ended by it: {why}");
         vec![true; asked.len()]
     };
-    let dir = match std::fs::read_dir(proc) {
+    let dir = match fault::io(At::ProcList, Who::Execd, || std::fs::read_dir(proc)) {
         Ok(dir) => dir,
         Err(why) => return unread(&why),
     };

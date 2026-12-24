@@ -405,7 +405,10 @@ impl Fence {
 
     /// The pids in the cgroup now: zombies are not (a process leaves at its exit).
     pub fn members(&self) -> Vec<u32> {
-        fs::read_to_string(self.dir.join("cgroup.procs")).map_or_else(
+        fault::io(At::CgroupProcs, Who::Path(&self.dir), || {
+            fs::read_to_string(self.dir.join("cgroup.procs"))
+        })
+        .map_or_else(
             |_| Vec::new(),
             |t| t.lines().filter_map(|l| l.trim().parse().ok()).collect(),
         )
