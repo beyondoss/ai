@@ -89,6 +89,9 @@ pub(super) struct Fin {
     pub(super) end_ns: u64,
 }
 
+/// [`Src::buf`].
+pub(super) type Buf = std::sync::Arc<std::sync::Mutex<BytesMut>>;
+
 /// One job of the query: where its two streams are, what is ready from them, and what it has told.
 pub(super) struct Src {
     pub(super) cell: JobCell,
@@ -96,9 +99,10 @@ pub(super) struct Src {
     pub(super) scope: String,
     /// Kept from this request's first read of the output to its end.
     pub(super) pin: std::sync::OnceLock<output::Pin>,
-    /// The memory of its last window, for the next: kept only while there is more to read, so a request that has
-    /// caught up, or waits, holds none.
-    buf: std::sync::Mutex<BytesMut>,
+    /// The memory of the last window, for the next: one for all of a request's sources, which it reads one at a
+    /// time, so that a search over many programs holds no more than over one. Kept only while there is more to
+    /// read.
+    pub(super) buf: Buf,
     /// The job's mark, where the entries carry it: the library's read only ([`super::read`]).
     pub(super) mark: Option<String>,
     /// Its name, or its id when it has none.

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::Execd;
-use support::http::post;
+use support::http::{post, send};
 use tokio::io::AsyncWriteExt as _;
 
 const JOBS: usize = 16;
@@ -32,6 +32,70 @@ const GIVES_BACK: [(&str, &str); 2] = [
     ("MALLOC_ARENA_MAX", "2"),
     ("MALLOC_MMAP_THRESHOLD_", "16384"),
 ];
+
+/// What one search may add, KiB, however many programs it reads. It adds under 3 MiB, and 75 MiB over 1,000 and
+/// 10 MiB over 64 when each program keeps the memory of its last window.
+const SEARCH_OVER_1000_KB: u64 = 8 << 10;
+const SEARCH_OVER_64_KB: u64 = 5 << 10;
+
+/// The most execd holds, over what it held, while one search that matches nothing reads all `jobs` programs run
+/// with `script`.
+async fn search_peak_kb(jobs: usize, script: &str) -> u64 {
+    let execd = Execd::start(&GIVES_BACK, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    for i in 0..jobs {
+        let job = json!({ "op": "start", "scope": "s", "id": format!("j{i}"), "name": format!("j{i}"), "hold": false });
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "sh", "args": ["-c", script], "job": job }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    let pid = execd.child.id();
+    // Every program has written what it will.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = settled_kb(pid).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
+    let sampler = std::thread::spawn(move || {
+        let mut most = 0;
+        while !over.load(Ordering::Relaxed) {
+            most = most.max(anonymous_kb(pid));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        most
+    });
+    let mut path = "/v1/logs?scope=s&query=zzzz".to_owned();
+    loop {
+        let r = send(a, "GET", &path, &[], b"").await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let answer = r.json();
+        if answer["more"] != true {
+            break;
+        }
+        let cursor = answer["cursor"].as_str().unwrap();
+        path = format!("/v1/logs?scope=s&query=zzzz&cursor={cursor}");
+    }
+    done.store(true, Ordering::Relaxed);
+    let peak = sampler.join().unwrap().saturating_sub(before);
+    eprintln!("search over {jobs}: peak {peak} KiB");
+    peak
+}
+
+/// More than one read takes of each program, so each has more to read when the search goes on to the next.
+#[tokio::test]
+async fn a_search_of_a_thousand_ended_programs_holds_no_window_of_each() {
+    let peak = search_peak_kb(1000, "seq 1 20000").await;
+    assert!(peak < SEARCH_OVER_1000_KB, "the search took {peak} KiB");
+}
+
+#[tokio::test]
+async fn a_search_of_64_running_programs_holds_no_window_of_each() {
+    let peak = search_peak_kb(64, "seq 1 40000; exec sleep 60").await;
+    assert!(peak < SEARCH_OVER_64_KB, "the search took {peak} KiB");
+}
 
 /// execd's anonymous memory, KiB.
 fn anonymous_kb(pid: u32) -> u64 {

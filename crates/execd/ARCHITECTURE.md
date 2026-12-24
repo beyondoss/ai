@@ -1258,7 +1258,8 @@ there stands. A running program's segment is held after a read of it and let go 
 follower's next look if nobody read since. A finished program's stays held, with the older one last read, so that
 the same read again, or the next page, takes no thread and lists nothing; they are let go of when the job is
 removed. A request that reads an output several times (a search, a page) keeps both for its own length
-(`output::Pin`). While it lasts it also reads each window into the memory of the last and keeps where the segments it has
+(`output::Pin`). It reads each window into the memory of the last, one buffer for all the outputs it reads, so its
+memory does not grow with their number. While the pin lasts it also keeps where the segments it has
 seen begin, so that one below them is found without a listing (`mut_log_lists_each_read`), and keeps what the last read took of
 its segment and gave no record of, so that the next does not ask the file for it again (`mut_log_carry_dropped`). That
 part, and the older segment, are kept only for an output whose newest segment is held, so the 16 bound them too:

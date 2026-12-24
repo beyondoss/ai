@@ -55,6 +55,8 @@ pub(crate) struct Reader {
     /// Runs the cursor names that are gone and not yet told.
     pub(super) vanished: Vec<Named>,
     pub(super) srcs: Vec<Src>,
+    /// [`Src::buf`].
+    buf: super::source::Buf,
     /// Each job's next entry.
     pub(super) heap: BinaryHeap<Reverse<Ranked<usize>>>,
     pub(super) cin: Given,
@@ -128,6 +130,7 @@ impl Reader {
             cuts: Vec::new(),
             range_over: false,
             srcs: Vec::new(),
+            buf: Default::default(),
             heap: BinaryHeap::new(),
             mark: cin.mark.unwrap_or(ZERO),
             seen: cin.seen,
@@ -190,6 +193,7 @@ impl Reader {
             j.stamp_end();
             let born = j.born;
             let mut src = Src::new(cell.clone(), born, scope, name.clone(), j.run);
+            src.buf = self.buf.clone();
             src.mark = self.marks.then(|| j.mark.clone());
             src.span = self.span;
             src.page = self.page;
