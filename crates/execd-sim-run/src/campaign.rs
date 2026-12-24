@@ -606,6 +606,10 @@ const UNREACHED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "only once the keeper that held the job is gone, which no operation does",
+        &["verdict.read"],
+    ),
+    (
         "only as execd stops on request, which no operation asks of it",
         &["stop.saved"],
     ),
@@ -682,7 +686,6 @@ const LATE: &[&str] = &[
     "spool.remove",
     "sync.thread",
     "tree.unlink",
-    "verdict.read",
     "lane.thread",
     "path.waiting",
 ];
