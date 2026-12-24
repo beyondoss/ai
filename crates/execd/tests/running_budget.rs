@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post};
+use support::points::Points;
 
 const MIB: u64 = 1 << 20;
 
@@ -149,6 +150,49 @@ async fn a_running_job_shrinks_to_its_share_and_grows_again() {
         .await
         .unwrap();
     about(until_end(a, "big", 16 * MIB).await, 8 * MIB);
+}
+
+/// A terminal that is still starting when others take their share keeps its own share once it has started.
+#[tokio::test]
+async fn a_terminal_shrinks_to_a_share_that_moved_while_it_started() {
+    let points = Points::new();
+    let execd = Execd::start(
+        &[("EXECD_JOBS_RUNNING_BYTES", "16777216"), points.env()],
+        &[],
+    );
+    let a = addr(&execd);
+    points.hold("term.spawn");
+    let big = tokio::spawn(async move {
+        let job = json!({ "op": "start", "scope": "s", "id": "big", "hold": false,
+            "pty": { "cols": 80, "rows": 24 } });
+        let script = "head -c 8388608 /dev/zero; exec sleep 300";
+        let body = json!({ "command": "sh", "args": ["-c", script], "job": job });
+        post(a, &[], &body).await.status
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while points.held("term.spawn") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the terminal's start is not held"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    points.pass_new("term.spawn");
+    for id in ["x", "y", "z"] {
+        started(a, id, "exec sleep 300", None).await;
+    }
+    points.release("term.spawn");
+    assert_eq!(big.await.unwrap(), 200);
+    until_end(a, "big", 8 * MIB).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while window(a, "big").await.0 == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the terminal keeps more than its share"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    about(window(a, "big").await.0, 4 * MIB);
 }
 
 /// A log reader whose job was shrunk between two reads is told exactly what it lost.
