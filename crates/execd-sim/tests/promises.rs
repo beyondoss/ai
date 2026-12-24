@@ -1250,3 +1250,60 @@ fn p3_a_job_lost_in_its_start_promises_no_output() {
     cut(true, -1).breaks(P3);
     cut(false, 0).breaks(P3);
 }
+
+#[test]
+fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
+    // `before`: what the job wrote before the death; `served`: whether the log had already given it.
+    let after = |before: bool, served: bool| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        if before {
+            h.wrote("r1", "1\n");
+        }
+        if served {
+            h.output("r1", 0, 0, "1\n", false);
+        }
+        h.events.push(Event::Injected {
+            id: 1,
+            point: "keeper.exec".into(),
+            fault: PointFault::Die,
+        });
+        h.wrote("r1", "2\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    after(true, false).holds();
+    // A job the dead keeper never held.
+    after(false, false).breaks(P3);
+    // Bytes the log had are still owed.
+    after(true, true).breaks(P3);
+}
+
+#[test]
+fn p3_a_keeper_holds_a_job_it_was_asked_to_spawn_before_it_died() {
+    // The job's first record comes in after the death: its start still reached that keeper.
+    let after = |spawned: bool| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        if spawned {
+            h.events.push(Event::Point {
+                name: "keeper.exec".into(),
+                id: Some(1),
+            });
+        }
+        h.events.push(Event::Injected {
+            id: 2,
+            point: "keeper.exec".into(),
+            fault: PointFault::Die,
+        });
+        h.wrote("r1", "1\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    after(true).holds();
+    after(false).breaks(P3);
+}
