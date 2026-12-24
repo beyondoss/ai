@@ -85,6 +85,42 @@ impl Dirs {
     }
 }
 
+impl Dirs {
+    /// What the logs take on disk, to say it.
+    fn bytes(&self) -> u64 {
+        fn under(dir: &Path, in_log: bool) -> u64 {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            entries
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => under(&e.path(), e.file_name() == "log"),
+                    Ok(m) if in_log => m.len(),
+                    _ => 0,
+                })
+                .sum()
+        }
+        under(&self.path("jobs"), false)
+    }
+
+    /// Wait for the log to be back in its bound.
+    async fn bounded(&self) {
+        let began = Instant::now();
+        while self.segments().len() > SEGMENTS {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "over its bound of {SEGMENTS} segments: {} segments, {} bytes on disk",
+                self.segments().len(),
+                self.bytes()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        eprintln!(
+            "in bound: {} segments, {} bytes",
+            self.segments().len(),
+            self.bytes()
+        );
+    }
+}
+
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ok() {
@@ -100,7 +136,9 @@ async fn start(a: SocketAddr, id: &str, script: &str) {
 
 async fn start_as(a: SocketAddr, script: &str, job: Value) {
     let body = json!({ "command": "sh", "args": ["-c", script], "job": job });
+    let began = Instant::now();
     let r = post(a, &[], &body).await;
+    eprintln!("start answered {} after {:?}", r.status, began.elapsed());
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
 }
 
@@ -187,10 +225,7 @@ async fn a_refused_delete_blocks_nothing_and_is_made_once_the_disk_lets_go() {
 
     // The disk lets go while the program writes nothing.
     points.pass_new("log.unlink");
-    until("the log is back in its bound", || {
-        dirs.segments().len() <= SEGMENTS
-    })
-    .await;
+    dirs.bounded().await;
     exact(a, 2 * HALF).await;
 }
 
@@ -213,10 +248,7 @@ async fn deletes_that_never_work_lose_nothing_and_a_restart_counts_each_byte_onc
     assert_eq!(exact(a, 2 * HALF).await, from);
     assert_eq!(dirs.segments(), kept);
     points.pass_new("log.unlink");
-    until("the log is back in its bound", || {
-        dirs.segments().len() <= SEGMENTS
-    })
-    .await;
+    dirs.bounded().await;
     exact(a, 2 * HALF).await;
 }
 
@@ -235,10 +267,7 @@ async fn a_held_delete_leaves_reads_right_and_is_over_once_it_returns() {
     points.release("log.unlink");
     until("the program writes on", || dirs.path("done").exists()).await;
     written(a, 2 * HALF).await;
-    until("the log is back in its bound", || {
-        dirs.segments().len() <= SEGMENTS
-    })
-    .await;
+    dirs.bounded().await;
     exact(a, 2 * HALF).await;
 }
 
@@ -256,10 +285,7 @@ async fn execd_killed_at_a_delete_leaves_no_segment_behind() {
     points.release("log.unlink");
     until("the program writes on", || dirs.path("done").exists()).await;
     written(a, 2 * HALF).await;
-    until("the log is back in its bound", || {
-        dirs.segments().len() <= SEGMENTS
-    })
-    .await;
+    dirs.bounded().await;
     exact(a, 2 * HALF).await;
 }
 
@@ -287,8 +313,8 @@ async fn a_keeper_that_dies_at_a_delete_leaves_output_that_reads_exactly() {
     exact(a, end).await;
 }
 
-/// The keeper has one thread: a new limit that hangs holds the next start with it, as any hung write does.
-/// What execd answers meanwhile is right, and the start is answered once the disk lets go.
+/// The keeper has one thread, so a new limit that hangs holds it. The next start is refused in a bounded time
+/// and never runs, and what execd answers meanwhile is right.
 #[tokio::test]
 async fn a_held_new_limit_leaves_reads_right_and_shrinks_once_it_returns() {
     let (dirs, points) = (Dirs::new(), Points::new());
@@ -299,17 +325,29 @@ async fn a_held_new_limit_leaves_reads_right_and_shrinks_once_it_returns() {
     assert_eq!(exact(a, HALF).await, 0);
 
     points.hold("log.limit");
-    let other = tokio::spawn(async move { start(a, "other", "exec sleep 300").await });
+    let ran = dirs.path("ran");
+    let script = format!(": > {}", ran.display());
+    let body = json!({ "command": "sh", "args": ["-c", script],
+        "job": { "op": "start", "scope": "s", "id": "other", "hold": false } });
+    let other = tokio::spawn(async move {
+        let r = post(a, &[], &body).await;
+        (r.status, String::from_utf8_lossy(&r.body).into_owned())
+    });
     until("the new limit is held", || points.held("log.limit") == 1).await;
     assert_eq!(exact(a, HALF).await, 0);
 
+    // Answered while the disk still holds: refused, for the keeper cannot start it.
+    let held = tokio::time::timeout(Duration::from_secs(20), other).await;
+    assert_eq!(points.held("log.limit"), 1);
+    let (status, why) = held.expect("the start is answered").unwrap();
+    assert_ne!(status, 200, "{why}");
+
     points.release("log.limit");
-    tokio::time::timeout(Duration::from_secs(10), other)
-        .await
-        .expect("the start is answered")
-        .unwrap();
     until("the log shrinks", || dirs.segments().len() <= 3).await;
     assert!(exact(a, HALF).await > 0);
+    // The keeper has read the refused start by now, and a new one runs.
+    start(a, "third", "exec true").await;
+    assert!(!dirs.path("ran").exists(), "the refused start ran");
 }
 
 /// A terminal's log is written by a keeper of its own, which owes a refused delete the same way.
@@ -334,10 +372,7 @@ async fn a_terminals_refused_delete_is_made_once_the_disk_lets_go() {
     assert!(dirs.segments().len() > SEGMENTS, "nothing was refused");
 
     points.pass_new("log.unlink");
-    until("the log is back in its bound", || {
-        dirs.segments().len() <= SEGMENTS
-    })
-    .await;
+    dirs.bounded().await;
 }
 
 /// The look at a job's spool after a restart is refused: that is not the spool being gone. It is kept, and

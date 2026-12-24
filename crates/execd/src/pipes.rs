@@ -102,6 +102,8 @@ const HELLO: Duration = Duration::from_secs(10);
 pub(crate) const STARTUP_ASK: Duration = Duration::from_secs(1);
 /// How long execd waits for a keeper to say it holds a new job's pipes.
 const TAKEN: Duration = Duration::from_secs(10);
+/// How much longer than a start's own limit ([`Spec::by`]) execd waits: a spawn made just inside it is heard.
+const SPAWNED: Duration = Duration::from_secs(1);
 
 /// A log line to stderr, which may have no reader: `eprintln!` panics there, and a panic here is every
 /// job's output.
@@ -626,6 +628,12 @@ impl Server {
             }
         };
         if !self.hold(mark, dir, limit, [r_out, r_err]) {
+            return (2, 0);
+        }
+        // Asked after the disk work: execd has refused a start this late, and nothing may run for it.
+        if crate::kept::now() >= spec.by {
+            say!("execd keeper: a job's start came too late mark={mark}");
+            self.forget(mark);
             return (2, 0);
         }
         rustix::process::umask(self.umask);
@@ -1400,12 +1408,14 @@ impl Keeper {
     pub async fn start(
         &self,
         mark: &str,
-        spec: &Spec,
+        spec: &mut Spec,
         limit: u64,
         [dir, stdin]: [BorrowedFd<'_>; 2],
         procs: Option<BorrowedFd<'_>>,
     ) -> Result<Kept, Refused> {
         let gone = || io::Error::other("the output keeper ended");
+        spec.by =
+            crate::kept::now().saturating_add(u64::try_from(TAKEN.as_nanos()).unwrap_or(u64::MAX));
         let spec = spec.to_file().map_err(Refused::Spawn)?;
         let (tx, started) = oneshot::channel();
         let (done, exit) = oneshot::channel();
@@ -1417,10 +1427,17 @@ impl Keeper {
         let msg = limited(b'X', limit, mark);
         let mut fds = vec![dir, spec.as_fd(), stdin];
         fds.extend(procs);
-        let answer = match self.send(&msg, &fds).await {
-            Ok(()) => started.await.map_err(|_| gone()),
-            Err(e) => Err(e),
+        // Bounded, so a keeper stuck on a disk holds no start; it starts nothing it reads of too late.
+        let asked = async {
+            self.send(&msg, &fds).await?;
+            started.await.map_err(|_| gone())
         };
+        let answer = tokio::time::timeout(TAKEN + SPAWNED, asked)
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("the output keeper did not answer")));
+        if answer.is_err() {
+            locked(&self.link.starting).remove(mark);
+        }
         let refused = match answer {
             Ok((1, pid)) => return Ok(Kept { pid, exit }),
             Ok((0, errno)) if errno != 0 => Refused::Spawn(io::Error::from_raw_os_error(errno)),
