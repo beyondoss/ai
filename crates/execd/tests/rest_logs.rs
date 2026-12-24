@@ -1323,10 +1323,24 @@ fn told(doc: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a read from the start tells, document after document.
+async fn read_on(rest: &Rest) -> Vec<(String, String)> {
+    let mut doc = get(rest, "scope=s&limit=10000").await;
+    let mut all = told(&doc);
+    loop {
+        let cursor = doc["cursor"].as_str().unwrap().to_owned();
+        doc = get(rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+        if empty(&doc) {
+            return all;
+        }
+        all.extend(told(&doc));
+    }
+}
+
 /// Every page back from `tail=n` holds at most `n` lines, and together they tell what a read from the start
 /// tells: each line and each gap once, in its order.
 async fn pages_back_tell_it_all(rest: &Rest, sizes: &[usize]) {
-    let full = told(&get(rest, "scope=s&limit=10000").await);
+    let full = read_on(rest).await;
     assert!(
         full.iter().any(|(_, what)| what.starts_with("gap ")),
         "no loss: {full:?}"
@@ -1391,30 +1405,44 @@ async fn a_loss_at_a_runs_end_is_told_by_the_pages_back() {
     }
 }
 
-/// A loss in the middle of a run: the lines before it are still reached by the pages back, and its gap is on one
-/// of them. Enough follows it that a tail's first step begins past it.
+/// A loss in the middle of a run, a segment of its log gone: the lines before it are still reached by the pages
+/// back, and its gap is on one of them, wherever a page ends among the lines that follow it. The loss far from
+/// the run's end, and near it.
 #[tokio::test]
 async fn a_loss_in_a_runs_middle_is_told_once_by_the_pages_back() {
-    for (after, sizes) in [(5, &[1, 3, 5, 6, 7][..]), (3000, &[700, 3000, 3005][..])] {
-        let points = Points::new();
-        let execd = Execd::start(&[], &[points.env()]);
+    for near_end in [false, true] {
+        let jobs = tempfile::tempdir().unwrap();
+        let execd = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
         let a = SocketAddr::V4(execd.addr);
         let rest = Rest::new(a, None);
-        let dir = tempfile::tempdir().unwrap();
-        let (go, on) = (dir.path().join("go"), dir.path().join("on"));
-        let script = format!(
-            "{}; {}; echo 0123456789abcde; {}; {}",
-            counted("head", 5, false),
-            until(&go),
-            until(&on),
-            counted("tail", after, false),
-        );
-        start_in(a, "s", "lost", &script).await;
-        written(a, "lost", 35).await;
-        lose_at(&points, &go).await;
-        points.clear();
-        std::fs::write(&on, "").unwrap();
+        // 100 bytes a line, several segments of them.
+        let write = "awk 'BEGIN{for(i=1;i<=9000;i++)printf \"%099d\\n\",i}'";
+        start_in(a, "s", "lost", write).await;
         ended(a, "s", &["lost"]).await;
-        pages_back_tell_it_all(&rest, sizes).await;
+        let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(jobs.path())
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .flat_map(|d| {
+                std::fs::read_dir(d.path().join("log"))
+                    .into_iter()
+                    .flatten()
+            })
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("seg."))
+            .collect();
+        segments.sort();
+        // The last that holds more than a few lines: what follows the one before it is more than one line.
+        let last = segments
+            .iter()
+            .rposition(|p| p.metadata().unwrap().len() > 1024)
+            .expect("segments");
+        assert!(last >= 2, "{segments:?}");
+        std::fs::remove_file(&segments[if near_end { last - 1 } else { 1 }]).unwrap();
+        let full = read_on(&rest).await;
+        let at = full.iter().position(|(_, what)| what.starts_with("gap "));
+        let after = full.len() - 1 - at.expect("a loss");
+        assert!(after > 1, "{after} lines after the loss");
+        pages_back_tell_it_all(&rest, &[after - 1, after, after + 1, 1000]).await;
     }
 }
