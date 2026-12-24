@@ -21,6 +21,7 @@ from . import _wire
 from ._drive import Call, Emit, NextLine, Op, Open, Release, Sleep
 from .errors import (
     AuthError,
+    ConflictError,
     ConnectError,
     DiskFullError,
     EndpointError,
@@ -35,6 +36,7 @@ from .errors import (
     SessionEndedError,
     TimeoutError,
     TransportError,
+    with_answer,
 )
 from .models import (
     JobAttached,
@@ -74,6 +76,10 @@ class Start:
     #: The start's idempotency key, taken once per call: every send of the start carries it, and the
     #: endpoint's echo of it is checked (an endpoint that ignores keys is ``NotOfferedError``).
     key: str = ""
+    #: The job's name (``logs()`` and a later start find it by this); a running job holds it.
+    name: str | None = None
+    #: How much output the sandbox keeps for this job.
+    retain_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +95,23 @@ class Attach:
     term: Term | None = None
 
 
-def fault_error(fault: str, status: int, detail: str, job: str) -> SandboxError:
-    """The error class of each of the kernel's faults. One to one."""
+def fault_error(
+    fault: str, status: int, detail: str, job: str, retry_after_s: int = 0
+) -> SandboxError:
+    """The error class of each of the kernel's faults. One to one. It carries what the refusing answer said."""
+    error = _fault_class(fault, status, detail, job)
+    return with_answer(error, status, detail, retry_after_s) if status else error
+
+
+def _fault_class(fault: str, status: int, detail: str, job: str) -> SandboxError:
     said = detail or f"status {status}"
     if fault == "job_gone":
         return JobGoneError(f"job {job}: {said}", id=job, status=status or None)
     if fault == "job_exists" and "key_conflict" in said:
         return KeyConflictError(f"job {job}: {said}", id=job, status=status or None)
+    # A `409` on a start: the sentence says which conflict it is.
+    if fault == "job_exists" and ("a running job has the name" in said or "retain_bytes:" in said):
+        return ConflictError(f"job {job}: {said}", status=status or None)
     if fault == "job_exists":
         return JobExistsError(f"job {job} exists: {said}", id=job, status=status or None)
     if fault == "disk_full":
@@ -167,6 +183,7 @@ def held(
     limit = K.Limit(timeout)
     line: _wire.JobLine | None = None
     refused = ""
+    retry_after_s = 0
     event: bytes | None = K.Event.GO
     # The event that follows `event` when an action asks for two (a wait: the terminal's size, then the tick).
     then: bytes | None = None
@@ -182,20 +199,42 @@ def held(
         event = None
         for a in actions:
             if isinstance(a, K.Start) and isinstance(what, Start):
-                event, refused = yield from _send(
+                event, refused, retry_after_s = yield from _send(
                     k, _start_open(scope, job, what, heartbeat_seconds, a.silence_ms)
                 )
             elif isinstance(a, K.OpenAttach):
-                event, refused = yield from _send(
+                event, refused, retry_after_s = yield from _send(
                     k, _attach_open(scope, job, what, a, heartbeat_seconds)
                 )
             elif isinstance(a, K.Reconnecting):
                 if on_reconnecting is not None:
                     on_reconnecting(Reconnecting(a.attempts, K.elapsed_ms(a.since_ms)))
             elif isinstance(a, K.Started):
+                got = line.name if line else None
+                asked = what.name if isinstance(what, Start) else None
+                if asked is not None and got is None:
+                    # An endpoint that does not echo the name ignored it: the job would be unfindable by it.
+                    with contextlib.suppress(SandboxError):
+                        yield Call(
+                            _wire.job_op(
+                                "kill", scope, ids=[job], remove=True, grace_ms=_wire.KILL_GRACE_MS
+                            )
+                        )
+                    raise NotOfferedError("the endpoint ignores job names: the job was stopped")
+                if asked is not None and got != asked:
+                    # A replayed start: the job the key names has another name, and is left alone.
+                    raise KeyConflictError(
+                        f"job {job}: the idempotency key started it as {got!r}, not {asked!r}",
+                        id=job,
+                    )
                 yield Emit(
                     JobStarted(
-                        line.pgid if line else 0, a.stdin, a.mark, line.pty if line else None
+                        line.pgid if line else 0,
+                        a.stdin,
+                        a.mark,
+                        line.pty if line else None,
+                        got,
+                        line.run if line else None,
                     )
                 )
             elif isinstance(a, K.Attached):
@@ -236,7 +275,7 @@ def held(
                     yield Call(_wire.job_op("resize", scope, id=job, cols=a.cols, rows=a.rows))
             elif isinstance(a, K.Fail):
                 note = line.note if line is not None and read else ""
-                raise fault_error(a.fault, a.status, note or refused, job)
+                raise fault_error(a.fault, a.status, note or refused, job, retry_after_s)
             elif isinstance(a, (K.Finish, K.Detached)):
                 return
             elif isinstance(a, K.Remove):
@@ -251,7 +290,9 @@ def _start_open(
     scope: str, job: str, s: Start, heartbeat_seconds: int | None, silence_ms: int
 ) -> Open:
     return Open(
-        _wire.job_start_op(scope, job, s.hold, s.label, s.stdin_open, s.pty, s.key),
+        _wire.job_start_op(
+            scope, job, s.hold, s.label, s.stdin_open, s.pty, s.key, s.name, s.retain_bytes
+        ),
         silence_ms,
         s.command,
         s.args,
@@ -276,17 +317,18 @@ def _attach_open(
     )
 
 
-def _send(k: K.Kernel, open_: Open) -> Op[tuple[bytes, str]]:
+def _send(k: K.Kernel, open_: Open) -> Op[tuple[bytes, str, int]]:
     """Send a request and report its answer as an event, with what a refusal said. The kernel decides whose word
     the refusal is; this only hands it the parsed body."""
     try:
         opened = yield open_
     except ConnectError as e:
-        return K.Event.UNREACHED, e.detail
+        return K.Event.UNREACHED, e.detail, 0
     except (TransportError, TimeoutError):
-        return K.Event.BROKE, ""
+        return K.Event.BROKE, "", 0
     authority = opened.refusal.authority(k) if opened.refusal is not None else "none"
-    return K.Event.answered(opened.status, opened.retry_after_s, authority), opened.detail
+    event = K.Event.answered(opened.status, opened.retry_after_s, authority)
+    return event, opened.detail, opened.retry_after_s
 
 
 def _send_remove(scope: str, job: str, mark: str) -> Op[tuple[bytes, str]]:

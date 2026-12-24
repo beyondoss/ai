@@ -265,7 +265,7 @@ def test_stream_yields_frames_and_stops_after_the_final_one(ep: Endpoint) -> Non
     t = HttpTransport(ep.url)
     assert list(t.stream("echo")) == [Stdout(b"hi"), Exit(4)]
     assert [r.get("stream") for r in ep.requests] == [True]  # no probe first
-    assert ep.requests[0]["timeout_ms"] == 2**31 - 1
+    assert "timeout_ms" not in ep.requests[0]
 
 
 def test_a_stream_that_ends_without_a_final_frame_is_a_transport_error(ep: Endpoint) -> None:

@@ -28,6 +28,7 @@ from .errors import (
     StdinGapError,
     TimeoutError,
     TransportError,
+    with_answer,
 )
 from .models import (
     JobInfoWire,
@@ -88,6 +89,20 @@ def check_scope(scope: str) -> str:
     return scope
 
 
+def check_name(name: str | None) -> str | None:
+    if name is not None and not _JOB_ID.fullmatch(name):
+        raise InvalidRequestError(f"bad job name {name!r}: 1 to 64 characters of [0-9a-z_-]")
+    return name
+
+
+def check_retain(retain_bytes: int | None) -> int | None:
+    if retain_bytes is not None and (
+        isinstance(retain_bytes, bool) or not isinstance(retain_bytes, int) or retain_bytes <= 0
+    ):
+        raise InvalidRequestError("`retain_bytes` must be a positive integer")
+    return retain_bytes
+
+
 #: The error for an endpoint that ran a job without the terminal it was asked for.
 NO_PTY = "the endpoint predates job terminals: it ran the job without one"
 
@@ -104,11 +119,23 @@ def _is_gone(e: SandboxError) -> bool:
     )
 
 
+def _caused(error: SandboxError, refusal: SandboxError) -> SandboxError:
+    """``error`` made from a refusal: it keeps that answer's code, hint and whether to retry. (Copied, not
+    chained: the callers raise ``from None``.)"""
+    error._code, error._hint = refusal._code, refusal._hint
+    error._answered, error.retry_after_s = refusal._answered, refusal.retry_after_s
+    return error
+
+
 def _gone_failure(e: SandboxError, job: str) -> SandboxError:
     """An op on a job that does not exist, or was removed."""
     if _is_gone(e):
-        return JobGoneError(f"job {job}: {e.detail}", id=job, status=e.status)
+        return _caused(_gone(e, job), e)
     return e
+
+
+def _gone(e: SandboxError, job: str) -> SandboxError:
+    return JobGoneError(f"job {job}: {e.detail}", id=job, status=e.status)
 
 
 _ERROR_TEXT = re.compile(r'"error"\s*:\s*"([^"\\]*)"')
@@ -123,6 +150,12 @@ def _error_text(detail: str) -> str:
 def _write_failure(
     fault: str, status: int, held: int | None, detail: str, job: str
 ) -> SandboxError:
+    """:func:`_write_class`, carrying what the refusing answer said."""
+    error = _write_class(fault, status, held, detail, job)
+    return with_answer(error, status, detail) if status else error
+
+
+def _write_class(fault: str, status: int, held: int | None, detail: str, job: str) -> SandboxError:
     """The error class of each of the kernel's write faults. One to one."""
     said = detail or f"status {status}"
     stdin = f"job stdin: {said}"
@@ -150,11 +183,11 @@ def _resize_failure(e: SandboxError, job: str) -> SandboxError:
     """A refused ``resize``: 400 a size out of bounds, 404 no such job, 409 no terminal, ended or
     hung up."""
     if e.status == 400:
-        return InvalidRequestError(e.detail, status=400)
+        return _caused(InvalidRequestError(e.detail, status=400), e)
     if _is_gone(e):
-        return JobGoneError(f"job {job}: {e.detail}", id=job, status=e.status)
+        return _caused(_gone(e, job), e)
     if e.status == 409:
-        return ConflictError(f"job {job}: {e.detail}", status=409)
+        return _caused(ConflictError(f"job {job}: {e.detail}", status=409), e)
     return e
 
 
@@ -171,6 +204,8 @@ def start(
     timeout: float | None = None,
     pty: Pty | None = None,
     idempotency_key: str | None = None,
+    name: str | None = None,
+    retain_bytes: int | None = None,
 ) -> Op[JobStart]:
     """Start a job the sandbox keeps from the start (wire ``hold: false``): its process group and mark.
     The handle (``_held.py``) does the request and the checks of its answer; an endpoint that lacks the
@@ -188,9 +223,11 @@ def start(
         hold=False,
         pty=pty,
         key=start_key(idempotency_key),
+        name=check_name(name),
+        retain_bytes=check_retain(retain_bytes),
     )
     started = yield from _first_started(held(scope, job, what, heartbeat_seconds, timeout=timeout))
-    return JobStart(started.pgid, started.mark)
+    return JobStart(started.pgid, started.mark, started.name, started.run)
 
 
 def _first_started(inner: Op[None]) -> Op[JobStarted]:
@@ -226,6 +263,8 @@ def start_held(
     timeout: float | None = None,
     pty: Pty | None = None,
     idempotency_key: str | None = None,
+    name: str | None = None,
+    retain_bytes: int | None = None,
 ) -> Op[None]:
     """Start a job held by this stream (wire ``hold: true``). Emits the job's events, the first a
     :class:`~beyond_sandbox.JobStarted` and the last a :class:`~beyond_sandbox.JobEndFrame`. If the stream
@@ -243,6 +282,8 @@ def start_held(
         hold=True,
         pty=pty,
         key=start_key(idempotency_key),
+        name=check_name(name),
+        retain_bytes=check_retain(retain_bytes),
     )
     return held(scope, job, what, heartbeat_seconds, on_reconnecting, timeout)
 
@@ -314,7 +355,7 @@ def keep(
         yield Call(_wire.job_op("keep", scope, id=job, **fields))
     except SandboxError as e:
         if notify is not None and e.status == 400:
-            raise InvalidRequestError(e.detail, status=400) from None
+            raise _caused(InvalidRequestError(e.detail, status=400), e) from None
         raise _gone_failure(e, job) from None
 
 

@@ -169,6 +169,8 @@ class JobInfoWire:
     output_end: int  # the offset of the next byte of output
     signal: int | None = None  # the signal that killed the shell; None for a shell that exited
     pty: PtyInfo | None = None  # a terminal job only
+    name: str | None = None  # a named job's name, and which run of it
+    run: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +221,8 @@ class JobStarted:
     stdin: bool = False  # the job was started with its stdin open (the echo of ``stdin_open``)
     mark: str = ""  # names this incarnation of the id; empty only from an endpoint that predates it
     pty: Pty | None = None  # the terminal's size (the echo of ``pty``); None: no terminal
+    name: str | None = None  # the job's name (the echo of ``name``)
+    run: int | None = None  # which run of the name
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +231,8 @@ class JobStart:
 
     pgid: int
     mark: str
+    name: str | None = None
+    run: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +372,8 @@ class JobInfo:
     seen: int
     output_end: int  # the offset after the newest byte
     output_start: int  # the offset of the oldest byte still kept
+    name: str | None = None  # a named job's name
+    run: int | None = None  # which run of the name
 
 
 # ---- logs ------------------------------------------------------------------------------------
@@ -435,3 +443,79 @@ class LogReconnecting:
 
     attempts: int
     since_ms: int
+
+
+# ---- log counts and fields -------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LogCalculation:
+    """One calculation over the lines: ``count`` needs no field, the others name one."""
+
+    op: str  # count | count_distinct | sum | avg | max | min | p50 | p75 | p90 | p95 | p99 | p999
+    field: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LogValue:
+    value: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class LogField:
+    name: str
+    type: str  # string | number | boolean | mixed
+    count: int
+    values: tuple[LogValue, ...]
+    capped: bool  # not every value was counted
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _LogReach:
+    #: Where the kept output begins when older output was dropped, else ``None``.
+    reaches_from: str | None
+    #: Not every line was counted: send ``cursor`` for the rest.
+    more: bool
+    cursor: str | None
+    #: With ``more``: the time of the newest line counted.
+    counted_until: str | None
+    #: Lines over 1 MiB a ``query`` left out without searching them.
+    skipped_long_lines: int
+    #: Lines over 64 KiB whose fields were not read.
+    unread_long_lines: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogFields(_LogReach):
+    """What fields the lines have (``sandbox.log_fields()``)."""
+
+    fields: tuple[LogField, ...]
+    capped: bool  # some field names were left out
+
+
+@dataclass(frozen=True, slots=True)
+class LogSeries:
+    calculation: LogCalculation
+    group: dict[str, str]
+    values: tuple[float, ...]  # one per timestamp
+    total: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class LogCapped:
+    lines_dropped: int
+    entries: bool
+    values: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogCounts(_LogReach):
+    """Counts over time (``sandbox.log_counts()``)."""
+
+    period_start: str
+    period_end: str
+    granularity_seconds: int
+    timestamps: tuple[str, ...]
+    series: tuple[LogSeries, ...]
+    capped: LogCapped | None  # present only when a cap was reached

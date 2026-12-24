@@ -459,6 +459,8 @@ class Jobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> PtyJob: ...
@@ -475,6 +477,8 @@ class Jobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         stdin: bool = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
@@ -490,6 +494,8 @@ class Jobs:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         label: str = "",
+        name: str | None = None,
+        retain_bytes: int | None = None,
         stdin: bool = False,
         pty: Pty | None = None,
         hold: bool = False,
@@ -502,6 +508,8 @@ class Jobs:
         :class:`~beyond_sandbox.KeyConflictError`). An id that exists is :class:`~beyond_sandbox.JobExistsError`; a
         full disk is :class:`~beyond_sandbox.DiskFullError`. ``stdin=True`` keeps stdin open for ``job.stdin``;
         ``pty`` runs it on a terminal (its output is one stream, ``"pty"``) and returns a :class:`PtyJob`.
+        ``name`` names the job for ``logs()`` (a running job holds it: a second is a ``ConflictError``);
+        ``retain_bytes`` is how much of its output the sandbox keeps.
 
         ``hold=True`` ties the job to this handle's connection until :meth:`Job.keep`: if the connection drops first
         (the process ends, the network is cut), the sandbox kills the job's group (wire ``hold: true``). The connection
@@ -516,6 +524,8 @@ class Jobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -537,6 +547,8 @@ class Jobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -804,6 +816,8 @@ class AsyncJobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> AsyncPtyJob: ...
@@ -820,6 +834,8 @@ class AsyncJobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        name: str | None = ...,
+        retain_bytes: int | None = ...,
         stdin: bool = ...,
         hold: bool = ...,
         heartbeat_seconds: int | None = ...,
@@ -835,6 +851,8 @@ class AsyncJobs:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         label: str = "",
+        name: str | None = None,
+        retain_bytes: int | None = None,
         stdin: bool = False,
         pty: Pty | None = None,
         hold: bool = False,
@@ -851,6 +869,8 @@ class AsyncJobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,
@@ -872,6 +892,8 @@ class AsyncJobs:
                 args,
                 cwd=cwd,
                 label=label,
+                name=name,
+                retain_bytes=retain_bytes,
                 env=env,
                 stdin_open=stdin,
                 heartbeat_seconds=heartbeat_seconds,

@@ -38,7 +38,8 @@ from .errors import (
 )
 from .models import ExecResult, Frame
 
-DEFAULT_TIMEOUT_MS = 120_000
+#: The most one page of logs (a ``GET``, not a command) may take; a follow has no deadline.
+LOGS_TIMEOUT_MS = 120_000
 
 Token = Union[str, Callable[[], str], None]
 
@@ -84,7 +85,7 @@ class Transport(Protocol):
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
     ) -> ExecResult:
         """Run one command to its end. A non-zero exit is a result; a transport failure raises."""
@@ -132,13 +133,28 @@ class JobTransport(Transport, Protocol):
 # ---- the HTTP implementation -----------------------------------------------------------------------
 
 
+def keep_alive(sock: socket.socket) -> None:
+    """Probe a quiet connection, so a peer that is gone is noticed even where nothing else would."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        option = getattr(socket, name, None)
+        if option is not None:  # not every platform has each
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
 class _Response:
     """One open HTTP response: its head is read; the body is read on demand under a deadline."""
 
     def __init__(
-        self, sock: socket.socket, reader: _http.ResponseReader, deadline: float, url: str
+        self,
+        sock: socket.socket,
+        reader: _http.ResponseReader,
+        deadline: float | None,
+        url: str,
+        overdue: str = "",
     ) -> None:
         self._sock, self._reader, self._deadline, self._url = sock, reader, deadline, url
+        self._overdue = overdue
 
     @property
     def status(self) -> int:
@@ -148,18 +164,23 @@ class _Response:
     def headers(self) -> dict[str, str]:
         return self._reader.headers
 
+    def _late(self) -> TimeoutError:
+        return TimeoutError(f"exec endpoint {self._url} timed out: {self._overdue}")
+
     def _fill(self, silence: float | None) -> None:
-        left = self._deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError(f"exec endpoint {self._url} timed out")
-        wait = left if silence is None else min(left, silence)
+        wait = silence
+        if self._deadline is not None:
+            left = self._deadline - time.monotonic()
+            if left <= 0:
+                raise self._late()
+            wait = left if silence is None else min(left, silence)
         try:
-            self._sock.settimeout(_wire.socket_s(wait))
+            self._sock.settimeout(None if wait is None else _wire.socket_s(wait))
             data = self._sock.recv(65536)
             self._reader.feed(data)
         except builtins.TimeoutError:
-            if time.monotonic() >= self._deadline:
-                raise TimeoutError(f"exec endpoint {self._url} timed out") from None
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise self._late() from None
             raise TransportError(
                 f"no frame for {silence:.0f} s: the endpoint stopped sending heartbeats, so the "
                 "connection is presumed dead"
@@ -177,14 +198,21 @@ class _Response:
             self.close()
             raise _wire.too_large(self._url, cap)
         body = bytearray()
+        # A long one-shot answer begins with a space each heartbeat: JSON's own whitespace, not counted against
+        # the cap. Once one came, silence means the connection is dead, where no deadline would say so.
+        begun = beating = False
         while True:
             self._reader.take_into(body)
+            if not begun and body:
+                rest = body.lstrip(b" \t\r\n")
+                beating = beating or len(rest) < len(body)
+                body, begun = bytearray(rest), bool(rest)
             if len(body) > cap:
                 self.close()
                 raise _wire.too_large(self._url, cap)
             if self._reader.done:
                 return bytes(body)
-            self._fill(None)
+            self._fill(_wire.SILENCE_S if beating and self._deadline is None else None)
 
     def next_chunk(self, silence: float) -> bytes:
         """The next piece of body, or ``b""`` when the body has ended."""
@@ -332,24 +360,25 @@ class HttpTransport:
             value = self._token_value
         return [("Authorization", f"Bearer {value}")] if value else []
 
-    def _connect(self, deadline: float) -> socket.socket:
+    def _connect(self, deadline: float | None, overdue: str) -> socket.socket:
         t = self._target
         try:
-            sock = socket.create_connection(
-                (t.host, t.port), timeout=_wire.socket_s(deadline - time.monotonic())
-            )
+            # Connecting is quick: without a command's deadline it still has one of its own.
+            left = _wire.SILENCE_S if deadline is None else deadline - time.monotonic()
+            sock = socket.create_connection((t.host, t.port), timeout=_wire.socket_s(left))
+            keep_alive(sock)
             if t.tls:
                 sock = self._tls_context().wrap_socket(sock, server_hostname=t.host)
             return sock
         except builtins.TimeoutError:
-            raise TimeoutError(f"exec endpoint {self.url} timed out") from None
+            raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:
             raise ConnectError(f"exec endpoint {self.url} unreachable: {e}") from None
 
     def _open(
         self,
         body: bytes,
-        timeout_ms: int,
+        timeout_ms: int | None,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
@@ -363,30 +392,41 @@ class HttpTransport:
     def _open_raw(
         self,
         body: bytes | None,
-        timeout_ms: int,
+        timeout_ms: int | None,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
         target: _http.Target | None = None,
     ) -> _Response | _Refusal:
         """POST ``body``; the response once its head is read, or the refusal a non-2xx answer is."""
-        deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
+        deadline = None
+        overdue = ""
+        if timeout_ms is not None:
+            deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
+            overdue = (
+                f"no answer within timeout_ms {timeout_ms} ms plus {_wire.GRACE_S:.0f} s grace"
+            )
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
             target or self._target, self._headers + self._bearer(refresh) + extra, body
         )
-        sock = self._connect(deadline)
+        sock = self._connect(deadline, overdue)
         reader = _http.ResponseReader()
-        resp = _Response(sock, reader, deadline, self.url)
+        resp = _Response(sock, reader, deadline, self.url, overdue)
         try:
-            sock.settimeout(_wire.socket_s(deadline - time.monotonic()))
-            sock.sendall(request)
+            # Each piece of the request has the time left (or the silence limit), so a large one on a slow link
+            # is not cut while it moves.
+            rest = memoryview(request)
+            while rest:
+                left = _wire.SILENCE_S if deadline is None else deadline - time.monotonic()
+                sock.settimeout(_wire.socket_s(left))
+                rest = rest[sock.send(rest[:65536]) :]
             while not reader.head_done:
                 resp._fill(None)
         except builtins.TimeoutError:
             resp.close()
-            raise TimeoutError(f"exec endpoint {self.url} timed out") from None
+            raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:
             resp.close()
             raise TransportError(f"exec endpoint {self.url} unreachable: {e}") from None
@@ -409,7 +449,7 @@ class HttpTransport:
     def _post(
         self,
         body: bytes,
-        timeout_ms: int,
+        timeout_ms: int | None,
         cap: int | None = None,
         heartbeat_seconds: int | None = None,
     ) -> bytes:
@@ -427,7 +467,7 @@ class HttpTransport:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -448,9 +488,8 @@ class HttpTransport:
         cwd: str | None = None,
         timeout_ms: int | None = None,
     ) -> FrameStream:
-        ms = _wire.STREAM_DEADLINE_MS if timeout_ms is None else timeout_ms
-        body = _wire.request_body(command, args, cwd=cwd, timeout_ms=ms, stream=True)
-        resp = self._open(body, ms)
+        body = _wire.request_body(command, args, cwd=cwd, timeout_ms=timeout_ms, stream=True)
+        resp = self._open(body, timeout_ms)
         if not _http.is_ndjson(resp.headers):
             resp.close()
             raise _wire.not_a_stream(self.url)
@@ -490,7 +529,7 @@ class HttpTransport:
         if env:
             self._prove_env()
         kept_start = job.get("op") == "start" and not job.get("hold")
-        ms = 30_000 if kept_start else _wire.STREAM_DEADLINE_MS
+        ms = 30_000 if kept_start else None  # a held start or an attach has no limit
         body = _wire.request_body(
             command, args, cwd=cwd, timeout_ms=ms, stream=not kept_start, job=job, env=env
         )
@@ -518,7 +557,7 @@ class HttpTransport:
         """One ``GET /v1/logs`` with these parameters: what the endpoint answered, never retried. With
         ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
         body."""
-        ms = _wire.STREAM_DEADLINE_MS if follow else DEFAULT_TIMEOUT_MS
+        ms = None if follow else LOGS_TIMEOUT_MS
         target = _http.parse_url(_wire.logs_url(self.url, params))
         got = self._open_raw(None, ms, target=target)
         if isinstance(got, _Refusal):
@@ -533,6 +572,21 @@ class HttpTransport:
             got.close()
             raise _wire.not_a_stream(self.url)
         return JobOpened(got.status, lines=_Lines(got, _wire.SILENCE_S), close=got.close)
+
+    def logs_query(
+        self, route: str, params: list[tuple[str, str]], body: bytes | None
+    ) -> JobOpened:
+        """One ``/v1/logs/fields`` (a ``GET``) or ``/v1/logs/aggregations`` (a ``POST`` of ``body``): the status,
+        and the one line is the answer's body."""
+        url = _wire.logs_url(self.url, params, f"v1/logs/{route}")
+        got = self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url))
+        if isinstance(got, _Refusal):
+            return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
+        try:
+            answer = got.read_capped(_wire.LOGS_MAX_RESPONSE)
+        finally:
+            got.close()
+        return JobOpened(got.status, lines=(answer,))
 
     _env_proved = False
 

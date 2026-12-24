@@ -25,6 +25,10 @@ export interface JobStartOptions {
   cwd?: string;
   env?: Record<string, string>;
   label?: string;
+  /** The name the job's output goes by in the logs (see {@link JobSpec.name}). */
+  name?: string;
+  /** The bytes of output the job keeps (see {@link JobSpec.retainBytes}). Default 8 MiB. */
+  retainBytes?: number;
   /** Keep stdin open for `job.stdin`. Default false: EOF at once. Implied by `pty`. */
   stdin?: boolean;
   /**
@@ -99,6 +103,10 @@ export class Jobs {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.label === undefined ? {} : { label: options.label }),
+      ...(options.name === undefined ? {} : { name: options.name }),
+      ...(options.retainBytes === undefined
+        ? {}
+        : { retainBytes: options.retainBytes }),
       ...(options.stdin === true ? { stdinOpen: true } : {}),
       ...(options.pty === undefined ? {} : { pty: options.pty }),
       ...(options.idempotencyKey === undefined

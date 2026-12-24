@@ -75,7 +75,9 @@ or fails with a transport-level error (section 3.2).
   `execd: cwd /no/dir: No such file or directory` (exec spec: module doc of
   `crates/sandbox/src/exec_endpoint.rs`). None of these is a transport error.
 - Timeouts: helpers use 120 s per command (`timeout_ms` 120000) and 10 s for
-  the environment probe.
+  the environment probe. A caller's own command (`run`, `stream`, a job) has no
+  limit unless the caller sets one: the request then carries no `timeout_ms`, and
+  the client puts no deadline of its own on it.
 
 On the wire (the HTTP transport) a call is one `POST` of
 
@@ -97,6 +99,10 @@ incrementally and stops at a cap (default 16 MiB of decoded `stdout` plus
 A `stdout` or `stderr` that is missing or not standard base64 is a `protocol`
 error, never empty output. The request deadline is
 `timeout_ms` plus 30 s of grace so that the endpoint's own timeout report wins.
+With no `timeout_ms` there is no request deadline. A dead connection is still
+noticed: a long answer begins with a space each heartbeat (JSON whitespace, not
+counted against the cap), and once one has arrived, 30 s of silence is
+`transport`.
 
 ## 3. Errors
 
@@ -408,6 +414,14 @@ scenario). Through a symlink the comparison MUST use the target's mtime.
 `["-p", "--", PATH]`). A non-zero exit is an error `create PATH: LINE`
 classified by section 3.3 (making a directory below a file is
 `not_a_directory`). Idempotent.
+
+### 5.5b delete
+
+`delete(path, { recursive })` removes the path itself, as `DELETE /v1/files` does: a symlink goes, never its target, and a
+directory that is not empty needs `recursive`. It is one command, script K, with `$1` the path and `$2` `r` when recursive,
+else empty, and the helpers' 120 s. Exit 0 is done. A stderr that says `Directory not empty` (any case) is `conflict`; any
+other failure is classified as section 3.3 says (`not_found` for a path that is not there). A path that ends in `/` and is
+not a real directory is `not_a_directory`. An empty path is `invalid_request` and nothing is sent.
 
 ### 5.6 list
 
@@ -1158,6 +1172,28 @@ for p; do [ -d "$p" ] && printf '%s\0' "$p"; done
 
 Prints, NUL-terminated, the arguments that are directories. The exit status is
 not read.
+
+### K. DELETE_SCRIPT (`$1` path, `$2` `r` for recursive or the empty string)
+
+```sh
+p="$1"
+case "$p" in -*) p="./$p" ;; esac
+s=$p
+while [ "$s" != / ] && [ "${s%/}" != "$s" ]; do s="${s%/}"; done
+if [ ! -L "$s" ] && [ ! -e "$s" ]; then
+  LC_ALL=C ls -d -- "$s" >/dev/null
+  exit 1
+fi
+if [ -d "$s" ] && [ ! -L "$s" ]; then
+  if [ "$2" = r ]; then exec rm -rf -- "$s"; fi
+  LC_ALL=C exec rmdir -- "$s"
+fi
+if [ "$s" != "$p" ]; then
+  echo "Not a directory (os error 20)" >&2
+  exit 1
+fi
+LC_ALL=C exec rm -f -- "$s"
+```
 
 ## Known deviations from the reference implementation
 

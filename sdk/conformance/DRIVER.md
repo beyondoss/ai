@@ -80,10 +80,10 @@ if the endpoint cannot be used (for example `auth`).
 
 ### Exec (layer 1)
 
-| op            | request                                                                                        | result                                                                                  |
-| ------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `exec`        | `command`, `args` (default `[]`), `cwd?`, `env?`, `timeout_ms?` (default 120000), `stdin_b64?` | `{exit_code, stdout_b64, stderr_b64}`                                                   |
-| `exec_stream` | `command`, `args`, `cwd?`, `timeout_ms?`                                                       | `{stdout_b64, stderr_b64}` plus exactly one of `exit_code`, `signal`, `timed_out: true` |
+| op            | request                                                                                      | result                                                                                  |
+| ------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `exec`        | `command`, `args` (default `[]`), `cwd?`, `env?`, `timeout_ms?` (default none), `stdin_b64?` | `{exit_code, stdout_b64, stderr_b64}`                                                   |
+| `exec_stream` | `command`, `args`, `cwd?`, `timeout_ms?`                                                     | `{stdout_b64, stderr_b64}` plus exactly one of `exit_code`, `signal`, `timed_out: true` |
 
 `exec` is the one-shot call: a non-zero `exit_code` is a normal result; a
 timeout is `exit_code` 124 (stderr ending `command exceeded its timeout`), a

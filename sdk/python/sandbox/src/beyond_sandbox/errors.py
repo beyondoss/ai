@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import builtins
+import json
+from typing import TypeVar
 
 
 class SandboxError(Exception):
@@ -17,9 +19,127 @@ class SandboxError(Exception):
         self.detail = detail
         #: The HTTP status, for errors that came from a non-2xx answer.
         self.status = status
+        self._code: str | None = None
+        self._hint: str | None = None
+        #: The status of the answer that refused, when there was one (see :func:`with_answer`).
+        self._answered: int | None = None
+
+    def _cause(self) -> SandboxError | None:
+        """The error this one was made from (``raise ... from``), whose fields it keeps."""
+        return self.__cause__ if isinstance(self.__cause__, SandboxError) else None
+
+    @property
+    def code(self) -> str:
+        """A stable name of what went wrong, to branch on: the sandbox's own code when it answered with one
+        (``job_exists``, ``name_taken``, ...), else this error's :attr:`kind`."""
+        cause = self._cause()
+        return self._code or (cause.code if cause else self.kind)
+
+    @property
+    def hint(self) -> str | None:
+        """What to do next, when there is something to say."""
+        cause = self._cause()
+        return self._hint or (cause.hint if cause else None) or _HINTS.get(self.code)
+
+    @property
+    def retryable(self) -> bool:
+        """Whether sending the same request again is safe and may work: the sandbox said it did nothing (429,
+        503), or the connection was never made. False when the outcome is unknown, so a command is never run
+        twice on this word."""
+        if self._answered is not None:
+            return self._answered in (429, 503)
+        cause = self._cause()
+        return cause.retryable if cause else False
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.detail}" if self.detail else self.kind
+
+
+E = TypeVar("E", bound=SandboxError)
+
+#: The RPC's refusal sentences (execd's ``Refused`` table), each with the ``/v1`` code of the same refusal.
+_SENTENCES: tuple[tuple[str, str], ...] = (
+    ("no such job", "job_not_found"),
+    ("bad job id", "invalid_job_id"),
+    ("bad job name", "invalid_job_name"),
+    ("pty: ", "invalid_pty"),
+    ("bad idempotency key", "invalid_idempotency_key"),
+    ("retain_bytes: an integer", "invalid_retain_bytes"),
+    ("retain_bytes: the running jobs", "retain_over_budget"),
+    ("a running job has the name", "name_taken"),
+    ("unsupported signal", "unsupported_signal"),
+    ("refused notify", "invalid_notify"),
+    ("the key was used", "key_conflict"),
+    ("the job exists", "job_exists"),
+    ("stdin is closed", "stdin_closed"),
+    ("the job has no stdin", "no_stdin"),
+    ("the terminal hung up", "terminal_hung_up"),
+    ("the job has no terminal", "no_terminal"),
+    ("the job has ended", "job_ended"),
+    ("the terminal's keeper is not reading", "terminal_stalled"),
+    ("the job has not started yet", "job_starting"),
+    ("write too large", "too_large"),
+    ("too many writes", "too_many_writes"),
+    ("no pseudo-terminal is free", "no_terminal_free"),
+)
+
+#: The sandbox sends no hint, so the client says what to do next for the codes where there is something to do.
+_HINTS: dict[str, str] = {
+    "job_exists": "Pick another id, or remove the job first.",
+    "name_taken": "Kill the job that holds the name, or pick another name.",
+    "key_conflict": "Use a new idempotency key for a different command or id.",
+    "retain_over_budget": "Ask for fewer retain_bytes, or remove running jobs.",
+    "invalid_retain_bytes": "retain_bytes is at least 8 MiB.",
+    "directory_not_empty": "Delete it with recursive set.",
+    "job_not_found": "The job was removed or never started: list the jobs.",
+    "stdin_closed": "Start the job with stdin open, and write before closing it.",
+    "no_stdin": "Start the job with stdin open.",
+    "gap": "Send the bytes from `written` first.",
+    "disk_full": "Free disk space in the sandbox.",
+    "too_large": "The command ran. Narrow its output instead of running it again.",
+    "too_many_writes": "Wait for earlier writes, then send it again.",
+    "no_terminal_free": "Wait, then send it again.",
+    "search_busy": "Another log search is running: try again.",
+    "overloaded": "Wait for Retry-After, then send it again.",
+    "retiring": "Wait for Retry-After, then send it again.",
+    "unauthorized": "Check the token.",
+    "auth": "Check the token.",
+    "transport": "The outcome is unknown: check what happened before retrying.",
+    "timeout": "The outcome is unknown: check what happened before retrying.",
+}
+
+
+def with_answer(error: E, status: int, body: str, retry_after_s: int = 0) -> E:
+    """``error``, carrying what the answer with this status and body said: its ``code`` (``/v1`` puts it in
+    ``error.code``, the RPC in ``code``, and for the rest the RPC's sentence, which is its contract, names it),
+    a ``hint`` and ``Retry-After``."""
+    code: str | None = None
+    hint: str | None = None
+    said = ""
+    try:
+        v = json.loads(body)
+    except ValueError:
+        v, said = None, body.strip()
+    if isinstance(v, dict):
+        inner = v.get("error")
+        holder = inner if isinstance(inner, dict) else v
+        if isinstance(holder.get("code"), str):
+            code = holder["code"]
+        if isinstance(holder.get("hint"), str):
+            hint = holder["hint"]
+        if isinstance(inner, str):
+            said = inner
+    if code is None:
+        code = (
+            "gap"
+            if said == "gap"
+            else next((c for start, c in _SENTENCES if said.startswith(start)), None)
+        )
+    if code is None and status == 401:
+        code = "unauthorized"
+    error._code, error._hint, error._answered = code, hint, status
+    error.retry_after_s = retry_after_s
+    return error
 
 
 # A command ran and failed (section 3.3).
@@ -84,6 +204,14 @@ class TransportError(SandboxError):
 class ConnectError(TransportError):
     """The connection was never made: refused, no route, or the name did not resolve. Nothing was sent, so
     nothing happened. (A ``TransportError``: a caller that catches that keeps working.)"""
+
+    @property
+    def retryable(self) -> bool:
+        return True
+
+    @property
+    def hint(self) -> str | None:
+        return "Nothing was sent: check the URL, then send it again."
 
 
 class ProtocolError(SandboxError):

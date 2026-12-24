@@ -86,7 +86,6 @@ describe("HttpTransport.run", () => {
     expect(e.requests[0]!.body).toEqual({
       command: "true",
       args: [],
-      timeout_ms: 120000,
     });
   });
 
@@ -327,7 +326,6 @@ describe("HttpTransport.run bytes", () => {
       "args",
       "command",
       "stdin",
-      "timeout_ms",
     ]);
   });
 });

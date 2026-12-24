@@ -21,6 +21,7 @@ import {
   TimeoutError,
   TooLargeError,
   TransportError,
+  withAnswer,
   withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
@@ -393,7 +394,7 @@ export class Logs implements AsyncIterable<LogEntry> {
   }
 }
 
-function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
+export function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
   const q = new URLSearchParams();
   if (o.allScopes) q.set("all_scopes", "true");
   else q.set("scope", scope);
@@ -463,19 +464,19 @@ async function openLogs(
   });
 }
 
-async function bodyOf(opened: JobOpened): Promise<Uint8Array> {
+export async function bodyOf(opened: JobOpened): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   for await (const p of opened.lines) parts.push(p);
   return concat(parts);
 }
 
 /** The waits for the sandbox's search turn since an answer last got through. */
-class Busy {
+export class Busy {
   #since: number | undefined;
 
-  readonly #o: LogsOptions;
+  readonly #o: Pick<LogsOptions, "busyTimeoutMs" | "signal">;
 
-  constructor(o: LogsOptions) {
+  constructor(o: Pick<LogsOptions, "busyTimeoutMs" | "signal">) {
     this.#o = o;
   }
 
@@ -499,7 +500,7 @@ class Busy {
 }
 
 /** A `503` that says other searches held the turn: not a failure, only a wait. */
-function isSearchBusy(status: number, body: Uint8Array): boolean {
+export function isSearchBusy(status: number, body: Uint8Array): boolean {
   if (status !== 503) return false;
   try {
     return errorParts(json(body).error).code === "search_busy";
@@ -637,19 +638,25 @@ function errorParts(error: unknown): { code: string; message: string } {
 function stopped(error: unknown, code: unknown): SandboxError {
   const detail = `the logs stream stopped: ${String(error)}`;
   return code === "read_failed"
-    ? new EndpointError(detail, 500)
+    ? withAnswer(
+      new EndpointError(detail, 500),
+      500,
+      JSON.stringify({ code }),
+    )
     : new ConflictError(detail);
 }
 
-function refused(
+export function refused(
   opened: JobOpened,
   body: Uint8Array,
   connected: boolean,
   query: string | undefined,
 ): SandboxError {
-  return withStatus(
-    refusal(opened, body, connected, query),
+  return withAnswer(
+    withStatus(refusal(opened, body, connected, query), opened.status),
     opened.status,
+    text(body),
+    opened.retryAfterS,
   );
 }
 

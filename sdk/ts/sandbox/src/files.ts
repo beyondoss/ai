@@ -9,9 +9,11 @@ import {
   NotFoundError,
   SandboxError,
   TimeoutError,
+  withAnswer,
 } from "./errors.js";
 import { compileGlob } from "./glob.js";
 import {
+  DELETE_SCRIPT,
   DIRS_SCRIPT,
   GIT_SCRIPT,
   READ_SCRIPT,
@@ -231,7 +233,7 @@ export class Files {
     if (r.exitCode === 1) return null;
     if (r.exitCode === 124) {
       throw new TimeoutError(
-        `stat ${path}: command exceeded its timeout`,
+        `stat ${path}: command exceeded its timeout of ${COMMAND_TIMEOUT_MS} ms`,
       );
     }
     throw new IoError(
@@ -351,7 +353,43 @@ export class Files {
 
   // ---- mkdir ---------------------------------------------------------------------------------
 
-  /** `mkdir -p`: idempotent. Needs no environment probe. */
+  /**
+   * Delete a file, symlink or directory, as `DELETE /v1/files` does: the path itself goes (a symlink, never its
+   * target), and a directory that is not empty needs `recursive` (`ConflictError`). A path that is not there is
+   * `NotFoundError`.
+   */
+  async delete(
+    path: string,
+    options: { recursive?: boolean } = {},
+  ): Promise<void> {
+    if (path === "") {
+      throw new InvalidRequestError("`path` must not be empty");
+    }
+    const r = await this.transport.run(
+      "sh",
+      sh(DELETE_SCRIPT, [path, options.recursive === true ? "r" : ""]),
+      { timeoutMs: COMMAND_TIMEOUT_MS },
+    );
+    if (r.exitCode === 0) return;
+    if (r.exitCode === 124) {
+      throw new TimeoutError(
+        `delete ${path}: command exceeded its timeout of ${COMMAND_TIMEOUT_MS} ms`,
+      );
+    }
+    const stderr = text(r.stderr);
+    if (stderr.toLowerCase().includes("directory not empty")) {
+      throw withAnswer(
+        new ConflictError(
+          `delete ${path}: directory not empty (pass recursive)`,
+        ),
+        409,
+        JSON.stringify({ code: "directory_not_empty" }),
+      );
+    }
+    throw classifyFailure(`delete ${path}`, stderr);
+  }
+
+  /** `mkdir -p`: idempotent. */
   async mkdir(path: string): Promise<void> {
     const r = await this.exec("mkdir", ["-p", "--", path]);
     if (r.exitCode !== 0) {

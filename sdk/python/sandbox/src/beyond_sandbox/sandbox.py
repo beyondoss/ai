@@ -7,14 +7,23 @@ import os
 import ssl
 from typing import Callable, Literal, Sequence
 
-from . import _bulk
+from . import _bulk, _log_stats
 from ._drive import adrive, drive
 from ._logs import BUSY_TIMEOUT_MS, AsyncLogStream, LogStream, Query
 from .atransport import AsyncFrameStream, AsyncHttpTransport, AsyncJobTransport, AsyncToken
 from .files import AsyncFiles, CapsOverride, Files
 from .jobs import AsyncJobs, Jobs
-from .models import Capabilities, ExecResult, Frame, LogReconnecting, Transfer
-from .transport import DEFAULT_TIMEOUT_MS, FrameStream, HttpTransport, JobTransport, Token
+from .models import (
+    Capabilities,
+    ExecResult,
+    Frame,
+    LogCalculation,
+    LogCounts,
+    LogFields,
+    LogReconnecting,
+    Transfer,
+)
+from .transport import FrameStream, HttpTransport, JobTransport, Token
 
 
 class Frames:
@@ -105,7 +114,7 @@ class Sandbox:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -175,6 +184,65 @@ class Sandbox:
             busy_timeout_ms=busy_timeout_ms,
         )
         return LogStream(q, self.transport)
+
+    def log_fields(
+        self,
+        *,
+        query: str | None = None,
+        job: str | Sequence[str] | None = None,
+        run: int | None = None,
+        stream: Literal["stdout", "stderr", "both"] | None = None,
+        since: str | dt.datetime | None = None,
+        until: str | dt.datetime | None = None,
+        all_scopes: bool = False,
+        cursor: str | None = None,
+        busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    ) -> LogFields:
+        """What fields the lines ``logs()`` gives for these filters have, with their most common values. When
+        ``more``, pass ``cursor`` to count the rest."""
+        q = Query(
+            self.jobs.name,
+            query=query,
+            job=job,
+            run=run,
+            stream=stream,
+            since=since,
+            until=until,
+            all_scopes=all_scopes,
+            cursor=cursor,
+            busy_timeout_ms=busy_timeout_ms,
+        )
+        return drive(_log_stats.fields(q), self.transport)
+
+    def log_counts(
+        self,
+        start: str | dt.datetime,
+        end: str | dt.datetime,
+        *,
+        granularity_seconds: int | None = None,
+        query: str | None = None,
+        calculations: Sequence[LogCalculation] | None = None,
+        breakdowns: Sequence[str] | None = None,
+        cursor: str | None = None,
+        all_scopes: bool = False,
+        busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    ) -> LogCounts:
+        """Counts over time of the lines from ``start`` to ``end``: up to 8 ``calculations``, grouped by up to 4
+        ``breakdowns``, in buckets of at least 60 seconds. When ``more``, send ``cursor`` with the same
+        arguments and add the counts and sums."""
+        op = _log_stats.counts(
+            self.jobs.name,
+            start,
+            end,
+            granularity_seconds,
+            query,
+            calculations,
+            breakdowns,
+            cursor,
+            all_scopes,
+            busy_timeout_ms,
+        )
+        return drive(op, self.transport)
 
     def upload(
         self,
@@ -253,7 +321,7 @@ class AsyncSandbox:
         args: Sequence[str] = (),
         *,
         cwd: str | None = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: int | None = None,
         stdin: bytes | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -322,6 +390,65 @@ class AsyncSandbox:
             busy_timeout_ms=busy_timeout_ms,
         )
         return AsyncLogStream(q, self.transport)
+
+    async def log_fields(
+        self,
+        *,
+        query: str | None = None,
+        job: str | Sequence[str] | None = None,
+        run: int | None = None,
+        stream: Literal["stdout", "stderr", "both"] | None = None,
+        since: str | dt.datetime | None = None,
+        until: str | dt.datetime | None = None,
+        all_scopes: bool = False,
+        cursor: str | None = None,
+        busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    ) -> LogFields:
+        """What fields the lines ``logs()`` gives for these filters have, with their most common values. When
+        ``more``, pass ``cursor`` to count the rest."""
+        q = Query(
+            self.jobs.name,
+            query=query,
+            job=job,
+            run=run,
+            stream=stream,
+            since=since,
+            until=until,
+            all_scopes=all_scopes,
+            cursor=cursor,
+            busy_timeout_ms=busy_timeout_ms,
+        )
+        return await adrive(_log_stats.fields(q), self.transport)
+
+    async def log_counts(
+        self,
+        start: str | dt.datetime,
+        end: str | dt.datetime,
+        *,
+        granularity_seconds: int | None = None,
+        query: str | None = None,
+        calculations: Sequence[LogCalculation] | None = None,
+        breakdowns: Sequence[str] | None = None,
+        cursor: str | None = None,
+        all_scopes: bool = False,
+        busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+    ) -> LogCounts:
+        """Counts over time of the lines from ``start`` to ``end``: up to 8 ``calculations``, grouped by up to 4
+        ``breakdowns``, in buckets of at least 60 seconds. When ``more``, send ``cursor`` with the same
+        arguments and add the counts and sums."""
+        op = _log_stats.counts(
+            self.jobs.name,
+            start,
+            end,
+            granularity_seconds,
+            query,
+            calculations,
+            breakdowns,
+            cursor,
+            all_scopes,
+            busy_timeout_ms,
+        )
+        return await adrive(op, self.transport)
 
     async def upload(
         self,

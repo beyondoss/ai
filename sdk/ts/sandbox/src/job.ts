@@ -137,6 +137,9 @@ export interface JobInfo {
   command: string;
   args: string[];
   label: string;
+  /** The name its output goes by in the logs, and which run of it; null for a job started without one. */
+  name: string | null;
+  run: number | null;
   pty: { cols: number; rows: number } | null;
   /** Set once the shell has exited. */
   end: JobEnd | null;
@@ -254,6 +257,8 @@ export function infoOf(w: JobInfoWire): JobInfo {
     command: w.command,
     args: w.args,
     label: w.label,
+    name: w.name ?? null,
+    run: w.run ?? null,
     pty: w.pty === undefined ? null : { cols: w.pty.cols, rows: w.pty.rows },
     end,
     startedAt: new Date(w.started * 1000),

@@ -36,6 +36,7 @@ for (
     "DOWNLOAD_SCRIPT",
     "STAGE_SCRIPT",
     "DIRS_SCRIPT",
+    "DELETE_SCRIPT",
   ]
 ) out[name] = mdScript(name);
 let ts =
