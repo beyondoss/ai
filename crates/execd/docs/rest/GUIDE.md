@@ -66,14 +66,15 @@ c -X POST $H/v1/exec -d '{"command":"cat","stdin":"aGVsbG8K"}'
 {"exit_code":0,"stderr":"","stdout":"aGVsbG8K"}
 ```
 
-`timeout_ms` kills the process group. The exit code is 124 and stderr says why:
+`timeout_ms` kills the process group. The exit code is 124, stderr says why, and `timed_out` is `true` (a program can
+exit 124 by itself, so test that field, not the code):
 
 ```sh
 c -X POST $H/v1/exec -d '{"command":"sleep","args":["5"],"timeout_ms":300}'
 ```
 
 ```
-{"exit_code":124,"stderr":"Y29tbWFuZCBleGNlZWRlZCBpdHMgdGltZW91dA==","stdout":""}
+{"exit_code":124,"stderr":"Y29tbWFuZCBleGNlZWRlZCBpdHMgdGltZW91dA==","stdout":"","timed_out":true}
 ```
 
 A one-shot command is one-shot. When it ends, everything it started and left running is killed, including what `setsid` moved out of its process group, and the answer lists each in `background` (the field is absent when nothing was left):

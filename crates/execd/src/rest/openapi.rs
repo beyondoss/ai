@@ -214,6 +214,21 @@ mod tests {
         }
     }
 
+    /// The members a client may send or read that a schema left out.
+    #[test]
+    fn job_names_retention_and_timed_out_are_listed() {
+        let doc = doc();
+        let schemas = &doc["components"]["schemas"];
+        for job in [
+            &schemas["JobStartRequest"]["properties"],
+            &schemas["RpcRequest"]["properties"]["job"]["properties"],
+        ] {
+            assert!(job["name"].is_object(), "{job}");
+            assert!(job["retain_bytes"].is_object(), "{job}");
+        }
+        assert!(schemas["ExecResult"]["properties"]["timed_out"].is_object());
+    }
+
     fn collect_refs(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::Object(o) => {
