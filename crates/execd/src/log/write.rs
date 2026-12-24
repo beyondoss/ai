@@ -18,6 +18,9 @@ use crate::fault::{self, At, Who};
 pub const DIR: &str = "log";
 /// The microseconds after its segment's base that a record header cannot say: 40 bits of them.
 const DELTA_END: u64 = 1 << 40;
+/// The first wait before a refused delete is asked again, and the longest.
+const AGAIN: Duration = Duration::from_millis(50);
+const AGAIN_MAX: Duration = Duration::from_secs(5);
 
 /// What an append or a retry did besides taking the bytes.
 #[derive(Debug, Default)]
@@ -59,8 +62,9 @@ pub struct Writer {
     pending: Option<Pending>,
     /// The unwritten rest of the pending record; empty, and unallocated, unless the disk refused it.
     held: Vec<u8>,
-    /// The last [`Writer::retire`] was refused: what is kept is over the limit, job writing or not.
-    owes: bool,
+    /// The last [`Writer::retire`] was refused, so what is kept is over the limit: when it is next asked on
+    /// the clock, and how long that was after the one before.
+    owed: Option<(Instant, Duration)>,
 }
 
 impl Writer {
@@ -101,7 +105,7 @@ impl Writer {
             head: None,
             pending: None,
             held: Vec::new(),
-            owes: false,
+            owed: None,
         })
     }
 
@@ -193,14 +197,32 @@ impl Writer {
     /// Delete the oldest segments the limit does not need, oldest first, stopping at one that will not go.
     pub fn retire(&mut self) -> io::Result<()> {
         let done = self.delete();
-        self.owes = done.is_err();
+        self.owed = match done {
+            Ok(()) => None,
+            // An append's refusal does not move the clock's next try.
+            Err(_) => self.owed.or_else(|| Some((Instant::now() + AGAIN, AGAIN))),
+        };
         done
     }
 
-    /// Whether a delete was refused and none has gone since: the keeper asks [`Self::retire`] again on its
-    /// clock, for a job that writes nothing would otherwise stay over its limit for as long as it is quiet.
-    pub fn owes(&self) -> bool {
-        self.owes
+    /// When the keeper is to call [`Self::retire_due`], if a delete was refused and none has gone since: a
+    /// job that writes nothing would otherwise stay over its limit for as long as it is quiet.
+    pub fn owes(&self) -> Option<Instant> {
+        self.owed.map(|(at, _)| at)
+    }
+
+    /// Ask the refused delete again if its time has come. Each refusal doubles the wait, to [`AGAIN_MAX`]: a
+    /// disk that never deletes is asked seldom. One that goes ends the wait.
+    pub fn retire_due(&mut self) {
+        let Some((at, waited)) = self.owed else {
+            return;
+        };
+        let now = Instant::now();
+        // Said when it was first refused.
+        if now >= at && self.retire().is_err() {
+            let next = (waited * 2).min(AGAIN_MAX);
+            self.owed = Some((now + next, next));
+        }
     }
 
     fn delete(&mut self) -> io::Result<()> {
@@ -238,7 +260,7 @@ impl Writer {
             self.mid[p.stream as usize] = p.ends_mid;
         }
         self.held = Vec::new();
-        let owed = self.owes;
+        let owed = self.owed.is_some();
         Appended {
             blocked: None,
             unlink: self.retire().err().filter(|_| !owed),

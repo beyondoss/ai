@@ -92,7 +92,7 @@ const FDS: usize = 4;
 /// Descriptors of an `A` message.
 const HELD: usize = 3;
 /// How often a write a full disk refused is tried again.
-pub(crate) const RETRY: Duration = Duration::from_millis(50);
+const RETRY: Duration = Duration::from_millis(50);
 /// How long a job that is over waits for the disk before what is held is given up, and said so.
 const GIVE_UP: Duration = Duration::from_secs(5);
 /// How long execd waits for a keeper's first message.
@@ -227,9 +227,9 @@ impl Job {
         self.log.as_ref().is_some_and(Writer::blocked)
     }
 
-    /// A delete of its old output was refused: it is asked again on the clock.
-    fn owes(&self) -> bool {
-        self.log.as_ref().is_some_and(Writer::owes)
+    /// When a delete of its old output that was refused is asked again.
+    fn owes(&self) -> Option<Instant> {
+        self.log.as_ref().and_then(Writer::owes)
     }
 
     fn verdict(&mut self, lost: bool) {
@@ -636,10 +636,19 @@ impl Server {
             self.forget(mark);
             return (2, 0);
         }
+        fault::point_blocking(At::KeeperExec, Who::Mark(mark));
         rustix::process::umask(self.umask);
+        let by = spec.by;
         let pid = spec.spawn([stdin, w_out, w_err], fds.next());
         rustix::process::umask(Mode::from_raw_mode(0o077));
         match pid {
+            // The spawn hung past the limit: execd has refused this start, so nothing would own the program.
+            Ok(pid) if crate::kept::now() >= by => {
+                say!("execd keeper: a job started too late, killed mark={mark}");
+                kill_late(pid);
+                self.forget(mark);
+                (2, 0)
+            }
             Ok(pid) => {
                 if let Some(j) = self.marks.get(mark).and_then(|id| self.jobs.get_mut(id)) {
                     j.shell = Some((pid, conn));
@@ -788,14 +797,15 @@ impl Server {
         }
     }
 
-    /// The writes and the deletes a disk refused, again.
-    fn retry(&mut self, buf: &mut [u8]) {
+    /// The deletes a disk refused whose time has come, again.
+    fn delete_owed(&mut self) {
         for log in self.jobs.values_mut().filter_map(|j| j.log.as_mut()) {
-            if log.owes() {
-                // Said when it was first refused.
-                let _ = log.retire();
-            }
+            log.retire_due();
         }
+    }
+
+    /// The writes a full disk refused, again.
+    fn retry(&mut self, buf: &mut [u8]) {
         let ids: Vec<u64> = self
             .jobs
             .iter()
@@ -972,17 +982,20 @@ fn serve(
     let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
     while !s.over() {
-        let held = s.jobs.values().any(|j| j.blocked() || j.owes());
+        let held = s.jobs.values().any(Job::blocked);
         let due = s.due();
         if due != set_for {
             set_timer(&timer, due)?;
             set_for = due;
         }
-        let timeout = held.then(|| rustix::event::Timespec {
-            tv_sec: 0,
-            // Under a second.
-            tv_nsec: RETRY.subsec_nanos().into(),
-        });
+        let owed = s.jobs.values().filter_map(Job::owes).min();
+        let again = owed.map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = held
+            .then_some(RETRY)
+            .into_iter()
+            .chain(again)
+            .min()
+            .map(timespec);
         events.clear();
         match epoll::wait(
             &s.poll,
@@ -1039,6 +1052,7 @@ fn serve(
         if held {
             s.retry(&mut buf);
         }
+        s.delete_owed();
     }
     if durable {
         let _ = fault::io(At::KeeperSocket, Who::Execd, || {
@@ -1046,6 +1060,14 @@ fn serve(
         });
     }
     Ok(())
+}
+
+/// A wait, as the poll takes it.
+pub(crate) fn timespec(wait: Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_nsec: wait.subsec_nanos().into(),
+    }
 }
 
 /// Fire `timer` at `at`, or never.
@@ -1316,8 +1338,11 @@ impl Keeper {
                                 continue;
                             };
                             if op == b'X' {
-                                if let Some(tx) = locked(&link.starting).remove(&mark) {
-                                    let _ = tx.send((msg[1], a));
+                                let waiter = locked(&link.starting).remove(&mark);
+                                let heard = waiter.is_some_and(|tx| tx.send((msg[1], a)).is_ok());
+                                // Started, and the start was already refused: nobody else would end it.
+                                if !heard && msg[1] == 1 {
+                                    kill_late(a.cast_unsigned());
                                 }
                             } else if let Some(tx) = locked(&link.running).remove(&mark) {
                                 let _ = tx.send(Ended {
@@ -1481,6 +1506,17 @@ impl Keeper {
             )),
             Err(_) => Err(io::Error::other("the output keeper did not answer")),
         }
+    }
+}
+
+/// End the process group of a job that started after its start was refused.
+fn kill_late(pid: u32) {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Some(pid) = pid {
+        // Already over is as good.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
 }
 

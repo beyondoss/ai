@@ -444,9 +444,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             fds.push(PollFd::new(c, PollFlags::IN));
             fds.len() - 1
         });
-        let again = log.owes().then(|| rustix::event::Timespec {
-            tv_sec: 0,
-            tv_nsec: crate::pipes::RETRY.subsec_nanos().into(),
+        let again = log.owes().map(|at| {
+            crate::pipes::timespec(at.saturating_duration_since(std::time::Instant::now()))
         });
         match poll(&mut fds, again.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
@@ -462,10 +461,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             rev(parent_at),
         );
         drop(fds);
-        if log.owes() {
-            // Said when it was first refused.
-            let _ = log.retire();
-        }
+        log.retire_due();
 
         if !r_parent.is_empty() {
             parent = None;

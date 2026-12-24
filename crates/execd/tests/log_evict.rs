@@ -240,6 +240,12 @@ async fn deletes_that_never_work_lose_nothing_and_a_restart_counts_each_byte_onc
     let from = exact(a, 2 * HALF).await;
     let kept = dirs.segments();
 
+    // A delete that never works is asked ever more seldom, not twenty times a second.
+    let before = points.count("log.unlink");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let tries = points.count("log.unlink") - before;
+    assert!(tries <= 8, "{tries} tries in 3 s of a quiet program");
+
     e.child.kill().unwrap();
     e.child.wait().unwrap();
     let e = dirs.execd(SHARE, &points);
@@ -393,4 +399,41 @@ async fn a_spool_that_cannot_be_looked_at_after_a_restart_is_kept() {
     written(a, HALF).await;
     assert_eq!(exact(a, HALF).await, from);
     assert_eq!(dirs.segments(), kept);
+}
+
+/// The processes whose command line has `arg` as one of its words.
+fn running(arg: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|p| {
+            std::fs::read(p.path().join("cmdline"))
+                .is_ok_and(|line| line.split(|&b| b == 0).any(|w| w == arg.as_bytes()))
+        })
+        .count()
+}
+
+/// The spawn itself hangs, as an exec from a hung disk does, past the time execd waits: the start is refused,
+/// and the program that then starts is killed, for nobody owns it.
+#[tokio::test]
+async fn a_program_that_starts_after_its_start_was_refused_is_killed() {
+    let (dirs, points) = (Dirs::new(), Points::new());
+    let e = dirs.execd(SHARE, &points);
+    let a = SocketAddr::V4(e.addr);
+    // Long enough to outlive the test, and no other process's.
+    let arg = format!("600.{}", std::process::id());
+
+    points.hold("keeper.exec");
+    let body = json!({ "command": "sleep", "args": [arg],
+        "job": { "op": "start", "scope": "s", "id": "late", "hold": false } });
+    let r = tokio::time::timeout(Duration::from_secs(20), post(a, &[], &body))
+        .await
+        .expect("the start is answered");
+    assert_ne!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(points.held("keeper.exec"), 1);
+
+    points.release("keeper.exec");
+    // The keeper has one thread: once it has started another, it is done with the late one.
+    start(a, "next", "exec true").await;
+    until("the late program is gone", || running(&arg) == 0).await;
 }
