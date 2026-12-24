@@ -45,6 +45,7 @@ async fn a_hung_command_is_killed_with_its_group_and_answered_124() {
     assert!(took < Duration::from_secs(10), "{took:?}");
     let body = a.json();
     assert_eq!(body["exit_code"], 124);
+    assert_eq!(body["timed_out"], true);
     let b = |v: &serde_json::Value| {
         String::from_utf8(
             base64::engine::general_purpose::STANDARD
@@ -109,6 +110,25 @@ async fn a_command_that_finishes_in_time_is_unaffected_and_no_timeout_means_no_d
     )
     .await;
     assert_eq!(a.json()["stdout"], "ZG9uZQo=");
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
+}
+
+/// 124 is also a status a program can exit with by itself, so only `timed_out` says the limit ended it.
+#[tokio::test]
+async fn a_command_that_exits_124_itself_is_not_reported_as_timed_out() {
+    let (server, _dir) = start().await;
+    let a = post(
+        server.local_addr(),
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "exit 124"], "timeout_ms": 30000 }),
+    )
+    .await;
+    assert_eq!(a.status, 200);
+    let body = a.json();
+    assert_eq!(body["exit_code"], 124);
+    assert_eq!(body.get("timed_out"), None);
     server
         .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
         .await;

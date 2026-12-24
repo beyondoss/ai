@@ -3737,6 +3737,10 @@
             "description": "Standard base64, exact bytes.",
             "format": "byte"
           },
+          "timed_out": {
+            "type": "boolean",
+            "description": "`true` when `timeout_ms` ended the command. Absent otherwise: a program can exit 124 by itself."
+          },
           "background": {
             "type": "array",
             "description": "Present only when the command left processes running. A one-shot is one-shot: every process it started that was still alive when it ended, in its group or gone from it by `setsid`, was killed before this answer. Run a server as a job (`POST /jobs`) instead.",
@@ -4587,6 +4591,15 @@
               },
               "hold": {
                 "type": "boolean"
+              },
+              "name": {
+                "type": "string",
+                "description": "`start`: the job's name in the logs, as in `JobStartRequest`."
+              },
+              "retain_bytes": {
+                "type": "integer",
+                "description": "`start`: the bytes of output the job keeps, as in `JobStartRequest`.",
+                "minimum": 8388608
               },
               "label": {
                 "type": "string"
