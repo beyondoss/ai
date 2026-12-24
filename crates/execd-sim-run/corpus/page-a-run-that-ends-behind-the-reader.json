@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r1",
+              "run": "r1",
+              "key": null,
+              "pty": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [
+        {
+          "done": 1
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": {
+              "job": "j-r2",
+              "run": "r2",
+              "key": null,
+              "pty": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "after": [
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": {
+            "logs": {
+              "tail": null,
+              "query": null,
+              "limit": 8
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 5,
+          "point": "logs.dry",
+          "fault": "hold"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "after": [
+        {
+          "reached": {
+            "point": "logs.dry",
+            "step": 5
+          }
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": {
+            "attach": {
+              "run": "r1",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "after": [
+        {
+          "sent": 7
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 1
+        }
+      }
+    },
+    {
+      "id": 9,
+      "after": [
+        {
+          "done": 8
+        },
+        {
+          "done": 7
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 4,
+          "scope": "a",
+          "op": {
+            "attach": {
+              "run": "r2",
+              "from": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "after": [
+        {
+          "sent": 9
+        }
+      ],
+      "act": {
+        "finish": {
+          "step": 2
+        }
+      }
+    },
+    {
+      "id": 11,
+      "after": [
+        {
+          "done": 10
+        },
+        {
+          "done": 9
+        }
+      ],
+      "act": {
+        "release": {
+          "step": 5,
+          "point": "logs.dry"
+        }
+      }
+    }
+  ]
+}

@@ -142,7 +142,7 @@
         },
         {
           "reached": {
-            "point": "journal.create",
+            "point": "log.open",
             "step": 7
           }
         }
@@ -227,7 +227,7 @@
       "act": {
         "inject": {
           "step": 7,
-          "point": "journal.create",
+          "point": "log.open",
           "fault": "hold"
         }
       }
@@ -248,7 +248,7 @@
       "after": [
         {
           "reached": {
-            "point": "journal.create",
+            "point": "log.open",
             "step": 7
           }
         },
@@ -268,7 +268,7 @@
       "act": {
         "release": {
           "step": 7,
-          "point": "journal.create"
+          "point": "log.open"
         }
       }
     },

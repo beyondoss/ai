@@ -396,7 +396,7 @@ async fn a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawn
         d
     };
     std::fs::remove_file(&mark).ok();
-    let file = json!({ "version": 2, "table": 1, "jobs": [{
+    let file = json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": [{
         "scope": "s", "id": "lost", "label": "", "mark": "EXECD_JOB_MARK_intent", "phase": "spawning",
         "pgid": 0, "code": null, "signal": null, "at": null, "told": null, "kept": { "num": null, "kind": null },
         "seen": 0, "started": 1, "spool": null,

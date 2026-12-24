@@ -23,7 +23,8 @@ Plans and histories are JSON with a `version`; another version is refused.
 
 Four lists, and it passed only if all are empty: `violations` (a promise broken, with the events that
 show it), `too_ambiguous` (the search passed its bound of 200,000 states or 128 operations on one
-path), `not_judged` (the history lacks what would decide an after-calm promise or P7) and `malformed`
+path), `not_judged` (the history lacks what would decide an after-calm promise or P7, or the director itself held a
+thread that serves requests, so P7 was not timed meanwhile) and `malformed`
 (events execd cannot produce: the director's fault).
 
 ## What a director owes the oracle

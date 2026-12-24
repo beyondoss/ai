@@ -37,6 +37,10 @@ pub struct Book {
     /// The tag a value was written with.
     etags: BTreeMap<String, String>,
     token: Option<u64>,
+    /// The cursor each logs call was answered with, by its id.
+    cursors: BTreeMap<u32, String>,
+    /// The token each was given for the page before it.
+    befores: BTreeMap<u32, String>,
 }
 
 pub struct Wire {
@@ -226,6 +230,7 @@ impl Wire {
                 key,
                 pty,
                 job: id,
+                ..
             } if on_job_wire(run) => {
                 let mut job = json!({
                     "op": "start", "scope": scope, "id": id, "hold": false,
@@ -251,6 +256,7 @@ impl Wire {
                 key,
                 pty,
                 job: id,
+                ..
             } => {
                 let input = lock(&self.book).inputs.contains(run);
                 let mut body = json!({
@@ -341,8 +347,30 @@ impl Wire {
                 "GET",
                 format!("{}&offset={from}&follow=true", job(run, "/output")),
             ),
-            Op::Logs { tail, query } => {
-                let cut = tail.map_or_else(|| "limit=10000".into(), |n| format!("tail={n}"));
+            Op::Logs {
+                tail,
+                query,
+                from,
+                limit,
+                before,
+                follow_ms,
+            } => {
+                let limit = limit.unwrap_or(10_000);
+                // A place that was not given is asked for all the same, and refused: the call is then no read
+                // of another kind.
+                let kept = |kept: &BTreeMap<u32, String>, id: &u32| {
+                    encode(kept.get(id).map_or("none", String::as_str))
+                };
+                let mut on = from.map_or_else(String::new, |f| {
+                    format!("&cursor={}", kept(&lock(&self.book).cursors, &f))
+                });
+                if let Some(b) = before {
+                    on += &format!("&before={}", kept(&lock(&self.book).befores, b));
+                }
+                if let Some(ms) = follow_ms {
+                    on += &format!("&follow_ms={ms}");
+                }
+                let cut = tail.map_or_else(|| format!("limit={limit}"), |n| format!("tail={n}"));
                 let query: String = query
                     .iter()
                     .flat_map(|q| {
@@ -352,7 +380,7 @@ impl Wire {
                             .chain(q.bytes().map(|b| format!("%{b:02X}")))
                     })
                     .collect();
-                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}"))
+                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}{on}"))
             }
             Op::Write {
                 path: p,
@@ -435,6 +463,17 @@ impl Wire {
             Op::Exec { stream: true, .. } => streamed(&mut r, partial).await,
             _ => {
                 let body = r.body().await?;
+                if matches!(op, Op::Logs { .. })
+                    && let Ok(doc) = serde_json::from_slice::<Value>(&body)
+                {
+                    let mut book = lock(&self.book);
+                    if let Some(cursor) = doc["cursor"].as_str() {
+                        book.cursors.insert(step, cursor.to_string());
+                    }
+                    if let Some(before) = doc["before"].as_str() {
+                        book.befores.insert(step, before.to_string());
+                    }
+                }
                 Ok(self.answer(scope, op, request.expect, &r, &body))
             }
         }
@@ -546,6 +585,7 @@ impl Wire {
                     gaps,
                     exited: runs,
                     more: doc["more"] == json!(true),
+                    older: doc["before"].is_string(),
                 }
             }
             Op::Write { value, .. } => {

@@ -11,10 +11,11 @@ use execd::__points::{DIE, FAIL, SHORT, TABLE};
 use execd_sim::coverage::Coverage;
 use execd_sim::files;
 use execd_sim::generate::{Rng, generate};
-use execd_sim::history::{Event, History, Op, PointFault};
+use execd_sim::history::{Event, History, Op, PointFault, Witness};
 use execd_sim::ops::OpKind;
 use execd_sim::oracle::{Verdict, judge};
 use execd_sim::plan::{Act, After, Plan, Step};
+use execd_sim::readers;
 use execd_sim::sweep::{Combo, Outside, PointTable, Reach, Strike, combos, plan, unswept};
 use tokio::task::JoinSet;
 
@@ -55,6 +56,8 @@ pub struct Campaign {
     pub runs: Arc<AtomicU64>,
     /// Plans of file operations only.
     pub files: bool,
+    /// Plans of logs readers only.
+    pub readers: bool,
 }
 
 pub struct Ran {
@@ -138,7 +141,9 @@ impl Campaign {
     }
 
     pub fn generate(&self, seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) -> Plan {
-        if self.files {
+        if self.readers {
+            readers::generate_readers(seed)
+        } else if self.files {
             files::generate_files(seed, table, reach, tried)
         } else {
             generate(seed, table, reach, tried)
@@ -251,6 +256,9 @@ pub struct Tally {
     pub broken: BTreeMap<String, (u64, PathBuf, String)>,
     pub director: Vec<String>,
     pub not_judged: BTreeMap<String, u64>,
+    /// Runs where the director held a thread that serves requests: their P7 is not judged, by the plan's own
+    /// doing, so it is no gap.
+    pub held_servers: u64,
     pub stalled: u64,
     /// Where a few of the runs that stalled are.
     stalls: Vec<PathBuf>,
@@ -295,6 +303,13 @@ impl Tally {
         if !outcome.notes.stalled.is_empty() && self.stalls.len() < 5 {
             self.stalls.extend(c.keep(ran).ok());
         }
+        self.held_servers += u64::from(
+            outcome
+                .history
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Witness(Witness::Unprobed { .. }))),
+        );
         for p in &verdict.not_judged {
             *self.not_judged.entry(format!("{p:?}")).or_default() += 1;
         }
@@ -342,6 +357,10 @@ impl Tally {
         }
         println!("director errors: {}", self.director.len());
         println!("not judged, by promise: {:?}", self.not_judged);
+        println!(
+            "of those P7, runs where the director held a serving thread: {}",
+            self.held_servers
+        );
         println!("runs that stalled: {} {:?}", self.stalled, self.stalls);
         println!(
             "faults applied to an inexact arrival, by point: {:?}",
@@ -367,7 +386,10 @@ impl Tally {
             crate::DIRECTOR
         } else if self.blocks() {
             crate::BROKEN
-        } else if !self.not_judged.is_empty()
+        } else if self
+            .not_judged
+            .iter()
+            .any(|(p, n)| p != "P7" || *n > self.held_servers)
             || !self.unreached.is_empty()
             || !self.not_applied.is_empty()
         {
@@ -475,7 +497,7 @@ fn crowd(mut plan: Plan) -> Plan {
     }
     // A command is not ended before its clients have gone.
     for step in &mut plan.steps[at + 1..] {
-        if matches!(step.act, Act::Finish { .. }) {
+        if matches!(step.act, Act::Finish { .. } | Act::Say { .. }) {
             step.after.extend(gone.iter().cloned());
         }
     }
@@ -576,12 +598,15 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "keeper.thread",
             "ledger.mkdir",
             "ledger.thread",
-            "spool.probe",
-            "spool.punch_probe",
             "recover.job",
             "recover.loaded",
             "recover.saved",
+            "spool.open",
         ],
+    ),
+    (
+        "only as execd stops on request, which no operation asks of it",
+        &["stop.saved"],
     ),
     (
         "needs EXECD_RUN_AS, which no plan sets",
@@ -593,26 +618,10 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "term.exec",
             "term.frame",
             "term.input.write",
-            "term.output.write",
             "term.socket",
             "term.spawn",
             "term.status",
             "term.tty",
-        ],
-    ),
-    (
-        "needs more output than the sweep's commands write (a whole chunk)",
-        &[
-            "journal.flushed",
-            "ring.chunk.before_read",
-            "ring.chunk.before_write",
-            "ring.chunk.written",
-            "ring.create",
-            "ring.punch",
-            "ring.truncate",
-            "ring.unlink",
-            "ring.write",
-            "tail.punch",
         ],
     ),
     (
@@ -655,10 +664,12 @@ const LATE: &[&str] = &[
     "end.release",
     "end.saved",
     "fsync",
-    "journal.append",
-    "journal.before_record",
     "keeper.verdict",
-    "keeper.write",
+    "log.append",
+    "log.create",
+    "log.header",
+    "log.limit",
+    "log.unlink",
     "ledger.append",
     "ledger.sync",
     "ledger.synced",
@@ -667,11 +678,8 @@ const LATE: &[&str] = &[
     "proc.spawn_oneshot",
     "proc.thread",
     "spool.mkdir",
-    "spool.read",
     "spool.remove",
     "sync.thread",
-    "tail.batch",
-    "times.append",
     "tree.unlink",
     "lane.thread",
     "path.waiting",
@@ -757,6 +765,7 @@ pub async fn hits_each(
         out: c.out.clone(),
         runs: c.runs.clone(),
         files: c.files,
+        readers: c.readers,
     };
     let (mut i, mut hits) = (0, vec![0; wanted.len()]);
     other

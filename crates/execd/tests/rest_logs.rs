@@ -19,6 +19,11 @@ use support::http::post;
 use support::points::Points;
 use support::rest::{Rest, assert_error, assert_error_with};
 
+/// What a cursor at byte 1,000 has lost when the last 8 MiB begin at byte 351,000 or so: no more than to the line
+/// after that, and at least a segment less. A segment is finished once it is 256 KiB long, so it holds up to 256 KiB
+/// and one record of 64 KiB.
+const LOST_BY_700K: std::ops::RangeInclusive<u64> = 22_000..=350_200;
+
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
         a,
@@ -562,7 +567,8 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     let cursor = first["cursor"].as_str().unwrap();
     let next = format!("scope=s&limit=100&cursor={cursor}");
 
-    points.fail("ring.read", nix::libc::EIO);
+    points.fail("log.nowait", nix::libc::EAGAIN);
+    points.fail("log.read", nix::libc::EIO);
     let on = format!("/v1/logs?{next}");
     assert_error(
         &rest.call("GET", &on, &[], b"").await,
@@ -590,7 +596,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["code"], "read_failed", "{frames:?}");
 
-    points.pass_new("ring.read");
+    points.pass_new("log.read");
     let again = get(&rest, &next).await;
     assert!(of(&again, "gap").is_empty(), "{again}");
     assert_eq!(
@@ -756,13 +762,14 @@ async fn a_gap_comes_before_every_line_after_its_loss() {
     let (_execd, rest, a) = rig();
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
-    // 1,000 bytes; then filler to byte 131,072, which the ring drops; then 22 bytes of three writes; then
-    // enough more that the ring holds exactly from 131,072.
+    // 1,000 bytes; then filler to byte 701,000; then 22 bytes of three writes; then enough more that the last
+    // 8 MiB begin 350,000 bytes before those writes. The log drops whole segments, so the loss ends somewhere
+    // in the filler below that.
     let script = format!(
         "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
-         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; sleep 0.5; \
+         awk 'BEGIN{{for(i=1;i<=7000;i++)printf \"%099d\\n\",i}}'; sleep 0.5; \
          printf 'err-part' >&2; sleep 0.5; echo out-line; sleep 0.5; echo ' end' >&2; sleep 0.5; \
-         awk 'BEGIN{{for(i=1;i<=83886;i++)printf \"%099d\\n\",i; printf \"%085d\\n\",0}}'; sleep 600",
+         awk 'BEGIN{{for(i=1;i<=80385;i++)printf \"%099d\\n\",i; printf \"%085d\\n\",0}}'; sleep 600",
         go.display()
     );
     start_in(a, "s", "lap", &script).await;
@@ -772,32 +779,18 @@ async fn a_gap_comes_before_every_line_after_its_loss() {
         .unwrap()
         .to_owned();
     std::fs::write(&go, "").unwrap();
-    written(a, "lap", 8_519_780).await;
-    let d = get(&rest, &format!("scope=s&limit=10&cursor={cursor}")).await;
-    let got: Vec<(Value, Value)> = d["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(3)
-        .map(|e| {
-            let at = if e["type"] == "gap" {
-                "bytes"
-            } else {
-                "offset"
-            };
-            (e["type"].clone(), e[at].clone())
-        })
-        .collect();
-    assert_eq!(got[0], (json!("gap"), json!(130_072)), "{got:?}");
-    let mut after = [got[1].clone(), got[2].clone()];
-    after.sort_by_key(|e| e.1.as_u64());
-    assert_eq!(
-        after,
-        [
-            (json!("line"), json!(131_072)),
-            (json!("line"), json!(131_080))
-        ]
-    );
+    written(a, "lap", 8_739_608).await;
+    let d = get(&rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+    let got = d["entries"].as_array().unwrap();
+    assert_eq!(got[0]["type"], "gap", "{}", got[0]);
+    let lost = got[0]["bytes"].as_u64().unwrap();
+    assert!(LOST_BY_700K.contains(&lost), "{lost}");
+    assert_eq!(got[1]["offset"].as_u64(), Some(1000 + lost), "{}", got[1]);
+    assert!(got[1..].iter().all(|e| e["type"] == "line"), "one gap");
+    // The stderr line begins before the stdout one and ends after it: both are given, after the gap.
+    for at in [701_000, 701_008] {
+        assert!(got.iter().any(|e| e["offset"] == at), "no line at {at}");
+    }
     kill_job(a, "lap").await;
 }
 
@@ -934,7 +927,13 @@ async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
             // The first stderr line past the loss is the last written.
             OtherStream => assert_eq!((bytes, lap), (Some(9_000_000), vec![9_001_000])),
             // Nothing the query takes is left: the gap still ends at the first line held.
-            Query => assert_eq!((bytes, lap), (Some(588_900), Vec::new())),
+            Query => {
+                // The last 8 MiB begin at byte 612,397: the loss ends at a segment's start, less than a segment (up to
+                // 256 KiB and a 64 KiB record, as the reads of the pipe fell) below that.
+                let lost = bytes.expect("a count");
+                assert!((283_000..=611_500).contains(&lost), "{lost}");
+                assert_eq!(lap, Vec::<u64>::new());
+            }
             Ends | Restarts => {
                 assert_eq!(lap.first().copied(), bytes.map(|b| 1000 + b), "{case:?}");
                 assert_eq!(lap.last(), Some(&9_001_000), "{case:?}");
@@ -955,13 +954,14 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
     let (_execd, rest, a) = rig();
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
-    // 1,000 bytes; then, after filler to byte 131,072 (dropped), a line too long to search, plain lines, another
-    // such line and one the query takes, so that the ring holds exactly from the first long line.
+    // 1,000 bytes; then, after filler to byte 701,000, a line too long to search, plain lines, another such line
+    // and one the query takes, so that the last 8 MiB begin 350,000 bytes before the first long line. The log
+    // drops whole segments, so the loss ends somewhere in the filler below that.
     let script = format!(
         "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"keep %094d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
-         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; \
+         awk 'BEGIN{{for(i=1;i<=7000;i++)printf \"%099d\\n\",i}}'; \
          long() {{ head -c 1200000 /dev/zero | tr '\\0' x; echo; }}; long; \
-         awk 'BEGIN{{for(i=1;i<=59886;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
+         awk 'BEGIN{{for(i=1;i<=56386;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
          sleep 600",
         go.display()
     );
@@ -970,7 +970,7 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
     let first = get(&rest, "scope=s&query=keep").await;
     let mut cursor = first["cursor"].as_str().unwrap().to_owned();
     std::fs::write(&go, "").unwrap();
-    written(a, "lap", 8_519_780).await;
+    written(a, "lap", 8_739_708).await;
     let (mut entries, mut skipped) = (Vec::new(), 0);
     for read in 0.. {
         assert!(read < 100, "reading on does not end");
@@ -997,7 +997,10 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
             (e["type"].as_str().unwrap(), e[at].as_u64().unwrap())
         })
         .collect();
-    assert_eq!(got, [("gap", 130_072), ("line", 8_519_771)]);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, "gap", "{got:?}");
+    assert!(LOST_BY_700K.contains(&got[0].1), "{got:?}");
+    assert_eq!(got[1], ("line", 8_739_699));
     assert_eq!(skipped, 2);
     kill_job(a, "lap").await;
 }
@@ -1178,6 +1181,8 @@ async fn every_entry_and_frame_is_as_the_document_says() {
     let mut entries = Vec::new();
     for q in [
         "scope=s&job=web&job=shot&since=1h",
+        // Alone too: beside the long lines of `web`, its end can fall past the first answer.
+        "scope=s&job=shot&since=1h",
         "scope=s&job=web&since=1h&query=level%3Awarn&context=1",
         "scope=s&job=flood&limit=5",
     ] {
@@ -1215,7 +1220,8 @@ async fn every_entry_and_frame_is_as_the_document_says() {
         )
         .await,
     );
-    points.fail("ring.read", nix::libc::EIO);
+    points.fail("log.nowait", nix::libc::EAGAIN);
+    points.fail("log.read", nix::libc::EIO);
     got.extend(frames(&rest, "scope=s&job=web&since=1h", |f| !f["error"].is_null()).await);
     for member in ["before", "end", "skipped_long_lines", "code"] {
         assert!(
@@ -1233,5 +1239,210 @@ async fn every_entry_and_frame_is_as_the_document_says() {
         } else {
             exact("LogsFrame", f, &[]);
         }
+    }
+}
+
+/// A job whose log cannot be looked at when it ends still has every line once the disk answers again: a tail,
+/// the pages back from it and a read from the start. Its newest line was written while every look failed, so the
+/// time it is told apart from another job's by is one no look took in.
+#[tokio::test]
+async fn lines_written_while_the_log_could_not_be_read_are_in_every_read_after() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(a, None);
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let script = format!(
+        "echo a-old; while [ ! -e {} ]; do sleep 0.01; done; echo a-late",
+        go.display()
+    );
+    start_in(a, "s", "a", &script).await;
+    let old = get(&rest, "scope=s&tail=1&follow_ms=20000").await;
+    assert_eq!(texts(&old), ["a-old"]);
+    // Two lines: a tail of one looks for one more, to say whether there is anything older.
+    start_in(a, "s", "b", "echo b-1; echo b-2").await;
+    ended(a, "s", &["b"]).await;
+
+    for point in ["log.open", "log.nowait"] {
+        points.fail(point, nix::libc::EIO);
+    }
+    std::fs::write(&go, "").unwrap();
+    ended(a, "s", &["a"]).await;
+    // The end's looks go on for a while, then give up.
+    let looks = || points.count("log.open") + points.count("log.nowait");
+    let (mut seen, mut since) = (looks(), Instant::now());
+    while since.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if looks() != seen {
+            (seen, since) = (looks(), Instant::now());
+        }
+    }
+    points.clear();
+
+    let newest = get(&rest, "scope=s&tail=1").await;
+    assert_eq!(texts(&newest), ["a-late"], "{newest}");
+    let mut doc = newest;
+    for line in ["b-2", "b-1", "a-old"] {
+        let before = doc["before"].as_str().expect("older lines");
+        doc = get(&rest, &format!("scope=s&tail=1&before={before}")).await;
+        assert_eq!(texts(&doc), [line], "{doc}");
+    }
+    assert_eq!(
+        texts(&get(&rest, "scope=s&tail=2").await),
+        ["b-2", "a-late"]
+    );
+    assert_eq!(
+        texts(&get(&rest, "scope=s").await),
+        ["a-old", "b-1", "b-2", "a-late"]
+    );
+}
+
+/// The text of a document's lines.
+fn texts(doc: &Value) -> Vec<String> {
+    lines_of(doc)
+        .iter()
+        .map(|l| l["line"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The lines and gaps of a document, as `(job, line or lost bytes)`, in its order.
+fn told(doc: &Value) -> Vec<(String, String)> {
+    doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            let what = match e["type"].as_str() {
+                Some("line") => e["line"].as_str().unwrap().to_owned(),
+                Some("gap") => format!("gap {}", e["bytes"]),
+                _ => return None,
+            };
+            Some((e["job"].as_str().unwrap().to_owned(), what))
+        })
+        .collect()
+}
+
+/// What a read from the start tells, document after document.
+async fn read_on(rest: &Rest) -> Vec<(String, String)> {
+    let mut doc = get(rest, "scope=s&limit=10000").await;
+    let mut all = told(&doc);
+    loop {
+        let cursor = doc["cursor"].as_str().unwrap().to_owned();
+        doc = get(rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+        if empty(&doc) {
+            return all;
+        }
+        all.extend(told(&doc));
+    }
+}
+
+/// Every page back from `tail=n` holds at most `n` lines, and together they tell what a read from the start
+/// tells: each line and each gap once, in its order.
+async fn pages_back_tell_it_all(rest: &Rest, sizes: &[usize]) {
+    let full = read_on(rest).await;
+    assert!(
+        full.iter().any(|(_, what)| what.starts_with("gap ")),
+        "no loss: {full:?}"
+    );
+    for &n in sizes {
+        let mut doc = get(rest, &format!("scope=s&tail={n}")).await;
+        let mut pages = Vec::new();
+        loop {
+            assert!(lines_of(&doc).len() <= n, "tail={n}: {doc}");
+            pages.push(told(&doc));
+            let Some(before) = doc["before"].as_str() else {
+                break;
+            };
+            assert!(pages.len() <= full.len() + 2, "tail={n}: no end");
+            doc = get(rest, &format!("scope=s&tail={n}&before={before}")).await;
+        }
+        pages.reverse();
+        assert_eq!(pages.concat(), full, "tail={n}");
+    }
+}
+
+/// Wait until the file is there, in a job's script.
+fn until(go: &std::path::Path) -> String {
+    format!("while [ ! -e {} ]; do sleep 0.02; done", go.display())
+}
+
+/// Have the job do what `go` lets it, with its log refusing the bytes: they are lost.
+async fn lose_at(points: &Points, go: &std::path::Path) {
+    let tried = points.count("log.append");
+    points.fail("log.append", nix::libc::ENOSPC);
+    std::fs::write(go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while points.count("log.append") == tried {
+        assert!(Instant::now() < deadline, "nothing was appended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A loss at the end of a run is told by the pages back as by a read from the start, when another run's newer
+/// lines fill the newest page and when the run's own lines do.
+#[tokio::test]
+async fn a_loss_at_a_runs_end_is_told_by_the_pages_back() {
+    for other in [0, 10] {
+        let points = Points::new();
+        let execd = Execd::start(&[], &[points.env()]);
+        let a = SocketAddr::V4(execd.addr);
+        let rest = Rest::new(a, None);
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let head = counted("lost", 20, false);
+        let script = format!("{head}; {}; echo 0123456789abcde", until(&go));
+        start_in(a, "s", "lost", &script).await;
+        written(a, "lost", 151).await;
+        if other > 0 {
+            start_in(a, "s", "other", &counted("other", other, false)).await;
+            ended(a, "s", &["other"]).await;
+        }
+        lose_at(&points, &go).await;
+        ended(a, "s", &["lost"]).await;
+        points.clear();
+        pages_back_tell_it_all(&rest, &[1, 3, 7, 19, 20, 21, 100]).await;
+    }
+}
+
+/// A loss in the middle of a run, a segment of its log gone: the lines before it are still reached by the pages
+/// back, and its gap is on one of them, wherever a page ends among the lines that follow it. The loss far from
+/// the run's end, and near it.
+#[tokio::test]
+async fn a_loss_in_a_runs_middle_is_told_once_by_the_pages_back() {
+    for near_end in [false, true] {
+        let jobs = tempfile::tempdir().unwrap();
+        let execd = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+        let a = SocketAddr::V4(execd.addr);
+        let rest = Rest::new(a, None);
+        // 100 bytes a line, several segments of them.
+        let write = "awk 'BEGIN{for(i=1;i<=9000;i++)printf \"%099d\\n\",i}'";
+        start_in(a, "s", "lost", write).await;
+        ended(a, "s", &["lost"]).await;
+        let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(jobs.path())
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .flat_map(|d| {
+                std::fs::read_dir(d.path().join("log"))
+                    .into_iter()
+                    .flatten()
+            })
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("seg."))
+            .collect();
+        segments.sort();
+        // The last that holds more than a few lines: what follows the one before it is more than one line.
+        let last = segments
+            .iter()
+            .rposition(|p| p.metadata().unwrap().len() > 1024)
+            .expect("segments");
+        assert!(last >= 2, "{segments:?}");
+        std::fs::remove_file(&segments[if near_end { last - 1 } else { 1 }]).unwrap();
+        let full = read_on(&rest).await;
+        let at = full.iter().position(|(_, what)| what.starts_with("gap "));
+        let after = full.len() - 1 - at.expect("a loss");
+        assert!(after > 1, "{after} lines after the loss");
+        pages_back_tell_it_all(&rest, &[after - 1, after, after + 1, 1000]).await;
     }
 }

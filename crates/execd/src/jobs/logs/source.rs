@@ -1,7 +1,6 @@
-//! One job's source: its ring read into the entries that come next from it.
+//! One job's source: its log read into the entries that come next from it.
 
-use super::super::output::Guard;
-use super::super::output::Output;
+use super::super::output::{self, Guard, Marks};
 use super::super::*;
 use super::context;
 use super::lines::{ERR, Ln, OUT, Open, Part, pieces, split_lines, usize_of};
@@ -9,6 +8,7 @@ use super::long::{Judged, Said, Verdict, judge};
 use super::order::{Ranked, Span, exit_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
+use bytes::BytesMut;
 use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, LongPart, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts,
     gap_upto, given, in_span, item_time, long_part, mark_advance, merge_lt, page_holds, page_reads,
@@ -18,50 +18,18 @@ use execd_jobs::logs::{LINE_MAX, after_read, to_come};
 use logs_query::Summary;
 use std::collections::VecDeque;
 
-/// How much of a job's output one ring read takes.
+/// How much of a job's output one log read takes.
 pub(super) const CHUNK: usize = 64 * 1024;
-
-/// **All the reader asks of a job's stored output**, with [`Src::read`] and [`output::read_checked`] (the bytes at
-/// an offset, and which are stderr's) and [`bounds`]. What keeps the output is free to change behind these.
-impl Output {
-    /// The oldest offset held, and the one past the newest.
-    pub(super) fn first(&self) -> u64 {
-        self.ring.base
-    }
-
-    pub(super) fn past(&self) -> u64 {
-        self.ring.end()
-    }
-
-    /// Whether stream `s`'s bytes at [`Output::first`] are known to begin a line.
-    pub(super) fn begins_line(&self, s: usize) -> bool {
-        self.ring.line_start(s == ERR)
-    }
-
-    /// Whether stream `s` ends inside a line.
-    pub(super) fn ends_mid_line(&self, s: usize) -> bool {
-        self.ring.open_line(s == ERR)
-    }
-
-    /// The key of the line of the run born at `born` that starts at `pos`.
-    pub(super) fn line_key(&self, born: u64, pos: u64) -> Key {
-        line_key(&self.times, born, pos)
-    }
-
-    /// The offset from which what was read at `ns` or later can be.
-    pub(super) fn since(&self, ns: u64) -> u64 {
-        self.times.since(ns)
-    }
-}
 
 /// The offsets a job's output is held between, as its cell has them published.
 pub(super) fn bounds(job: &Job) -> (u64, u64) {
     (job.out_base, job.out_end)
 }
 
-fn line_key(times: &Times, born: u64, pos: u64) -> Key {
+/// The key of the line of the run born at `born` that starts at `pos`.
+pub(super) fn line_key(marks: &Marks, born: u64, pos: u64) -> Key {
     Key {
-        time: item_time(times.time_at(pos).unwrap_or(born), born),
+        time: item_time(marks.time_at(pos).unwrap_or(born), born),
         job: born,
         pos,
         rank: LINE,
@@ -121,17 +89,26 @@ pub(super) struct Fin {
     pub(super) end_ns: u64,
 }
 
+/// [`Src::buf`].
+pub(super) type Buf = std::sync::Arc<std::sync::Mutex<BytesMut>>;
+
 /// One job of the query: where its two streams are, what is ready from them, and what it has told.
 pub(super) struct Src {
     pub(super) cell: JobCell,
     pub(super) born: u64,
     pub(super) scope: String,
+    /// Kept from this request's first read of the output to its end.
+    pub(super) pin: std::sync::OnceLock<output::Pin>,
+    /// The memory of the last window, for the next: one for all of a request's sources, which it reads one at a
+    /// time, so that a search over many programs holds no more than over one. Kept only while there is more to
+    /// read.
+    pub(super) buf: Buf,
     /// The job's mark, where the entries carry it: the library's read only ([`super::read`]).
     pub(super) mark: Option<String>,
     /// Its name, or its id when it has none.
     pub(super) job: String,
     pub(super) run: u64,
-    /// The next byte to read from the ring.
+    /// The next byte to read from the log.
     pub(super) at: u64,
     /// Where a tail's read stops: the job's end when it was found. `u64::MAX` for every other read.
     pub(super) until: u64,
@@ -143,6 +120,8 @@ pub(super) struct Src {
     pub(super) span: Span,
     /// The read is `since` a time and nothing of the run is read: find where to begin first.
     pub(super) seek: Option<u64>,
+    /// The log bytes read for this run.
+    pub(super) taken: u64,
     /// A page back: its end. Past it only the context still owed to one of its matches is read.
     pub(super) page: Option<Key>,
     /// A page back: where each stream's lines become the first answer's cursor's ([`page_holds`]).
@@ -162,20 +141,20 @@ pub(super) struct Src {
     pub(super) owes: bool,
     pub(super) ready: [VecDeque<Ln>; 2],
     pub(super) open: [Option<Open>; 2],
+    /// When the reads of the lines still to be closed were made.
+    marks: Marks,
     pub(super) ctx: context::Context,
     /// Where its cursor stood when this answer began.
     pub(super) from: [u64; 2],
-    /// The ring evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
+    /// The log evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
     /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
     pub(super) skip: [bool; 2],
     pub(super) frag: [u64; 2],
-    /// A byte of the stream was seen while it was skipping: its fragment is real (and the cursor keeps `frag`).
-    pub(super) saw: [bool; 2],
-    /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
+    /// Where the reader was when the log evicted bytes it had not read, until the next line says how far the gap went.
     pub(super) gap_from: Option<u64>,
     /// Where each stream was then, past what it had queued.
     pub(super) lost_at: [u64; 2],
-    /// Where the ring began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
+    /// Where the log began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
     pub(super) gap_next: u64,
     /// Gaps to tell: the key and the bytes lost, when that is known.
     /// Each with where the loss began for each stream.
@@ -186,8 +165,6 @@ pub(super) struct Src {
     pub(super) fin: Option<Fin>,
     /// The job was over when this reader looked at it: when found, or when a tail took its end.
     pub(super) over: bool,
-    /// Its times could be trusted then ([`execd_jobs::logs::by_mark`]).
-    pub(super) timed: bool,
     /// When its output was last read, as a tail that took its end saw it.
     pub(super) last_ns: u64,
     pub(super) bound: Bound,
@@ -233,6 +210,8 @@ impl Src {
             cell,
             born,
             scope,
+            pin: std::sync::OnceLock::new(),
+            buf: Default::default(),
             mark: None,
             job,
             run,
@@ -242,6 +221,7 @@ impl Src {
             after: None,
             span: Span::default(),
             seek: None,
+            taken: 0,
             page: None,
             resumed: [None; 2],
             verdict: [None, None],
@@ -252,11 +232,11 @@ impl Src {
             cut_at: [u64::MAX; 2],
             ready: [VecDeque::new(), VecDeque::new()],
             open: [None, None],
+            marks: Marks::default(),
             ctx: context::Context::default(),
             from: [0; 2],
             skip: [false; 2],
             frag: [0; 2],
-            saw: [false; 2],
             gap_from: None,
             lost_at: [0; 2],
             gap_next: 0,
@@ -265,7 +245,6 @@ impl Src {
             exited: false,
             fin: None,
             over: false,
-            timed: true,
             last_ns: 0,
             bound: Bound::Read(started_key(born)),
             dry: false,
@@ -281,6 +260,12 @@ impl Src {
             pos: l.start,
             rank: LINE,
         }
+    }
+
+    /// A finished run that the cursor left to its mark, and that is not read yet: only reading it says where it
+    /// goes on from. (A run still writing is never left out, so it is resumed this way once at most.)
+    pub(super) fn back_by_mark(&self) -> bool {
+        self.over && self.after.is_some() && self.seek.is_some()
     }
 
     /// The next entry of this job, or what must be read to know it.
@@ -402,7 +387,7 @@ impl Src {
     /// The offset of the next line of stream `s` to give, whatever was lost before it.
     fn reached(&self, s: usize) -> u64 {
         if self.skip[s] && self.ready[s].is_empty() {
-            return self.fragment(s).0;
+            return self.fragment(s);
         }
         if let Some(l) = self.ready[s].front() {
             return if cfg!(feature = "mut_logs_cursor_repeats") {
@@ -490,15 +475,9 @@ impl Src {
         }
     }
 
-    /// What is kept of stream `s` while it skips the rest of a cut line: its place, and whether any of the rest
-    /// was met.
-    fn fragment(&self, s: usize) -> (u64, bool) {
-        fragment_resume(self.frag[s], self.at.max(self.below[s]), self.saw[s])
-    }
-
-    /// Whether a cursor taken now says stream `s` has met the rest of a cut line.
-    pub(super) fn met_fragment(&self, w: &Want, s: usize) -> bool {
-        self.in_fragment(w, s) && self.fragment(s).1
+    /// The offset kept of stream `s` while it skips the rest of a cut line.
+    fn fragment(&self, s: usize) -> u64 {
+        fragment_resume(self.frag[s], self.at.max(self.below[s]))
     }
 
     /// Whether stream `s`'s offset is inside a fragment being skipped whose gap has been told: a cursor taken now
@@ -509,7 +488,7 @@ impl Src {
 
     /// The gap, told once a line after it has ended. It is entered at the first line in offset order, that one or
     /// one still open ([`gap_upto`]), at the time `time` gives for it, so it sorts before all of them.
-    /// From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
+    /// From here a skipping stream's cursor is where the log began, with `cut` set, not the offset before
     /// the gap.
     pub(super) fn announce_gap(&mut self, closed: u64, time: impl Fn(u64) -> u64) {
         let Some(from) = self.gap_from.take() else {
@@ -568,7 +547,7 @@ impl Src {
             self.bound.let_go(k);
         }
         // A stream skipping an evicted line's fragment holds nothing and keeps its cursor where it is: it asks
-        // for nothing to be read again. (Each stream of a lapped ring skips until its next byte.)
+        // for nothing to be read again. (Each stream of a lapped log skips until its next byte.)
         let mut again = None;
         for s in 0..2 {
             if w.stream[s] && !self.skip[s] {
@@ -590,9 +569,9 @@ impl Src {
         self.dry = false;
     }
 
-    /// The ring evicted what this reader had not read: say so once, and begin at `next`.
+    /// The log evicted what this reader had not read: say so once, and begin at `next`.
     ///
-    /// `starts`: for each stream, whether the ring knows `next` begins one of its lines (`next` is the ring's
+    /// `starts`: for each stream, whether the log knows `next` begins one of its lines (`next` is the log's
     /// base and the evicted bytes of the stream ended on a newline). The reader drops a fragment only when
     /// bytes were lost and the first byte held is not a line start ([`gap_cuts`]).
     pub(super) fn evict(&mut self, w: &Want, next: u64, starts: [bool; 2]) {
@@ -602,7 +581,7 @@ impl Src {
             if !w.stream[s] {
                 self.below[s]
             } else if self.skip[s] {
-                self.fragment(s).0
+                self.fragment(s)
             } else if let Some(wait) = &self.waiting[s] {
                 wait.start
             } else {
@@ -630,7 +609,6 @@ impl Src {
                 if gap_cuts(p, next, start) {
                     if !self.skip[s] {
                         self.skip[s] = true;
-                        self.saw[s] = false;
                         self.frag[s] = p;
                     }
                 } else {
@@ -645,14 +623,9 @@ impl Src {
         self.at = next;
     }
 
-    /// For each stream, whether the ring knows its bytes begin a line at `at`: only the ring's base is known.
-    pub(super) fn line_starts(out: &Output, at: u64) -> [bool; 2] {
-        [OUT, ERR].map(|s| at == out.ring.base && out.ring.line_start(s == ERR))
-    }
-
-    /// One ring read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
+    /// One log read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
-    /// under it, where its numbers are the ring's.
+    /// under it, where its numbers are the log's.
     /// `Err`: output still held could not be read; nothing of this reader has moved past it.
     pub(super) async fn fill(&mut self, w: &Want, piece: usize) -> Result<bool, String> {
         if let Some(since) = self.seek.take() {
@@ -673,10 +646,7 @@ impl Src {
                 cursor_resume(self.at, bounds(&j).0, bounds(&j).1),
                 Cursor::Next(_)
             );
-            // A stream skipping with no byte met is asked of the ring first ([`Src::caught_up`]).
-            let unsure = (0..2).any(|s| self.skip[s] && !self.saw[s]);
-            let idle = self.at >= j.out_end && !(self.fin.is_none() && j.k.ended());
-            if idle && !behind && !unsure {
+            if !behind && self.at >= j.out_end && !(self.fin.is_none() && j.k.ended()) {
                 return Ok(false);
             }
             if !behind && self.at >= self.until && self.at < j.out_end {
@@ -694,28 +664,37 @@ impl Src {
             }
             bounds(&j)
         };
-        match cursor_resume(self.at, base, end) {
-            Cursor::Next(_) => {}
-            Cursor::Gap { next, .. } => self.evict(w, next, Self::line_starts(&out, next)),
-            // A cursor past the end was refused at the open; the ring never shrinks, so this is a job that restarted
-            // from nothing. Begin at what it has.
-            Cursor::Ahead => self.rewind(base, line_key(&out.times, self.born, base).time),
+        // A cursor past the end was refused at the open; the output never shrinks, so this is a job that restarted
+        // from nothing. Begin at what it has. One behind the base is told by the read.
+        if let Cursor::Ahead = cursor_resume(self.at, base, end) {
+            self.rewind(base, line_key(&self.marks, self.born, base).time);
         }
         let mut progressed = false;
         let stop = end.min(self.until);
         let out = if self.at < stop {
             let max = usize_of(stop - self.at).min(piece);
-            let (out, (from, data, ranges)) = self.read(out, self.at, max).await?;
-            if data.is_empty() {
-                // The chunk went away under the read: what is left of it is evicted.
-                self.evict(w, end, [false; 2]);
-                progressed = true;
+            let (out, window) = self.read_on(out, self.at, max, stop).await?;
+            progressed = true;
+            self.taken += window.data.len() as u64;
+            // What was there is gone, from here or a hole further on.
+            if window.from > self.at {
+                // All of it, of a job still writing: where the output goes on is not published yet.
+                if window.data.is_empty() && !locked(&self.cell).k.ended() {
+                    return Ok(false);
+                }
+                let starts = if window.data.is_empty() {
+                    [true; 2]
+                } else {
+                    window.starts
+                };
+                self.evict(w, window.from, starts);
+            }
+            if window.data.is_empty() {
                 out
             } else {
-                let parts = self.feed(&out.times, w, from, data, &ranges);
-                progressed = true;
+                let parts = self.feed(w, window);
                 let out = self.judged(w, out, parts).await?;
-                self.note_open(&out.times);
+                self.note_open();
                 out
             }
         } else {
@@ -726,16 +705,16 @@ impl Src {
                 self.read_again(s);
             }
         }
-        if self.at >= end {
-            self.caught_up(&out);
-        }
         if self.at >= end && self.fin.is_none() {
             let done = {
                 let mut j = locked(&self.cell);
+                // Over, with its output not known yet: never said to be over here.
+                if j.k.ended() && j.unseen {
+                    return Err(self.unread());
+                }
                 // The end as the output's holder left it: a job ends only after its last byte is published.
                 (j.k.ended() && self.at >= j.out_end).then(|| {
                     j.stamp_end();
-                    self.timed = !j.times_lost;
                     Fin {
                         code: j.k.named().1,
                         signal: j.k.signal(),
@@ -767,10 +746,44 @@ impl Src {
         offset: u64,
         max: usize,
     ) -> Result<(output::Guard, output::Window), String> {
-        match output::read_checked(out, offset, max).await {
-            Some((out, Ok(window))) => {
+        self.read_as(out, offset, max, false).await
+    }
+
+    /// [`Src::read`] for a scan that goes forward: a full chunk ends where a record does, which may be past
+    /// [`CHUNK`]. Nothing at or past `stop` is given.
+    pub(super) async fn read_on(
+        &self,
+        out: output::Guard,
+        offset: u64,
+        max: usize,
+        stop: u64,
+    ) -> Result<(output::Guard, output::Window), String> {
+        let (out, mut window) = self.read_as(out, offset, max, max == CHUNK).await?;
+        window
+            .data
+            .truncate(usize_of(stop.saturating_sub(window.from)));
+        Ok((out, window))
+    }
+
+    async fn read_as(
+        &self,
+        out: output::Guard,
+        offset: u64,
+        max: usize,
+        whole_records: bool,
+    ) -> Result<(output::Guard, output::Window), String> {
+        let upto = output::Upto::of(&locked(&self.cell));
+        self.pin.get_or_init(|| out.pin());
+        let into = std::mem::take(&mut *locked(&self.buf));
+        match output::read_checked(out, upto, offset, max, whole_records, into).await {
+            Some((out, Ok(mut window))) => {
+                let data = window.data.split();
+                let rest = std::mem::replace(&mut window.data, data);
+                if window.from + (window.data.len() as u64) < upto.end {
+                    *locked(&self.buf) = rest;
+                }
                 #[cfg(test)]
-                READ.set(READ.get() + window.1.len() as u64);
+                READ.set(READ.get() + window.data.len() as u64);
                 Ok((out, window))
             }
             _ => Err(self.unread()),
@@ -808,7 +821,7 @@ impl Src {
         }
     }
 
-    /// Read again from the ring's first byte, saying a gap of unknown size if bytes before it were dropped.
+    /// Read again from the log's first byte, saying a gap of unknown size if bytes before it were dropped.
     pub(super) fn rewind(&mut self, base: u64, time: u64) {
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
@@ -841,13 +854,20 @@ impl Src {
         let (mut hi, mut done) = (0, [false; 2]);
         let mut from = [0u64; 2];
         let mut first = true;
+        // Whether each stream begins a line at the lowest place read back to.
+        let mut begins = [true; 2];
         // The newlines still to pass going back: the one before the line itself, and one for each line before it.
         let mut need = [back + 1; 2];
         loop {
-            let out = output.clone().lock_owned().await;
-            let base = out.ring.base;
+            let mut out = output.clone().lock_owned().await;
+            let upto = output::Upto::of(&locked(&self.cell));
+            let base = locked(&self.cell).out_base;
             if first {
-                let at = out.times.since(since).min(out.ring.end());
+                let Some((guard, at)) = output::since(out, upto, since).await else {
+                    return Err(self.unread());
+                };
+                out = guard;
+                let at = at.map_err(|_| self.unread())?.min(upto.end);
                 // At or before what is held: read from the start, where a dropped byte is a gap.
                 if at <= base {
                     return Ok(());
@@ -861,15 +881,20 @@ impl Src {
             if hi <= base {
                 // Nothing held ended a line of a stream still looked for. If what is held of that stream begins
                 // inside a line, no place here is a line's start: read the run from the start, which drops it.
-                if (0..2).any(|s| !done[s] && !out.begins_line(s)) {
+                if (0..2).any(|s| !done[s] && !begins[s]) {
                     return Ok(());
                 }
                 break;
             }
             let lo = ((hi - 1) / CHUNK as u64 * CHUNK as u64).max(base);
-            let (out, (read, data, ranges)) = self.read(out, lo, usize_of(hi - lo)).await?;
+            let (out, window) = self.read(out, lo, usize_of(hi - lo)).await?;
+            // Gone under the walk back: read from the start, where a dropped byte is a gap.
+            if window.from > lo || window.data.is_empty() {
+                return Ok(());
+            }
+            begins = window.starts;
             let (mut newlines, mut first_byte) = ([const { Vec::new() }; 2], [None; 2]);
-            pieces(read, data, &ranges, |s, a, piece| {
+            pieces(window.from, window.data, &window.stderr, |s, a, piece| {
                 first_byte[s].get_or_insert(a);
                 newlines[s].extend(memchr::memchr_iter(b'\n', &piece).map(|i| a + i as u64 + 1));
             });
@@ -889,15 +914,15 @@ impl Src {
                 }
                 *from = first_byte[s].unwrap_or(*from);
                 // A line begins at `lo`: it is the one looked for when only it is still needed.
-                *done = need[s] == 1 && !out.ring.mid_line_at(lo, s == ERR);
+                *done = need[s] == 1 && window.starts[s];
             }
             hi = lo;
             drop(out);
             tokio::task::yield_now().await;
         }
-        for ((below, from), want) in self.below.iter_mut().zip(from).zip(w.stream) {
-            if want {
-                *below = from;
+        for (s, &at) in from.iter().enumerate() {
+            if w.stream[s] {
+                self.below[s] = at;
             }
         }
         self.at = (0..2)
@@ -908,45 +933,30 @@ impl Src {
         Ok(())
     }
 
-    /// Caught up, and a stream that has shown no byte since the eviction, and whose last byte ended a line, has no
-    /// fragment to drop: what it writes next is a whole line, and its cursor is where the reader is. One inside a
-    /// line still has the rest of it to drop, whenever it is written.
-    pub(super) fn caught_up(&mut self, out: &Output) {
-        for s in 0..2 {
-            if self.skip[s] && !self.saw[s] && !out.ends_mid_line(s) {
-                self.skip[s] = false;
-            }
-        }
-    }
-
     /// Take in a read. A part of a long line, and what was cut after it, is handed back to be judged first.
-    pub(super) fn feed(
-        &mut self,
-        t: &Times,
-        w: &Want,
-        from: u64,
-        data: Vec<u8>,
-        ranges: &[(u64, u64)],
-    ) -> Vec<Part> {
+    pub(super) fn feed(&mut self, w: &Want, window: output::Window) -> Vec<Part> {
+        let output::Window {
+            from,
+            data,
+            stderr,
+            marks,
+            starts: _,
+        } = window;
         let end = from + data.len() as u64;
         let mut later = Vec::new();
-        pieces(from, data, ranges, |s, a, piece| {
-            self.segment(t, w, s, a, piece, &mut later);
+        let open = self.open.iter().flatten().map(|o| o.start);
+        let waiting = self.waiting.iter().flatten().map(|w| w.start);
+        let keep: Vec<u64> = open.chain(waiting).collect();
+        self.marks.take(keep, marks);
+        pieces(from, data, &stderr, |s, a, piece| {
+            self.segment(w, s, a, piece, &mut later);
         });
         self.at = end;
         later
     }
 
     /// `data`, the bytes of stream `s` from offset `a`.
-    fn segment(
-        &mut self,
-        t: &Times,
-        w: &Want,
-        s: usize,
-        mut a: u64,
-        mut data: Bytes,
-        later: &mut Vec<Part>,
-    ) {
+    fn segment(&mut self, w: &Want, s: usize, mut a: u64, mut data: Bytes, later: &mut Vec<Part>) {
         if !w.stream[s] || data.is_empty() {
             return;
         }
@@ -964,7 +974,6 @@ impl Src {
             return;
         }
         if self.skip[s] {
-            self.saw[s] = true;
             match memchr::memchr(b'\n', &data) {
                 None => return,
                 Some(i) => {
@@ -985,7 +994,7 @@ impl Src {
                 partial,
             };
             if later.is_empty() && !part.long() {
-                self.close(t, w, part, None);
+                self.close(w, part, None);
             } else {
                 later.push(part);
             }
@@ -1003,10 +1012,7 @@ impl Src {
         let mut dropped = [false; 2];
         // Parts held back to be judged may begin before the one closed first.
         if let Some(first) = parts.iter().map(|p| p.start).min() {
-            let born = self.born;
-            self.announce_gap(first, |at| {
-                item_time(out.times.time_at(at).unwrap_or(born), born)
-            });
+            self.announce_read_gap(first);
         }
         for p in parts {
             let s = p.stream;
@@ -1014,20 +1020,15 @@ impl Src {
                 continue;
             }
             if !p.long() {
-                self.close(&out.times, w, p, None);
+                self.close(w, p, None);
                 continue;
             }
             let mut message = None;
             if self.verdict[s].as_ref().is_none_or(|v| v.line != p.line) {
                 let (born, job, run, line) = (self.born, &self.job, self.run, p.line);
-                let (guard, judged) = judge(
-                    out,
-                    &self.cell,
-                    s,
-                    line,
-                    |out| line_key(&out.times, born, line).time,
-                    |time, text| w.keep(job, run, s, time, text).is_some(),
-                )
+                let (guard, judged) = judge(out, &self.cell, s, line, born, |time, text| {
+                    w.keep(job, run, s, time, text).is_some()
+                })
                 .await
                 .map_err(|()| self.unread())?;
                 out = guard;
@@ -1065,22 +1066,31 @@ impl Src {
                         message: message.filter(|_| p.start == p.line),
                     };
                     let said = (v.matched, Box::new(said));
-                    self.close(&out.times, w, p, Some(said));
+                    self.close(w, p, Some(said));
                 }
-                LongPart::Count => self.skip_line(&out.times, p),
+                LongPart::Count => self.skip_line(p),
                 LongPart::Drop => {}
             }
         }
         Ok(out)
     }
 
+    /// [`Self::announce_gap`], at the time the record read there says.
+    fn announce_read_gap(&mut self, closed: u64) {
+        let marks = std::mem::take(&mut self.marks);
+        let born = self.born;
+        self.announce_gap(closed, |at| {
+            item_time(marks.time_at(at).unwrap_or(born), born)
+        });
+        self.marks = marks;
+    }
+
     /// A line a search leaves out, at its first part: queued in its place, to be counted as the merge passes it, so
     /// a cursor taken before then reads it again and one taken after is past it. Context does not reach across it.
-    fn skip_line(&mut self, t: &Times, p: Part) {
+    fn skip_line(&mut self, p: Part) {
         let (s, start) = (p.stream, p.start);
-        let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
-        let born = self.born;
-        self.announce_gap(start, |at| item_time(t.time_at(at).unwrap_or(born), born));
+        let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
+        self.announce_read_gap(start);
         let l = Ln {
             stream: s,
             skipped: true,
@@ -1112,25 +1122,24 @@ impl Src {
     }
 
     /// The first key among the lines still to be read on for.
-    fn note_open(&mut self, t: &Times) {
+    fn note_open(&mut self) {
         let open = self.open.iter().map(|o| o.as_ref().map(|o| o.start));
         let waiting = self.waiting.iter().map(|w| w.as_ref().map(|w| w.start));
         self.opened = open
             .zip(waiting)
             .enumerate()
             .filter_map(|(s, (o, w))| o.or(w).filter(|&start| page_holds(start, self.cut_at[s])))
-            .map(|start| line_key(t, self.born, start))
+            .map(|start| line_key(&self.marks, self.born, start))
             .filter(|&k| to_come(k, self.judged_to()))
             .min_by_key(|&k| Ranked(k, ()));
     }
 
     /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
     /// `judged`: the verdict on its line and what it says, for a part of a long one.
-    fn close(&mut self, t: &Times, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
+    fn close(&mut self, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
         let (s, start) = (p.stream, p.start);
-        let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
-        let born = self.born;
-        self.announce_gap(start, |at| item_time(t.time_at(at).unwrap_or(born), born));
+        let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
+        self.announce_read_gap(start);
         let (judged, said) = match judged {
             Some((matched, said)) => (Some(matched), Some(said)),
             None => (None, None),

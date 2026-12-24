@@ -1,0 +1,39 @@
+[package]
+name = "beyond-execd-log"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+description = "execd's one-log kernel: what a writer keeps and what a reader takes from a log another process overwrites, as pure functions proven in Verus"
+
+[lib]
+name = "execd_log"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+# Its one dependency is `vstd`, for the `verus!` macro: a normal build erases every proof and spec, and only
+# `cargo verus` (`mise run verify:kernels`) checks them. No product code calls it yet. The version is the one the
+# pinned release ships (`.github/scripts/verus.env`).
+[dependencies]
+vstd = "=0.0.0-2026-11-01-0251"
+
+[dev-dependencies]
+stateright = "0.31.0"
+
+[package.metadata.verus]
+verify = true
+
+[features]
+# Mutations of the kernel's decisions, each removing one guard: the proof and `tests/log.rs` both go red under each.
+mut_retire_under_floor = [] # a block is dropped that the text limit still needs
+mut_takes_unchecked = [] # a record that did not check is taken, and what follows it trusted
+mut_failed_is_nothing = [] # "could not look" reads as nothing there
+mut_gap_silent = [] # a reader moves past lost bytes and says nothing
+mut_gone_is_nothing = [] # a segment known to be gone moves the reader nowhere
+mut_slice_forgets = [] # a slice's records do not move where the next begins
+mut_hole_is_outrun = [] # a number a power cut lost below the newest listed reads as the writer outrunning
+mut_hole_unasked = [] # a number the writer deleted since the listing is stepped past as a power cut's
+mut_outrun_is_nothing = [] # a reader the writer outran gets an empty answer

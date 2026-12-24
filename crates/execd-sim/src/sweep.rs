@@ -185,10 +185,32 @@ pub fn plan(combo: &Combo) -> Plan {
         b.client(TESTED, ClientFault::ReadsSlowly);
     }
     let call = b.call(TESTED, Vec::new(), op);
+    if combo.op == OpKind::StartOverflow {
+        // A second command once the first has written past its share: the first's keeper is told a smaller one.
+        let after = vec![After::Reached {
+            point: "log.unlink".into(),
+            step: call,
+        }];
+        let run = b.run();
+        let next = b.start_op(&run, false, false);
+        b.call(BYSTANDER, after, next);
+    }
     match &combo.strike {
         Strike::At { point, fault } => {
+            // An attach comes to the end's own points only once its job ends. A plan that ended the job only
+            // after the release, or the restart, waited for a point that never came: end it first.
+            if combo.op == OpKind::Attach
+                && matches!(fault, PointFault::Hold | PointFault::Die)
+                && !["attach.", "read.", "peer.", "log.l", "log.o", "log.r"]
+                    .iter()
+                    .any(|p| point.starts_with(p))
+            {
+                b.finish_once_sent(call);
+            }
             b.inject(call, point, *fault);
-            if *fault == PointFault::Hold {
+            if point == "logs.dry" && *fault == PointFault::Hold {
+                b.end_in_turn(call, point);
+            } else if *fault == PointFault::Hold {
                 // Something that shares nothing with it must still be answered.
                 let after = vec![After::Reached {
                     point: point.clone(),
@@ -215,8 +237,7 @@ pub fn plan(combo: &Combo) -> Plan {
     }
     if let Some(then) = combo.then {
         // A terminal writes when its command does, not when a request asks.
-        let writes =
-            matches!(&combo.strike, Strike::At { point, .. } if point == "term.output.write");
+        let writes = matches!(&combo.strike, Strike::At { point, .. } if point == "log.append");
         b.after_the_call(call, then, writes);
     }
     b.finish(0)

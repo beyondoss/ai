@@ -866,7 +866,8 @@ pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
         others
     };
     for pid in others {
-        if let Ok(raw) = i32::try_from(pid) {
+        // 0 is a process outside our pid namespace, and `kill(0)` is our own group.
+        if let Ok(raw @ 1..) = i32::try_from(pid) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), sig);
         }
     }
@@ -1195,7 +1196,7 @@ pub(crate) enum Waiter {
 
 impl Waiter {
     /// Create one before the first check, so a change that races the check is kept.
-    pub fn new(hub: &Arc<crate::tail::Hub>, mark: &str) -> Self {
+    pub fn new(hub: &Arc<crate::watch::Hub>, mark: &str) -> Self {
         match fence::of(mark) {
             Some(f) => Self::Cgroup(fence::Watch::new(hub, f)),
             None => Self::Children(ChildEvents::new()),

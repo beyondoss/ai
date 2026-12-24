@@ -113,7 +113,7 @@ fn a_terminals_command_has_ended_before_what_follows_a_fault_in_its_output() {
     let p = plan(&Combo {
         op: OpKind::Resize,
         strike: Strike::At {
-            point: "term.output.write".into(),
+            point: "log.append".into(),
             fault: PointFault::Fail,
         },
         then: Some(Then::Restart),
@@ -139,13 +139,13 @@ fn what_was_not_run_is_named() {
     assert!(missing(&all, &ran).is_empty());
     ran.remove("start@start.spawned:die");
     ran.remove("retire!pause_execd");
-    ran.remove("start@journal.append:full+restart");
+    ran.remove("start@log.append:full+restart");
     ran.remove("upload@archive.apply:fail+power_loss");
     let left: Vec<String> = missing(&all, &ran).iter().map(|c| c.to_string()).collect();
     assert_eq!(
         left,
         [
-            "start@journal.append:full+restart",
+            "start@log.append:full+restart",
             "start@start.spawned:die",
             "upload@archive.apply:fail+power_loss",
             "retire!pause_execd"

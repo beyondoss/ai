@@ -82,7 +82,7 @@ fn a_seed_gives_the_same_plan_everywhere() {
 }
 
 /// Changes when the generator does, and only then.
-const PINNED: u64 = 0xd380_fa2a_cad7_ed76;
+const PINNED: u64 = 0x4bda_79e5_f51e_3b55;
 
 /// The seeds needed until each of `want` has been in a plan.
 fn seeds_until(want: usize, mut seen_in: impl FnMut(&Plan) -> Vec<String>) -> u64 {
@@ -145,7 +145,7 @@ fn every_operation_point_and_fault_shows_up() {
         "seeds for every operation {operations}, point {points}, fault {faults}, all {all} combinations {every}"
     );
     assert!(operations <= 50, "{operations}");
-    assert!(points <= 300, "{points}");
+    assert!(points <= 350, "{points}");
     assert!(faults <= 100, "{faults}");
     assert!(every <= 2 * all as u64, "{every}");
 }
@@ -213,6 +213,10 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             step(
@@ -253,6 +257,10 @@ fn coverage_counts_only_what_the_history_shows() {
                     Op::Logs {
                         tail: None,
                         query: None,
+                        from: None,
+                        limit: None,
+                        before: None,
+                        follow_ms: None,
                     },
                 ),
                 done(2),
@@ -273,6 +281,10 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             done(2),
@@ -284,6 +296,10 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             done(2),
@@ -373,4 +389,13 @@ fn a_plan_that_waits_on_itself_is_refused() {
     assert!(dies.check().is_err());
     let lost = Plan::new(0, vec![call(1, 1, Op::Get { run: "r".into() })]);
     assert!(lost.check().is_err());
+}
+
+#[test]
+fn every_plan_of_readers_runs_to_its_end() {
+    for seed in 0..5_000 {
+        let p = execd_sim::readers::generate_readers(seed);
+        p.check()
+            .unwrap_or_else(|why| panic!("seed {seed}: {why}\n{p:#?}"));
+    }
 }

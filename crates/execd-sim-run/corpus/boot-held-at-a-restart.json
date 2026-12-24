@@ -144,7 +144,7 @@
         },
         {
           "reached": {
-            "point": "journal.rewrite",
+            "point": "log.list",
             "step": 7
           }
         }
@@ -277,7 +277,7 @@
       "act": {
         "inject": {
           "step": 7,
-          "point": "journal.rewrite",
+          "point": "log.list",
           "fault": "hold"
         }
       }
@@ -288,7 +288,7 @@
       "act": {
         "inject": {
           "step": 8,
-          "point": "sync.thread",
+          "point": "log.list",
           "fault": "die"
         }
       }
@@ -298,7 +298,7 @@
       "after": [
         {
           "reached": {
-            "point": "sync.thread",
+            "point": "log.list",
             "step": 8
           }
         }
@@ -312,7 +312,7 @@
       "after": [
         {
           "reached": {
-            "point": "journal.rewrite",
+            "point": "log.list",
             "step": 7
           }
         },
@@ -338,7 +338,7 @@
       "act": {
         "release": {
           "step": 7,
-          "point": "journal.rewrite"
+          "point": "log.list"
         }
       }
     },

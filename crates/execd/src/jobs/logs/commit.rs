@@ -9,7 +9,7 @@ use super::order::Ranked;
 use super::source::Src;
 use execd_jobs::logs::{
     AnswerEnd, CURSOR_BYTES, Key, answer_more, cursor_lists, judged_mark, may_omit, page_cuts,
-    search_stops, vanished_owes,
+    reread_paid, search_stops, vanished_owes,
 };
 
 impl Reader {
@@ -20,7 +20,7 @@ impl Reader {
             return;
         };
         if self.page.is_none() {
-            let now = times::now_ns();
+            let now = stamp::now_ns();
             for s in &self.srcs {
                 let pos = [OUT, ERR].map(|i| s.pos(&self.want, i));
                 let pending = (0..2).any(|i| self.want.stream[i] && pos[i] < s.until);
@@ -84,7 +84,7 @@ impl Reader {
                 continue;
             }
             let next = s.to_give();
-            if may_omit(s.sealed(next), s.timed, next, mark) {
+            if may_omit(s.sealed(next), next, mark) {
                 // A run resumed by the mark gets no offsets for that: the mark is where it is read on from.
                 if s.after.is_none() && s.gave && next.is_some() {
                     spare.push((s, next));
@@ -111,7 +111,7 @@ impl Reader {
             }
             let at = self.named(s);
             let cost = size(&serde_json::to_vec(&at).unwrap_or_default()) + 1;
-            if cursor_lists(true, true, next, mark, s.gave, used, cost) {
+            if cursor_lists(true, next, mark, s.gave, used, cost) {
                 used += cost;
                 doc.o.push(at);
             }
@@ -124,7 +124,6 @@ impl Reader {
         let left = s.started.then(|| Left {
             at: [OUT, ERR].map(|i| s.pos(&self.want, i)),
             skip: [OUT, ERR].map(|i| s.in_fragment(&self.want, i)),
-            seen: [OUT, ERR].map(|i| s.met_fragment(&self.want, i)),
             exited: s.exited,
             short: [OUT, ERR].map(|i| s.ctx.cut[i] || s.ready[i].iter().any(|l| l.cut)),
             owed: [OUT, ERR].map(|i| s.owed_at(i)),
@@ -165,6 +164,12 @@ impl Reader {
     /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
     pub(super) fn may_stop(&self) -> bool {
         if !self.spent() {
+            return false;
+        }
+        // A run resumed by the mark is read before anything after it: one not read yet is still to be got back to.
+        let caught_up = !self.srcs.iter().any(|s| s.started && s.back_by_mark());
+        let capped = self.since.elapsed() >= self.cap;
+        if !reread_paid(self.again, self.read, caught_up, capped) {
             return false;
         }
         let doc = self.cursor_doc();
