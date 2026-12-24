@@ -50,12 +50,12 @@ async fn serve_refuses_no_bearer_on_a_network_listener() {
     for (bearer, insecure) in [(Some("tok"), false), (None, true)] {
         execd::serve(all().await, open(bearer, insecure))
             .unwrap()
-            .shutdown()
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
             .await;
     }
     execd::serve(ports::tokio_listener().await, open(None, false))
         .unwrap()
-        .shutdown()
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
         .await;
 }
 
@@ -88,7 +88,9 @@ async fn livez_answers_without_auth_and_everything_else_wants_the_bearer() {
     let ok = post(addr, &[("Authorization", "Bearer open-sesame")], &req).await;
     assert_eq!(ok.status, 200);
     assert_eq!(bytes(&ok.json(), "stdout"), b"hi\n");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -119,7 +121,9 @@ async fn the_envelope_runs_a_command_with_stdin_and_reports_signals() {
     let a = post(addr, &[], &run("/no/such/command", &[])).await;
     assert_eq!(a.status, 200);
     assert_eq!(a.json()["exit_code"], 127);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -138,7 +142,9 @@ async fn v11_answers_when_the_command_exits_and_kills_what_it_left_behind() {
         !marker.exists(),
         "the leftover outlived the one-shot answer"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -152,7 +158,9 @@ async fn an_oversize_request_is_refused_before_it_is_read() {
     assert_eq!(send(addr, "POST", "/exec", &[], b"{").await.status, 400);
     assert_eq!(send(addr, "POST", "/exec", &[], b"{}").await.status, 400);
     assert_eq!(send(addr, "GET", "/exec", &[], b"").await.status, 405);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[test]
@@ -212,7 +220,9 @@ async fn a_command_that_cannot_start_names_what_failed() {
         .flat_map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap())
         .collect();
     assert_eq!(err, b"execd: pytest -q: command not found\n");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -235,7 +245,9 @@ async fn a_stream_frames_its_output_and_ends_with_one_final_frame() {
     };
     assert_eq!(text("stdout"), b"out");
     assert_eq!(text("stderr"), b"err");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// What the two sockets of a loopback connection to `port` hold in the kernel: the server's unsent
@@ -340,7 +352,9 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
     .expect("the stream ends once it is read");
     assert!(drain > 4000 * 65536, "read {drain} bytes");
     assert_eq!(blocks(), 4000);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -364,7 +378,9 @@ async fn a_client_that_leaves_mid_stream_loses_its_command() {
     assert!(alive(pid));
     drop(sock);
     wait_gone(pid).await;
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 fn alive(pid: i32) -> bool {
@@ -400,7 +416,12 @@ async fn shutdown_kills_every_running_group() {
     assert_eq!(post(addr, &[], &req).await.status, 200);
     let pid: i32 = support::number_in(&pidfile).await;
     assert!(alive(pid));
-    assert_eq!(server.shutdown().await, 1);
+    assert_eq!(
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await,
+        1
+    );
     wait_gone(pid).await;
 }
 
@@ -427,7 +448,9 @@ async fn http2_prior_knowledge_is_served_on_the_same_port() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(bytes(&v, "stdout"), b"h2\n");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[derive(Default)]
@@ -456,7 +479,9 @@ async fn an_observer_sees_authenticated_requests_and_an_unset_one_costs_nothing(
     post(addr, &[], &run("true", &[])).await;
     post(addr, &[("Authorization", "Bearer b")], &run("true", &[])).await;
     assert_eq!(*seen.0.lock().unwrap(), vec!["true auth=true".to_string()]);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The job table keeps what the retention says and reads the rest back as a gap.
@@ -484,7 +509,9 @@ async fn job_output_past_the_retention_is_a_gap() {
         (100_000..100_000 + (320 << 10)).contains(&kept),
         "kept {kept}"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A job a signal killed reports `signal` beside `code` 128 + S in `read`, `list` and its stream's
@@ -556,7 +583,9 @@ async fn a_job_reports_the_signal_that_killed_it_and_not_an_exit_of_the_same_num
             .map(|j| j["ended"].clone());
         assert_eq!(ended, listed_ended, "{id}: {frames:?}");
     }
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// Output past the cap is never answered as the result: a 422 that says the command ran, and its
@@ -601,5 +630,7 @@ async fn output_over_the_cap_is_an_error_and_exactly_at_it_is_the_whole_output()
         })
         .count();
     assert_eq!(leftovers, 0);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

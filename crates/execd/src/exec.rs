@@ -349,25 +349,35 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
 /// anything, and a failed write fails the start, as a job's does; unlike a job's it costs no `fork`
 /// (`proc::spawn_oneshot`). Where `cgroup.procs` cannot be opened, or no cgroup could be made, it runs
 /// unfenced, still under the named parent if there is one.
-fn spawn_oneshot(
+async fn spawn_oneshot(
     ctx: &Ctx,
     cmd: &mut std::process::Command,
-    mark: &str,
+    lease: Leased,
     cg: Option<&fence::Fence>,
     stdin_piped: bool,
-) -> std::io::Result<proc::Proc> {
+) -> std::io::Result<(proc::Proc, Leased)> {
     if let Some(f) = cg {
         match ctx.cgroups.join(Some(f)) {
-            Ok(join) => return proc::spawn_oneshot(cmd, join, stdin_piped),
+            Ok(join) => return proc::spawn_oneshot(cmd, join, stdin_piped, lease).await,
             Err(e) => {
                 crate::log_warn!(
                     "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
                 );
-                ctx.cgroups.give_back(mark);
+                ctx.cgroups.give_back(&lease.1);
             }
         }
     }
-    proc::spawn_oneshot(cmd, ctx.cgroups.join(None)?, stdin_piped)
+    proc::spawn_oneshot(cmd, ctx.cgroups.join(None)?, stdin_piped, lease).await
+}
+
+/// A one-shot's cgroup lease, which goes with its spawn and comes back with the child: given back on
+/// every way out, and not before the child is born.
+struct Leased(Arc<Ctx>, String);
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        self.0.cgroups.give_back(&self.1);
+    }
 }
 
 /// A refusal the run itself makes: the RPC's `{"error":"sentence"}`, or REST's error object.
@@ -404,13 +414,13 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // Where none can be made (`crate::fence`, "Not fenced") only its group is found: no `EXECD_*`
     // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    let _fence = fence::Lease(&ctx.cgroups, &mark);
+    let lease = Leased(ctx.clone(), mark.clone());
     let leased = ctx
         .cgroups
         .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
         .ok();
-    let spawned = spawn_oneshot(ctx, &mut cmd, &mark, leased.as_deref(), stdin.is_some());
-    let mut proc = match spawned {
+    let spawned = spawn_oneshot(ctx, &mut cmd, lease, leased.as_deref(), stdin.is_some()).await;
+    let (mut proc, _fence) = match spawned {
         Ok(p) => p,
         // `Argument list too long` lands here: an ordinary result, as a shell reports it.
         Err(e) => {
@@ -745,7 +755,7 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     // Born in a cgroup of its own, as a one-shot is, so nothing the command starts outlives its
     // exchange by leaving its group. `command_for` pipes stdout and stderr, as `spawn_oneshot` asks.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    let _fence = fence::Lease(&ctx.cgroups, &mark);
+    let lease = Leased(ctx.clone(), mark.clone());
     let leased = if cfg!(feature = "mut_stream_unfenced") {
         None
     } else {
@@ -753,8 +763,8 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
             .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
             .ok()
     };
-    let spawned = spawn_oneshot(&ctx, &mut cmd, &mark, leased.as_deref(), false);
-    let mut proc = match spawned {
+    let spawned = spawn_oneshot(&ctx, &mut cmd, lease, leased.as_deref(), false).await;
+    let (mut proc, _fence) = match spawned {
         Ok(p) => p,
         Err(e) => {
             // A command that cannot be spawned is an ordinary result, as a shell reports it.
