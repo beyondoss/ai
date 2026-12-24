@@ -488,3 +488,100 @@ async fn a_cgroup_nobody_names_is_emptied_though_its_kill_is_refused() {
     );
     drop(second);
 }
+
+/// Whether `/livez` and a list are answered, the one worker thread being free. A hang is the failure.
+async fn answers(e: &Execd) {
+    let both = async {
+        let l = job(e, json!({ "op": "list" }), None).await;
+        let up = support::http::send(SocketAddr::V4(e.addr), "GET", "/livez", &[], b"").await;
+        assert_eq!(up.status, 200, "{l}");
+    };
+    tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("execd did not answer (a serving thread is held)");
+}
+
+/// The kernel holds the making, the kill or the removal of a job's cgroup: none of them is on a thread that serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_cgroup_call_holds_no_request() {
+    for point in ["cgroup.mkdir", "cgroup.kill", "cgroup.rmdir"] {
+        let points = Points::new();
+        let e = Execd::start_as_root(&[], &[points.env()]);
+        points.hold(point);
+        let addr = SocketAddr::V4(e.addr);
+        let started = tokio::spawn(async move {
+            job_at(
+                addr,
+                json!({ "op": "start", "id": "j", "hold": false }),
+                Some("true"),
+            )
+            .await
+        });
+        points.reached(point, 1).await;
+        answers(&e).await;
+        points.release(point);
+        assert_eq!(started.await.unwrap()["fenced"], json!(true), "{point}");
+        until_ended(&e, "j", Duration::from_secs(30)).await;
+    }
+}
+
+/// No thread can be made and the cgroup thread is held in a removal: a stop's signal reaches its job's group all the
+/// same, and execd answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_its_group_while_a_removal_hangs_and_no_thread_can_be_made() {
+    let points = Points::new();
+    let e = Execd::start_as_root(&[], &[points.env()]);
+    let victim = start(&e, "victim", "trap '' TERM; while :; do sleep 0.1; done").await;
+    let group =
+        nix::unistd::Pid::from_raw(i32::try_from(victim["started"].as_i64().unwrap()).unwrap());
+    points.hold("cgroup.rmdir");
+    start(&e, "done", "true").await;
+    points.reached("cgroup.rmdir", 1).await;
+    points.fail("proc.thread", nix::libc::EAGAIN);
+    let addr = SocketAddr::V4(e.addr);
+    let kill = tokio::spawn(async move {
+        job_at(
+            addr,
+            json!({ "op": "kill", "ids": ["victim"], "grace_ms": 100 }),
+            None,
+        )
+        .await
+    });
+    // As root's processes, the group answers this test's user `EPERM` while it is there.
+    until("the stopped job's group to end", || {
+        nix::sys::signal::killpg(group, None) == Err(nix::errno::Errno::ESRCH)
+    })
+    .await;
+    answers(&e).await;
+    points.release("cgroup.rmdir");
+    kill.await.unwrap();
+}
+
+/// A kill held in the kernel does not hold the reaper, which runs on a thread that serves: it takes what the group's
+/// signal ended, and execd answers. Red where the reaper's lock is held across `cgroup.kill`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_cgroup_kill_in_a_signal_does_not_hold_the_reaper() {
+    let points = Points::new();
+    let e = Execd::start_as_root(&[], &[points.env()]);
+    let victim = start(&e, "victim", "exec sleep 300").await;
+    let group =
+        nix::unistd::Pid::from_raw(i32::try_from(victim["started"].as_i64().unwrap()).unwrap());
+    points.hold("cgroup.kill");
+    let addr = SocketAddr::V4(e.addr);
+    let signalled = tokio::spawn(async move {
+        job_at(
+            addr,
+            json!({ "op": "signal", "ids": ["victim"], "signal": "SIGKILL" }),
+            None,
+        )
+        .await
+    });
+    points.reached("cgroup.kill", 1).await;
+    until("the reaper to collect the job", || {
+        nix::sys::signal::killpg(group, None) == Err(nix::errno::Errno::ESRCH)
+    })
+    .await;
+    answers(&e).await;
+    points.release("cgroup.kill");
+    signalled.await.unwrap();
+}

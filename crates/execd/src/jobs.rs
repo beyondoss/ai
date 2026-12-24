@@ -1385,15 +1385,7 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
             fault::point(At::StopAccepted, Who::Mark(mark)).await;
         }
     }
-    proc::off_runtime({
-        let jobs = jobs.clone();
-        move || {
-            for (g, m) in &jobs {
-                proc::signal_job(*g, m, Signal::SIGTERM);
-            }
-        }
-    })
-    .await;
+    proc::signal_jobs(jobs.clone(), Signal::SIGTERM).await;
     if cfg!(debug_assertions) {
         for (_, mark) in &jobs {
             fault::point(At::StopSignalled, Who::Mark(mark)).await;
@@ -1402,24 +1394,26 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
     let any_live = |jobs: &[(proc::Pg, String)]| {
         let jobs = jobs.to_vec();
         async move {
-            proc::off_runtime(move || jobs.iter().any(|(g, m)| !proc::job_empty(g.id, m))).await
+            proc::off_runtime(proc::Spare::Kernel, move || {
+                jobs.iter().any(|(g, m)| !proc::job_empty(g.id, m))
+            })
+            .await
         }
     };
     let deadline = tokio::time::Instant::now() + grace;
     while any_live(&jobs).await && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    proc::off_runtime({
+    let live = {
         let jobs = jobs.clone();
-        move || {
-            for (g, m) in &jobs {
-                if !proc::job_empty(g.id, m) {
-                    proc::signal_job(*g, m, Signal::SIGKILL);
-                }
-            }
-        }
-    })
-    .await;
+        proc::off_runtime(proc::Spare::Kernel, move || {
+            jobs.into_iter()
+                .filter(|(g, m)| !proc::job_empty(g.id, m))
+                .collect::<Vec<_>>()
+        })
+        .await
+    };
+    proc::signal_jobs(live, Signal::SIGKILL).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while any_live(&jobs).await && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1539,7 +1533,7 @@ pub(crate) async fn stop_all(
 /// not removed by `by` is found by the next start's sweep.
 pub(crate) async fn release_stopped(marks: Vec<String>, by: tokio::time::Instant) {
     let gone = async {
-        proc::off_runtime(move || fence::release_all(marks.iter().map(String::as_str))).await;
+        fence::release_all(marks.iter().map(String::as_str));
         fence::removed().await;
     };
     let _ = tokio::time::timeout_at(at_least_once(by), gone).await;
@@ -2309,12 +2303,7 @@ async fn serve_op(
                     targets.push(target);
                 }
             }
-            proc::off_runtime(move || {
-                for (g, m) in &targets {
-                    proc::signal_job(*g, m, sig);
-                }
-            })
-            .await;
+            proc::signal_jobs(targets, sig).await;
             http::json_response(200, &json!({ "sent": sent }))
         }
         "resize" => resize_job(ctx, &job).await,
@@ -2822,7 +2811,7 @@ pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signal
     };
     match signal_target(&cell) {
         Ok((g, m)) => {
-            proc::off_runtime(move || proc::signal_job(g, &m, sig)).await;
+            proc::signal_jobs(vec![(g, m)], sig).await;
             Signalled::Sent
         }
         Err(Unsent::Ended) => Signalled::Ended,
@@ -3002,17 +2991,20 @@ async fn launch_term(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (stream, said, frames) = loop {
         let d = dir.to_path_buf();
-        let mut attempt = Box::pin(proc::off_runtime(move || {
-            term::connect_sync(&d, pid)
-                .ok()
-                .and_then(term::Met::answered)
-        }));
+        let mut attempt = Box::pin(tokio::time::timeout_at(
+            deadline,
+            proc::off_runtime(proc::Spare::Wait, move || {
+                term::connect_sync(&d, pid)
+                    .ok()
+                    .and_then(term::Met::answered)
+            }),
+        ));
         let answered = tokio::select! {
-            r = &mut attempt => r,
+            r = &mut attempt => r.ok().flatten(),
             st = keeper.wait() => {
                 // A keeper whose shell ended at once serves execd before it ends: its answer is
                 // already in the socket, so the attempt in flight gets to read it.
-                let late = attempt.await;
+                let late = attempt.await.ok().flatten();
                 if late.is_none() {
                     ctx.groups.remove(keeper.pg());
                     crate::log_warn!("a terminal's keeper ended before it answered: {st:?}");
@@ -3249,10 +3241,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     };
     let mut fenced = None;
     let mut fence_path = None;
-    if let Ok(f) = ctx
-        .cgroups
-        .create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
-    {
+    let owner = fence::owner(ctx.opts.state_dir.as_deref());
+    if let Some((_, Ok(f))) = ctx.cgroups.create_aside(owner, mark.clone(), ()).await {
         match ctx.cgroups.join(Some(&f)) {
             Ok(j) => {
                 fenced = Some(j);
@@ -3260,7 +3250,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
             }
             Err(e) => {
                 crate::log_warn!("jobs are not fenced by a cgroup: cannot open cgroup.procs: {e}");
-                fence::release(&mark);
+                fence::release(&mark).await;
             }
         }
     }
@@ -3414,7 +3404,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         // A stop asked while the job was spawning is answered now (S1): the group and every process that
         // carries its mark die before the job runs on.
         let mark = mark.clone();
-        proc::off_runtime(move || proc::signal_job(pg, &mark, Signal::SIGKILL)).await;
+        proc::signal_jobs(vec![(pg, mark)], Signal::SIGKILL).await;
     }
     if let (Act::Resize { size }, Some(link)) = (&act, stdin.as_ref().and_then(|s| s.term.as_ref()))
     {
@@ -3752,7 +3742,7 @@ async fn pipe_keeper(ctx: &Arc<Ctx>) -> std::io::Result<Arc<pipes::Keeper>> {
         return Ok(k);
     }
     let (exe, base, durable) = keeper_start(ctx)?;
-    let made = proc::off_runtime(move || {
+    let made = proc::off_runtime(proc::Spare::Wait, move || {
         Some(pipes::Keeper::launch(exe.as_deref(), &base, durable, false))
     })
     .await
@@ -3892,22 +3882,21 @@ async fn drain_pipes(ctx: &Arc<Ctx>, cell: &JobCell) {
     let Some((name, mark, own)) = asked(ctx, cell) else {
         return;
     };
-    match own {
-        Some(k) => {
-            if tokio::time::timeout(SYNC_WAIT, k.ask(b'S', &mark))
-                .await
-                .is_err()
-            {
-                crate::log_warn!("a job's output is waiting for the disk mark={mark}");
-            }
-        }
+    let waiting = match own {
+        Some(k) => tokio::time::timeout(SYNC_WAIT, k.ask(b'S', &mark))
+            .await
+            .is_err(),
         None => {
             let base = spool_base(ctx).guard();
-            proc::off_runtime(move || {
-                pipes::ask_foreign(&base, &name, b'S', &mark, Some(SYNC_WAIT));
-            })
-            .await;
+            let theirs = mark.clone();
+            let asked = proc::off_runtime(proc::Spare::Wait, move || {
+                pipes::ask_foreign(&base, &name, b'S', &theirs, Some(SYNC_WAIT));
+            });
+            tokio::time::timeout(SYNC_WAIT, asked).await.is_err()
         }
+    };
+    if waiting {
+        crate::log_warn!("a job's output is waiting for the disk mark={mark}");
     }
 }
 
@@ -3934,7 +3923,7 @@ async fn finish_output(ctx: &Arc<Ctx>, cell: &JobCell) {
     let lost = match answer {
         Some(lost) => lost,
         // An option: the default a panicked thread leaves must not read as "nothing lost".
-        None => proc::off_runtime(move || {
+        None => proc::off_runtime(proc::Spare::Wait, move || {
             Some(match own {
                 Some(_) => pipes::lost(None, &dir),
                 None => pipes::finish_blocking(&fd, &dir, &name, &mark),
@@ -4025,8 +4014,10 @@ async fn tell_keeper(ctx: &Arc<Ctx>, name: &str, mark: &str, limit: u64) -> bool
         None => {
             let base = spool_base(ctx).guard();
             let (name, mark) = (name.to_string(), mark.to_string());
-            proc::off_runtime(move || pipes::tell_foreign(&base, &name, &mark, limit, SYNC_WAIT))
-                .await
+            let told = proc::off_runtime(proc::Spare::Wait, move || {
+                pipes::tell_foreign(&base, &name, &mark, limit, SYNC_WAIT)
+            });
+            tokio::time::timeout(SYNC_WAIT, told).await.unwrap_or(false)
         }
     }
 }
@@ -4137,7 +4128,7 @@ async fn supervise_after(
     drop(exits);
     fault::point_blocking(At::EndOutputFinished, Who::Mark(&mark));
     // Nothing is left in the job's cgroup: it goes.
-    fence::release(&mark);
+    fence::release(&mark).await;
     if cfg!(feature = "mut_end_waits_for_output_sync") {
         let _ = sync_output(ctx, cell).await;
     }
@@ -4417,7 +4408,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             // fork and its exec carries execd's environment, not the mark, so the sweep looks again until a pass
             // finds none.
             // Its cgroup, whole, if it made one; then whatever carries the mark.
-            fence::release(&e.mark);
+            fence::release_now(&e.mark);
             for _ in 0..SWEEP_PASSES {
                 let marked = proc::job_members(0, &e.mark);
                 if marked.is_empty() {
@@ -4436,7 +4427,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         }
         // An unfenced start's intent is dropped here: it was never answered.
         if how == Recovery::Drop {
-            fence::release(&e.mark);
+            fence::release_now(&e.mark);
             continue;
         }
         let key = (e.scope.clone(), e.id.clone());
@@ -4463,7 +4454,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         };
         // A job that does not come back as running holds no cgroup.
         if pg.is_none() {
-            fence::release(&e.mark);
+            fence::release_now(&e.mark);
         }
         // The job's spool, which the old execd made and the ledger names, and whose log its keeper still writes.
         // A job restored ended (one lost at a memory-loss wake, -1, included) keeps its spool as well: its
@@ -4810,7 +4801,7 @@ async fn supervise_adopted(ctx: Arc<Ctx>, cell: JobCell, key: Key, pg: proc::Pg)
         }
     }
     drop(exits);
-    fence::release(&mark);
+    fence::release(&mark).await;
     finish_output(&ctx, &cell).await;
     output::finish(&ctx, &cell, false).await;
     if cfg!(feature = "mut_end_waits_for_output_sync") {
@@ -4949,14 +4940,11 @@ async fn stream_job(
         if let Some((g, m, marked)) = job {
             // The group, and with `marked` every process that carries the mark: a terminal's session
             // (T9). Without it the group alone.
-            proc::off_runtime(move || {
-                if marked {
-                    proc::signal_job(g, &m, Signal::SIGKILL);
-                } else {
-                    proc::kill_group(g);
-                }
-            })
-            .await;
+            if marked {
+                proc::signal_jobs(vec![(g, m)], Signal::SIGKILL).await;
+            } else {
+                proc::kill_group(g);
+            }
             return StreamEnd::Disconnected { killed: true };
         }
     }

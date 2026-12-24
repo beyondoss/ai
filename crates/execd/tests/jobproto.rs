@@ -12,6 +12,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
@@ -576,7 +577,8 @@ async fn signal_reaches_the_leader_and_a_child_exactly_once_each() {
 #[tokio::test]
 async fn a_signal_does_not_hold_up_the_runtime_with_its_proc_scan() {
     // One worker thread (execd's default): a scan on it would stop everything else.
-    let execd = Execd::start(&[], &[]);
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
     let addr = std::net::SocketAddr::V4(execd.addr);
     start(
         addr,
@@ -586,38 +588,20 @@ async fn a_signal_does_not_hold_up_the_runtime_with_its_proc_scan() {
         json!({}),
     )
     .await;
-    let one = Instant::now();
-    job(
+    points.hold("proc.signal");
+    let signal = tokio::spawn(job(
         addr,
         json!({"op":"signal","scope":"sg","ids":["a1"],"signal":"SIGUSR2"}),
-    )
-    .await;
-    let one = one.elapsed();
-    let burst: Vec<_> = (0..120)
-        .map(|_| {
-            tokio::spawn(async move {
-                job(
-                    addr,
-                    json!({"op":"signal","scope":"sg","ids":["a1"],"signal":"SIGUSR2"}),
-                )
-                .await
-            })
-        })
-        .collect();
-    let mut worst = Duration::ZERO;
-    for _ in 0..30 {
-        let t = Instant::now();
-        let (s, _) = job(addr, json!({"op":"list","scope":"sg"})).await;
-        assert_eq!(s, 200);
-        worst = worst.max(t.elapsed());
-    }
-    for b in burst {
-        b.await.unwrap();
-    }
-    assert!(
-        worst < one * 20 + Duration::from_millis(100),
-        "a list waited {worst:?} behind signals that take {one:?} each"
-    );
+    ));
+    points.reached("proc.signal", 1).await;
+    // The scan is held until this is answered: a hang is the failure, not a slow answer.
+    let list = job(addr, json!({"op":"list","scope":"sg"}));
+    let (status, _) = tokio::time::timeout(Duration::from_secs(30), list)
+        .await
+        .expect("a list waited behind a signal's scan");
+    assert_eq!(status, 200);
+    points.release("proc.signal");
+    assert_eq!(signal.await.unwrap().0, 200);
     job(
         addr,
         json!({"op":"kill","scope":"sg","ids":["a1"],"remove":true,"grace_ms":100}),

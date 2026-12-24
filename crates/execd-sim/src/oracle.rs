@@ -1710,13 +1710,6 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
         }
     }
     let bound = ix.h.probe_bound_ms;
-    // With no thread to be had, execd does its scans on the runtime: slow, not stopped.
-    let no_threads = ix.h.events.iter().position(|e| {
-        matches!(e, Event::Injected { point, fault: PointFault::FailStays | PointFault::FullStays, .. }
-            if point == "proc.thread")
-    });
-    let calm = ix.h.events.iter().position(|e| *e == Event::Calm);
-    let slowed = |at: usize| no_threads.is_some_and(|n| n < at && calm.is_none_or(|c| at < c));
     let probed = |w: &Witness| matches!(w, Witness::Probe { .. });
     let unprobed = ix
         .seen
@@ -1727,9 +1720,7 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
     }
     for (at, w) in &ix.seen {
         match w {
-            Witness::Probe { what, took_ms }
-                if took_ms.is_none_or(|t| t > bound && !slowed(*at)) =>
-            {
+            Witness::Probe { what, took_ms } if took_ms.is_none_or(|t| t > bound) => {
                 v.accuse(
                     // A stop that does not reach its command is P2's.
                     if what.starts_with("stop ") {

@@ -1369,3 +1369,140 @@ async fn the_bytes_before_a_bad_segment_are_served_and_then_the_read_is_refused(
     assert!(again.data == want.as_bytes()[good.len()..], "the rest");
     wipe(&e).await;
 }
+
+// ---- with no thread to be had, nothing runs on the thread that serves ----
+
+/// A removed job's output is deleted on a disk that hangs: it waits on a spare, and execd answers. Red where the
+/// removal runs on the serving thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_removal_of_output_holds_nobody_when_no_thread_can_be_made() {
+    let points = Points::new();
+    let e = Execd::start(&[], &[points.env()]);
+    assert_eq!(start_job(&e, "j", "echo out").await.status, 200);
+    until("the job's end", || async {
+        read(&e, "j", 0).await.state == "ended"
+    })
+    .await;
+    points.fail("proc.thread", nix::libc::EAGAIN);
+    points.fail("output.thread", nix::libc::EAGAIN);
+    points.hold("spool.remove");
+    let to = addr(&e);
+    let body = job_op(json!({ "op": "kill", "ids": ["j"], "remove": true, "grace_ms": 100 }));
+    let removed = tokio::spawn(async move { post(to, &[], &body).await });
+    points.reached("spool.remove", 1).await;
+    assert_eq!(livez(&e).await, 200);
+    assert_eq!(call(&e, job_op(json!({ "op": "list" }))).await.status, 200);
+    points.release("spool.remove");
+    assert_eq!(removed.await.unwrap().status, 200);
+}
+
+/// The output keeper of an earlier execd answers nothing: the end of its job waits for it on a spare, and execd
+/// answers. Red where that wait is on the serving thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_that_does_not_answer_holds_nobody_when_no_thread_can_be_made() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    let state = tempfile::tempdir().unwrap();
+    let settings = [("EXECD_STATE_DIR", state.path().to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    assert_eq!(start_job(&first, "j", "exec sleep 300").await.status, 200);
+    let keeper = keeper_of(&first).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let points = Points::new();
+    let e = Execd::start(&settings, &[points.env()]);
+    // Stopped before the job's end asks it, continued however the test ends.
+    struct Cont(Pid);
+    impl Drop for Cont {
+        fn drop(&mut self) {
+            let _ = kill(self.0, Signal::SIGCONT);
+        }
+    }
+    let _cont = Cont(keeper);
+    kill(keeper, Signal::SIGSTOP).unwrap();
+    points.fail("proc.thread", nix::libc::EAGAIN);
+    let to = addr(&e);
+    let body = job_op(json!({ "op": "kill", "ids": ["j"], "grace_ms": 100 }));
+    let stopped = tokio::spawn(async move { post(to, &[], &body).await });
+    let pid = e.child.id();
+    until(
+        "a thread of execd to wait for the keeper's answer",
+        || async {
+            std::fs::read_dir(format!("/proc/{pid}/task"))
+                .unwrap()
+                .flatten()
+                .any(|t| {
+                    std::fs::read_to_string(t.path().join("wchan"))
+                        .is_ok_and(|w| w.contains("skb_wait"))
+                })
+        },
+    )
+    .await;
+    assert_eq!(livez(&e).await, 200);
+    assert_eq!(call(&e, job_op(json!({ "op": "list" }))).await.status, 200);
+    kill(keeper, Signal::SIGCONT).unwrap();
+    assert_eq!(stopped.await.unwrap().status, 200);
+    until("the job's end", || async {
+        read(&e, "j", 0).await.state == "ended"
+    })
+    .await;
+    wipe(&e).await;
+}
+
+/// The pid of the output keeper `execd` started: the one whose errors go to its log.
+async fn keeper_of(e: &Execd) -> nix::unistd::Pid {
+    let log = e.dir.path().join("execd.log");
+    let mut found = None;
+    until("the output keeper", || {
+        found = std::fs::read_dir("/proc").unwrap().flatten().find_map(|p| {
+            let pid = p.file_name().to_str()?.parse::<i32>().ok()?;
+            let cmd = std::fs::read(p.path().join("cmdline")).ok()?;
+            (String::from_utf8_lossy(&cmd).contains("keep-pipes")
+                && std::fs::read_link(p.path().join("fd/2")).is_ok_and(|to| to == log))
+            .then(|| nix::unistd::Pid::from_raw(pid))
+        });
+        std::future::ready(found.is_some())
+    })
+    .await;
+    found.unwrap()
+}
+
+/// A stop of execd whose jobs directory is on a disk that hangs ends by its deadline: the removal is on a spare.
+/// Red where it is on the serving thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_execd_ends_though_its_cleanup_hangs_and_no_thread_can_be_made() {
+    let points = Points::new();
+    let mut e = Execd::start(&[], &[points.env()]);
+    assert_eq!(start_job(&e, "j", "echo out").await.status, 200);
+    points.fail("proc.thread", nix::libc::EAGAIN);
+    points.hold("spool.remove");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(e.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    points.reached("spool.remove", 1).await;
+    until("execd to exit", || {
+        std::future::ready(e.child.try_wait().unwrap().is_some())
+    })
+    .await;
+}
+
+/// The spares are started with the server, which does not start without them: at its process limit it would have
+/// only the threads that serve to run on.
+#[test]
+fn execd_does_not_start_without_its_spare_threads() {
+    let points = Points::new();
+    points.fail("spare.thread", nix::libc::EAGAIN);
+    let root = tempfile::tempdir().unwrap();
+    let (status, log) = Execd::run_to_exit(
+        &[
+            ("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN),
+            ("EXECD_ROOT", root.path().to_str().unwrap()),
+        ],
+        &[points.env()],
+        false,
+    );
+    // By itself: one that served would be killed by the harness, and have no code.
+    assert!(status.code().is_some_and(|c| c != 0), "{status}: {log}");
+}

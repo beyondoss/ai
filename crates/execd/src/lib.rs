@@ -592,7 +592,7 @@ pub(crate) struct Ctx {
     /// Where kept jobs' output is held.
     pub spool: spool::JobsDir,
     /// Where everything started here is born (`Options::cgroup_parent`).
-    pub cgroups: fence::Base,
+    pub cgroups: Arc<fence::Base>,
     /// Wakes a job's follower when its log changes (`watch.rs`).
     pub hub: Arc<watch::Hub>,
     /// The kernel's socket tables, for every connection that watches its peer (`http::peer_lost`).
@@ -883,10 +883,12 @@ impl Handle {
         if stop == job_kernel::Stop::Term {
             jobs::release_stopped(ended, by).await;
         }
+        // A finished command's cgroup may still be queued: it would outlive the process.
+        let _ = tokio::time::timeout_at(jobs::at_least_once(by), fence::removed()).await;
         // Off the runtime: a disk that does not answer must not hold the caller past `by`. What is left is
         // removed by the next start.
         let ctx = self.ctx.clone();
-        let cleaned = proc::off_runtime(move || ctx.spool.clean());
+        let cleaned = proc::off_runtime(proc::Spare::Wait, move || ctx.spool.clean());
         let _ = tokio::time::timeout_at(jobs::at_least_once(by), cleaned).await;
         self.reaper.cancel();
         killed
@@ -916,6 +918,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     }
     // Before any command can be spawned: see `proc::release_signals`.
     proc::release_signals();
+    proc::start_spares()?;
     let spool = spool::JobsDir::open(opts.jobs_dir.as_deref(), opts.state_dir.as_deref())?;
     // Fail closed: no authentication is only for a listener that only this host can reach.
     if opts.bearer.is_none()
@@ -942,7 +945,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .map_or_else(ledger::Ledger::disabled, ledger::Ledger::at);
     let ledger_on = ledger.enabled();
     // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
-    let cgroups = fence::Base::open(opts.cgroup_parent.as_deref())?;
+    let cgroups = Arc::new(fence::Base::open(opts.cgroup_parent.as_deref())?);
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
     let jobs = jobs::Jobs::new(activity.clone(), ledger)
         .bounded(opts.running_bytes, opts.job_output_retention as u64);

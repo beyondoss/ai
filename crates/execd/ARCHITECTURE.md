@@ -1834,10 +1834,15 @@ each and a job's `trap` running on each.
   a job adopted after a restart whose cgroup is gone reports `false` from then on and falls back to the scan.
   Where the kernel refuses the write to `cgroup.kill`, `Fence::kill` sends `SIGKILL` to each member in `cgroup.procs`
   instead: a cgroup nobody names has no other way to be emptied.
-  **Removal never waits on the caller's thread** (`Fence::kill_and_remove`): one `rmdir` is tried at once, and a cgroup
-  that is still busy (a dying member) is retried for about a second on a thread of its own. This matters because a
-  one-shot's lease is dropped on the runtime's only thread. A give-up is logged with the job's mark, and the next
-  start's orphan sweep finds the cgroup (with a ledger). A stop of execd waits for the removals in flight.
+  **No cgroup call that takes the kernel's lock is made on a thread that serves.** A cgroup is made, killed and removed
+  on one thread kept for it from the server's start (`execd-cgroup`, `proc::Spare::Cgroup`), in the order asked
+  (`Base::create_aside`, `fence::release`): a start waits for its `mkdir` there, a job's end for its removal, and a
+  one-shot's lease, dropped on a serving thread, only queues one. A removal tries one `rmdir` at once, and a cgroup that
+  is still busy (a dying member) is retried for about a second on a thread of its own, so the cgroup thread is not held
+  by it. A give-up is logged with the job's mark, and the next start's orphan sweep finds the cgroup (with a ledger). A
+  stop of execd waits, up to its deadline, for the removals queued or in flight. A kill that stops a command (a signal, a
+  stream cut off) is not queued behind them: it has a thread of its own (`proc::off_runtime`), and the group hears the
+  signal before that (`proc::signal_jobs`), by `kill(2)`, which waits on nothing.
   **A spool that cannot be removed** is logged with its mark and stays under it, where the next start's sweep
   (`Spool::retain`) tries again (`tests/cleanup.rs`).
 - **The named parent.** With `EXECD_CGROUP_PARENT` everything execd starts for a caller is born under that cgroup and none of
@@ -1986,9 +1991,25 @@ for a signal in one-shot, a late background write possibly lost in one-shot) are
 - **No descriptors, no processes.** A command that cannot be spawned is an ordinary result on one-shot (`exit_code` 126 with the
   reason) and streaming (a `stderr` frame, then 126); a job that cannot start is `500` and leaves no job behind. `/livez` and the jobs
   already running are unaffected, and everything works again, with no descriptor leaked, once the limit clears. With no descriptor
-  left to accept with, the accept loop frees its spare descriptor and answers each waiting connection `503` rather than leaving it in the kernel's queue with no answer (`a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`); the soft limit is raised to the hard limit at start (`the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`). The `/proc` scans that run off the runtime
-  (`proc::off_runtime`) fall back to running in place when no thread can be created, since `tokio::task::spawn_blocking` panics there.
-  Ledger writes do not: they have a thread of their own from the start.
+  left to accept with, the accept loop frees its spare descriptor and answers each waiting connection `503` rather than leaving it in the kernel's queue with no answer (`a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`); the soft limit is raised to the hard limit at start (`the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`).
+- **Nothing blocking runs on a thread that serves, a thread to be had or not.** What blocks (a `/proc` scan, a disk, a
+  keeper's answer) runs on a thread of its own (`proc::off_runtime`; not `tokio::task::spawn_blocking`, which panics
+  where none can be made). Where none can, it waits its turn on a thread started with the server (`serve` fails if it
+  cannot be): `execd-kernel` for what waits on the kernel alone (signals, scans; not the cgroup thread above, so a held
+  removal keeps no stop from its signals) and `execd-wait` for what may wait on a disk or another process (the keeper's answers and launch, a terminal's
+  keeper, a removed job's output, the jobs directory at a stop, a spawn). Work there is run in order, so one that hangs
+  holds the others on its thread, and only those:
+  - no work on any of the three waits for work on another, so they cannot deadlock;
+  - a caller with a time limit keeps it by its own timeout (`SYNC_WAIT`, a terminal's 10 s, a stop's deadline), and
+    `execd-wait` does not begin work whose caller has left;
+  - a stop's signal reaches the job's group before anything is queued.
+    Ledger writes have a thread of their own. `tests/faults.rs` (`..._when_no_thread_can_be_made`), `tests/job_fence.rs`
+    (`a_held_cgroup_call_holds_no_request`, `a_stop_reaches_its_group_while_a_removal_hangs_and_no_thread_can_be_made`,
+    `a_held_cgroup_kill_in_a_signal_does_not_hold_the_reaper`).
+    **Still on a serving thread**: a job start's spool (`Spool::create`, its directories and room), reads of `cgroup.procs`
+    and `cgroup.events`, `log.list` on the follow path, a restart's recovery (before anything is served), and the making
+    of threads themselves. The reaper takes `REAPING` exclusively on a serving thread; a signal holds it shared across a
+    `/proc` scan, never across `cgroup.kill`.
 
 ### Descriptor exhaustion, the cap on requests in flight, and job output off the runtime
 

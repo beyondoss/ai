@@ -1191,7 +1191,12 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
     let said = locked(cell).said;
     // `None`: it could not be looked for. (A panicked thread answers that too.)
     let verdict = match (said, spool) {
-        (None, Some(dir)) => proc::off_runtime(move || crate::pipes::verdict_left(&dir).ok()).await,
+        (None, Some(dir)) => {
+            proc::off_runtime(proc::Spare::Wait, move || {
+                crate::pipes::verdict_left(&dir).ok()
+            })
+            .await
+        }
         (said, _) => Some(said),
     };
     let mut look = match &follower {
@@ -1256,7 +1261,7 @@ fn delete(out: &Mutex<Output>) {
 }
 
 /// Run `f`, which may block on an output's lock, on a thread of its own. `None`: no thread could be made, and
-/// `f` did **not** run. It must not run on the runtime as [`proc::off_runtime`]'s does: a released lock is handed
+/// `f` did **not** run. It must not run on the runtime: a released lock is handed
 /// to its next waiter, and a reader on the runtime lets go only once the runtime runs it, so the runtime blocking
 /// on that lock would never wake. The caller's way out awaits the lock and then works with it held.
 /// `Some(None)`: `f` panicked.
@@ -1277,8 +1282,8 @@ pub(crate) async fn try_thread<T: Send + 'static>(
     Some(rx.await.ok())
 }
 
-/// [`delete`] each output, off the runtime; where no thread can be made, here, each lock awaited (a process at its
-/// limit still removes its jobs). `false`: the deletion panicked.
+/// [`delete`] each output, off the runtime; where no thread can be made, each lock awaited here and each spool removed
+/// on a spare (a process at its limit still removes its jobs). `false`: the deletion panicked.
 pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
     let theirs = outputs.clone();
     match try_thread(move || theirs.iter().for_each(|out| delete(out))).await {
@@ -1290,9 +1295,17 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
                     locked(&o.warm).remove();
                     (o.spool.take(), o.files.clone())
                 };
-                let _files = files.lock_owned().await;
+                let files = files.lock_owned().await;
                 if let Some(spool) = spool {
-                    spool.remove();
+                    let removed = proc::off_runtime(proc::Spare::Wait, move || {
+                        let _files = files;
+                        spool.remove();
+                        true
+                    })
+                    .await;
+                    if !removed {
+                        return false;
+                    }
                 }
             }
             true

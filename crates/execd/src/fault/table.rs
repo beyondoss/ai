@@ -141,6 +141,8 @@ points! {
     ProcSpawn "proc.spawn" EFFECT Blocking "proc.rs: a command or job";
     ProcSpawnOneshot "proc.spawn_oneshot" EFFECT Blocking "proc.rs: a one-shot into its cgroup";
     ProcThread "proc.thread" EFFECT Blocking "proc.rs: a blocking scan's thread";
+    SpareThread "spare.thread" EFFECT Blocking "proc.rs: a thread kept for when none can be made";
+    ProcSignal "proc.signal" STEP Blocking "proc.rs: a signal is about to find what has left the group";
     RunasSpawn "runas.spawn" EFFECT Blocking "runas.rs: the check of the switch";
     RunasExec "runas.exec" EFFECT Blocking "runas.rs: the helper becomes the command";
     KeeperSpawn "keeper.spawn" EFFECT Blocking "pipes.rs: the output keeper's process";

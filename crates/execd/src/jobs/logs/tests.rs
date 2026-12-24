@@ -24,7 +24,7 @@ fn ctx() -> Arc<Ctx> {
         scrub: Vec::new(),
         jobs: Jobs::new(activity.clone(), Ledger::disabled()),
         spool: crate::spool::JobsDir::open(None, None).unwrap(),
-        cgroups: crate::fence::Base::open(None).unwrap(),
+        cgroups: Arc::new(crate::fence::Base::open(None).unwrap()),
         hub: crate::watch::Hub::new().unwrap(),
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),
