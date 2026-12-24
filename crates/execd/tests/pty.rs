@@ -631,7 +631,8 @@ async fn the_shell_holds_no_descriptor_of_execd_or_the_keeper() {
         .collect();
     let (e, _jobs) = start_execd(&[]);
     let a = SocketAddr::V4(e.addr);
-    term(a, "f", "echo pid=$$; exec sleep 300", 80, 24).await;
+    // Read by the shell itself: a program it execs has its libraries open while its loader runs.
+    term(a, "f", "echo pid=$$; read x", 80, 24).await;
     let text = read_until(a, "f", "pid=").await;
     let shell: u32 = text
         .split("pid=")
