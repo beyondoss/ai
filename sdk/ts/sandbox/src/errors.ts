@@ -83,6 +83,7 @@ export interface WireFields {
   code: string | undefined;
   hint: string | undefined;
   retryAfterS: number;
+  body: string;
 }
 
 /** The error this one was made from (`cause`), whose fields it keeps. */
@@ -115,7 +116,7 @@ export function withAnswer<E extends SandboxError>(
     if ("hint" in holder && typeof holder.hint === "string") hint = holder.hint;
   }
   if (code === undefined && status === 401) code = "unauthorized";
-  error.wire = { status, code, hint, retryAfterS };
+  error.wire = { status, code, hint, retryAfterS, body };
   return error;
 }
 

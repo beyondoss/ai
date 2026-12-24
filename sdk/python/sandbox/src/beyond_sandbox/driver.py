@@ -710,6 +710,8 @@ def _describe(root: str) -> list[dict[str, Any]]:
 
 def _transfer(t: Any, entries: list[dict[str, Any]] | None) -> Result:
     out: Result = {"files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes}
+    out["skipped_links"] = [{"path": s.path, "target": s.target} for s in t.skipped_links]
+    out["skipped_link_count"] = t.skipped_link_count
     if entries is not None:
         out["entries"] = entries
     return out

@@ -36,7 +36,7 @@ export {
 } from "./transport.js";
 
 export { download, extract, upload } from "./bulk.js";
-export type { Transfer } from "./bulk.js";
+export type { SkippedLink, Transfer } from "./bulk.js";
 
 export { Files } from "./files.js";
 export type {

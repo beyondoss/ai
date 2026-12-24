@@ -35,6 +35,7 @@ import {
   BulkReject,
   forceRemove,
   materialize,
+  transferJson,
   withSandboxDir,
 } from "./driver-bulk.js";
 import * as fileOps from "./driver-files.js";
@@ -517,7 +518,7 @@ export class Driver {
             ? src
             : strings(req, "sources").map((n) => join(src, n));
           return {
-            ...await fileOps.upload(sb, sources, dest),
+            ...transferJson(await fileOps.upload(sb, sources, dest)),
           };
         } finally {
           forceRemove(tmp);

@@ -210,6 +210,28 @@ describe("HttpTransport.run", () => {
       });
   });
 
+  it("words an error with execd's own message, and quotes any other body", async () => {
+    for (
+      const [body, words] of [
+        [
+          JSON.stringify({
+            error: { code: "spawn_failed", message: "nope: command not found" },
+          }),
+          "returned 400: nope: command not found",
+        ],
+        ["{\"message\":\"no\"}", "returned 400: {\"message\":\"no\"}"],
+        ["<html>", "returned 400: <html>"],
+      ] as const
+    ) {
+      const f = await endpoint((_, res) => {
+        res.writeHead(400);
+        res.end(body);
+      });
+      await expect(new HttpTransport({ url: f.url }).run("x", [])).rejects
+        .toMatchObject({ detail: expect.stringContaining(words) });
+    }
+  });
+
   it("answers protocol for a 200 that is not the envelope", async () => {
     for (
       const body of [

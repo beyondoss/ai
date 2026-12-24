@@ -121,6 +121,8 @@ An upload overwrites what has the same name, keeps the rest, and is all or nothi
 
 The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A name that is not UTF-8 is written by its bytes (a system that refuses such a name says which one). A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
 
+A symbolic or hard link whose target is absolute or leads out of `localDir` (a virtualenv's `.venv/bin/python -> /usr/bin/python3`) is not made. The download goes on and succeeds, and says what it left out: `skippedLinks` (`{ path, target }`, the first 1,000) and `skippedLinkCount` (all of them). `links` does not count them, what already stands in such a link's place is left as it is, and a hard link to a skipped link is skipped too. A `..` counts as staying inside only when it leaves a folder that is already there as a folder, so a link that reaches out of one that arrives later in the archive is skipped as well.
+
 ### Jobs
 
 A job is a command the sandbox keeps: it runs until it exits or is killed, whatever happens to your process or your

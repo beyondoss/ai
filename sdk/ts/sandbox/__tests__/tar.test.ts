@@ -81,6 +81,12 @@ const file = (
   mode = 0o644,
 ): M => [name, "0", data, "", mode];
 
+const dir = (name: string): M => [name, "5", "", "", 0o755];
+const link = (
+  name: string,
+  target: string,
+): M => [name, "2", "", target, 0o777];
+
 function entries(): {
   sink: TarSink;
   seen: Array<{ e: TarEntry; data: Buffer }>;
@@ -274,6 +280,56 @@ describe("extraction rules", () => {
     expect(err?.detail).toMatch(why);
   };
 
+  it("skips and reports a link that leads out", () => {
+    const skips = (members: Parameters<typeof rawTar>[0], want: object[]) => {
+      const { err, res, local } = run(rawTar(members));
+      expect(err).toBeUndefined();
+      expect(res?.skippedLinks).toEqual(want);
+      expect(res?.skippedLinkCount).toBe(want.length);
+      for (const { path } of want as Array<{ path: string }>) {
+        expect(() => lstatSync(join(local, path))).toThrow(/ENOENT/);
+      }
+    };
+    skips([link("l", "/etc/passwd")], [{ path: "l", target: "/etc/passwd" }]);
+    skips([dir("d/"), link("d/l", "../../x")], [{
+      path: "d/l",
+      target: "../../x",
+    }]);
+    // `a` is the folder itself, so `a/..` is outside it though it reads as inside.
+    skips([link("a", "."), link("b", "a/..")], [{ path: "b", target: "a/.." }]);
+    // Not there yet, so it could still become a link.
+    skips([link("b", "later/..")], [{ path: "b", target: "later/.." }]);
+    skips([link("s", "/etc"), ["h", "1", "", "s", 0o644]], [
+      { path: "s", target: "/etc" },
+      { path: "h", target: "s" },
+    ]);
+  });
+
+  it("lists a bounded number of skipped links and counts them all", () => {
+    const { err, res } = run(rawTar(
+      Array.from({ length: 1001 }, (_, i) => link(`l${i}`, "/x")),
+    ));
+    expect(err).toBeUndefined();
+    expect(res?.skippedLinks).toHaveLength(1000);
+    expect(res?.skippedLinkCount).toBe(1001);
+    expect(res?.links).toBe(0);
+  });
+
+  it("keeps a link that stays inside", () => {
+    const { err, local } = run(rawTar([
+      dir("d/"),
+      dir("d/e/"),
+      file("d/f"),
+      link("d/e/up", "../f"),
+      link("d/top", ".."),
+      link("d/through", "e/../f"),
+      link("dangling", "d/none"),
+    ]));
+    expect(err).toBeUndefined();
+    expect(readlinkSync(join(local, "d/e/up"))).toBe("../f");
+    expect(readlinkSync(join(local, "d/through"))).toBe("e/../f");
+  });
+
   it("refuses .. and absolute names", () => {
     refused(rawTar([file("../escape.txt")]), /\.\./);
     refused(rawTar([file("a/b/../../../escape.txt")]), /\.\./);
@@ -309,7 +365,7 @@ describe("extraction rules", () => {
 
   it("never writes through a link", () => {
     refused(
-      rawTar([["up", "2", "", "..", 0o777], file("up/escape.txt")]),
+      rawTar([link("up", "."), file("up/escape.txt")]),
       /not a directory/,
     );
     refused(
@@ -330,17 +386,7 @@ describe("extraction rules", () => {
     expect(readFileSync(join(r2.local, "link"), "utf8")).toBe("now a file");
   });
 
-  it("creates symlinks as given and hard links only to files it wrote", () => {
-    const r = run(
-      rawTar([["abs", "2", "", "/etc/passwd", 0o777], [
-        "up",
-        "2",
-        "",
-        "../../..",
-        0o777,
-      ]]),
-    );
-    expect(readlinkSync(join(r.local, "abs"))).toBe("/etc/passwd");
+  it("makes hard links only to files it wrote", () => {
     const h = run(
       rawTar([file("a", "data"), ["b", "1", "", "a", 0o644], [
         "./c",
@@ -351,14 +397,9 @@ describe("extraction rules", () => {
       ]]),
     );
     expect(readFileSync(join(h.local, "c"), "utf8")).toBe("data");
-    refused(
-      rawTar([["h", "1", "", "../../../etc/passwd", 0o644]]),
-      /link target/,
-    );
-    refused(rawTar([["h", "1", "", "/etc/passwd", 0o644]]), /absolute/);
     refused(rawTar([["h", "1", "", "never", 0o644]]), /already wrote/);
     refused(
-      rawTar([["s", "2", "", "/etc/passwd", 0o777], [
+      rawTar([file("a"), link("s", "a"), [
         "h",
         "1",
         "",

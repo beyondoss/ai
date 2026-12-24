@@ -31,6 +31,7 @@ import type {
   JobSpec,
 } from "./transport.js";
 import { DEFAULT_KILL_GRACE_MS } from "./transport.js";
+import { said } from "./v1.js";
 
 /**
  * A held job, followed by the client kernel (`crates/job-client`, proven in Verus, run as WASM).
@@ -89,23 +90,23 @@ function faultClass(
   detail: string,
   id: string,
 ): SandboxError {
-  const said = detail === "" ? `status ${status}` : detail;
+  const words = detail === "" ? `status ${status}` : said(detail);
   switch (fault) {
     case "job_gone":
-      return new JobGoneError(`job ${id}: ${said}`, id);
+      return new JobGoneError(`job ${id}: ${words}`, id);
     case "job_exists":
       // A `409` on a start: the sentence says which conflict it is.
-      if (said.includes("key_conflict")) {
-        return new KeyConflictError(`job ${id}: ${said}`, id);
+      if (detail.includes("key_conflict")) {
+        return new KeyConflictError(`job ${id}: ${words}`, id);
       }
-      return said.includes("a running job has the name")
-          || said.includes("retain_bytes:")
-        ? new ConflictError(`job ${id}: ${said}`)
-        : new JobExistsError(`job ${id} exists: ${said}`, id);
+      return detail.includes("a running job has the name")
+          || detail.includes("retain_bytes:")
+        ? new ConflictError(`job ${id}: ${words}`)
+        : new JobExistsError(`job ${id} exists: ${words}`, id);
     case "disk_full":
-      return new DiskFullError(said);
+      return new DiskFullError(words);
     case "no_pty":
-      return new EndpointError(said, status);
+      return new EndpointError(words, status);
     case "deadline":
       return new TimeoutError(`job ${id}: the deadline passed`);
     case "not_offered":
@@ -114,22 +115,22 @@ function faultClass(
       );
     case "protocol":
       return status === 0
-        ? new ProtocolError(said)
-        : new EndpointError(said, status);
+        ? new ProtocolError(words)
+        : new EndpointError(words, status);
     case "auth":
-      return new AuthError(said);
+      return new AuthError(words);
     case "transport":
-      return new ConnectError(`job ${id}: ${said}`);
+      return new ConnectError(`job ${id}: ${words}`);
     case "sandbox_gone":
       return new SandboxGoneError(
         `job ${id}: the sandbox no longer exists${
-          detail === "" ? "" : ` (${detail})`
+          detail === "" ? "" : ` (${said(detail)})`
         }`,
       );
     case "session_ended":
       return new SessionEndedError(
         `job ${id}: the session has ended${
-          detail === "" ? "" : ` (${detail})`
+          detail === "" ? "" : ` (${said(detail)})`
         }`,
       );
   }

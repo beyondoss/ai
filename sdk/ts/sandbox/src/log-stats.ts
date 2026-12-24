@@ -9,7 +9,7 @@ import { NotOfferedError, ProtocolError } from "./errors.js";
 import { bodyOf, Busy, filtersOf, isSearchBusy, refused } from "./logs.js";
 import type { LogsOptions } from "./logs.js";
 import type { Transport } from "./transport.js";
-import { isObject, type Operations, type Schemas } from "./v1.js";
+import { isObject, type Operations, said, type Schemas } from "./v1.js";
 import type { Unchecked } from "./v1.js";
 
 export interface LogFieldsOptions extends
@@ -210,7 +210,7 @@ async function ask(
     if (isSearchBusy(opened.status, answer)) {
       await busy.wait({
         retryAfterS: opened.retryAfterS,
-        why: text(answer),
+        why: said(text(answer)),
       });
       continue;
     }

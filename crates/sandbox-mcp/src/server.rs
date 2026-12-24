@@ -556,7 +556,13 @@ fn is_missing_parent(detail: &str) -> bool {
 }
 
 fn transfer(t: beyond_sandbox::Transfer) -> Value {
-    json!({ "files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes })
+    let skipped: Vec<Value> = t
+        .skipped_links
+        .iter()
+        .map(|l| json!({ "path": l.path, "target": l.target }))
+        .collect();
+    json!({ "files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes,
+        "skipped_links": skipped, "skipped_link_count": t.skipped_link_count })
 }
 
 /// A job name has an id's grammar (1 to 64 characters of `[0-9a-z_-]`).
@@ -950,7 +956,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "download",
-        description = "Copy a sandbox directory (its contents) or file into a directory of the server's machine (a path under its local root), as a tar stream. Links are copied as links and never followed, and nothing is written outside the target. Returns files, dirs, links and bytes.",
+        description = "Copy a sandbox directory (its contents) or file into a directory of the server's machine (a path under its local root), as a tar stream. Links are copied as links and never followed, and nothing is written outside the target. A link whose target is absolute or leads out of the directory is not made: it is listed in skipped_links (the first 1000) and counted in skipped_link_count. Returns files, dirs, links, bytes and those two.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

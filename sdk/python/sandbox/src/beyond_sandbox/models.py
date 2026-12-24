@@ -303,14 +303,27 @@ class Attached:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedLink:
+    """A link a download did not make: its target is absolute or leads out of the folder."""
+
+    path: str  #: where it would have been, relative to the folder
+    target: str  #: what it points at, as the archive says it
+
+
+@dataclass(frozen=True, slots=True)
 class Transfer:
     """What a bulk copy moved: members that are regular files, directories (not the root), links,
-    and the bytes of file content."""
+    and the bytes of file content.
+
+    A download also says which links it left out: ``skipped_links`` lists the first 1,000 and
+    ``skipped_link_count`` counts them all. ``links`` does not count them."""
 
     files: int = 0
     dirs: int = 0
     links: int = 0
     bytes: int = 0
+    skipped_links: tuple[SkippedLink, ...] = ()
+    skipped_link_count: int = 0
 
 
 # ---- the job handle ---------------------------------------------------------------------------------------

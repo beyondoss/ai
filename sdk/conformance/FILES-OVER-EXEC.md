@@ -740,13 +740,18 @@ directory with its whole tree). `remote_dir` and `remote_path` are absolute
 (`invalid_request` otherwise; so is `/` as `remote_dir`); `local_dir` is where
 the client's own process runs, and is created (with its parents) when missing.
 The result counts what was written: members that are regular files, directories
-(not the root), symbolic or hard links, and the bytes of file content.
+(not the root), symbolic or hard links, and the bytes of file content. A
+download also answers with `skipped_links` (`{ path, target }` for each of the
+first 1,000 links it left out, rule 4; empty when none) and
+`skipped_link_count` (all of them); `links` does not count those. TypeScript
+spells them `skippedLinks` and `skippedLinkCount`.
 
 A tree is copied as it is: regular files, directories and symbolic links, with
 the **permission bits** (`0o777` mask: set-id and sticky bits are not carried)
 and the **mtime** of files (directories too on download; on upload the
 sandbox's `tar` decides, and busybox does not restore a directory's). A symbolic link is a link, stored
-by its target text and never followed on either side. Ownership is not
+by its target text and never followed on either side (a download leaves out one
+that leads out, rule 4). Ownership is not
 carried: files belong to whoever extracts them. A hard link is two files on
 upload and is recreated as a hard link on download. A FIFO, socket or device is
 `invalid_request` on upload (naming the path) and `io` on download
@@ -803,10 +808,20 @@ leaving what was already written. `WHY` is one of `it is absolute`,
    are applied at the end, deepest first, so a `0o555` directory can still be
    filled. A file gets its mode (set-id and sticky bits masked off) and mtime
    when it is complete.
-4. A symlink member is created with the target text unchanged; the target is
-   never resolved. A hard link member is created only for a target that, read
-   the way rule 1 reads a name, names a regular file this archive already
-   wrote; anything else is refused.
+4. A symbolic or hard link whose target is **absolute or leads out of
+   `local_dir`** is not made: it is reported in `skipped_links` and the
+   download goes on. A symlink's target is read from where the link stands, a
+   hard link's from the root. A `..` stays inside only when it leaves a
+   directory that is there as itself (an `lstat`) below `local_dir`: one past
+   the root, or out of a link, a file or a name not there yet, leads out (a link
+   that reaches out of a directory arriving later in the archive is skipped
+   too). Whatever stands where a skipped link would be is left as it is; a later
+   member below that name gets a real directory. Otherwise a symlink member is
+   created with the target text unchanged and never resolved, and a hard link
+   member is created only for a target that, read the way rule 1 reads a name,
+   names a regular file this archive already wrote. A hard link to a skipped
+   link is skipped too (a client remembers 10,000 skipped names; past that, a
+   hard link to anything not written is skipped). Any other hard link is refused.
 5. Any member type other than file (`0`, `\0`, `7`), directory, symlink,
    hard link and the meta types is `io` (`unsupported member type`).
 

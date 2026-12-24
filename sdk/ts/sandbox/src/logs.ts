@@ -27,7 +27,7 @@ import {
 import { Kernel } from "./kernel/kernel.js";
 import { duration, pause } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
-import { isObject, type Schemas } from "./v1.js";
+import { isObject, said, type Schemas } from "./v1.js";
 import type { Unchecked } from "./v1.js";
 
 /** A line of output. */
@@ -283,7 +283,10 @@ export class Logs implements AsyncIterable<LogEntry> {
         if (opened.status >= 300) {
           const body = await bodyOf(opened);
           if (isSearchBusy(opened.status, body)) {
-            turnLost = { retryAfterS: opened.retryAfterS, why: text(body) };
+            turnLost = {
+              retryAfterS: opened.retryAfterS,
+              why: said(text(body)),
+            };
           } else {
             const retry = k.classify("other", opened.status).t === "retry";
             if (!connected || !retry) {
@@ -513,7 +516,7 @@ async function fetchPage(
       if (isSearchBusy(opened.status, body)) {
         await busy.wait({
           retryAfterS: opened.retryAfterS,
-          why: text(body),
+          why: said(text(body)),
         });
         continue;
       }

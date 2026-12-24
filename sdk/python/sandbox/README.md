@@ -359,7 +359,7 @@ from a path.
 
 `upload` and `download` move a directory between this machine and the sandbox as a tar stream over
 plain exec, so the sandbox needs only `sh` and a `tar` (GNU or busybox), and this machine none.
-Modes, mtimes and symlinks survive; a link is stored, never followed.
+Modes, mtimes and symlinks survive; a link is copied as a link, never followed.
 
 ```python
 sb.upload("./project", "/work/project")            # a directory's contents, or a list of paths
@@ -370,15 +370,18 @@ sb.download("/work/project", "./out")              # a directory's contents, or 
   and extracted by one last command. Memory held is about two chunks, however big the tree.
 - **Downloads stream**: stdout frames are spooled to an unnamed temporary file as they arrive and read
   back with the standard library's `tarfile` (no dependency), so size is not capped by the one-shot
-  response limit and memory stays flat. The extractor applies the rules of the spec itself rather than
-  `tarfile`'s `filter="data"`, which refuses symlinks whose target leaves the destination (allowed here:
-  a link is never followed); no minimum Python above 3.10 is needed.
+  response limit and memory stays flat.
 - **The sandbox is not trusted.** A member with `..`, an absolute name, or a path below a symlink is
   refused (`protocol`, `unsafe archive member NAME: ...`); nothing is written through a link.
+- **A link that leads out is skipped.** A symbolic or hard link whose target is absolute or leads out
+  of the destination (a virtualenv's `.venv/bin/python -> /usr/bin/python3`) is not made. The download
+  succeeds and reports it in `skipped_links` (path and target, the first 1,000; `skipped_link_count`
+  counts all). `tarfile`'s `filter="data"` is not used: it fails the whole extraction on such a link,
+  it accepts a `..` through a folder that is not there yet, and Python 3.10 may not have it.
 - **Failures are reported**: a destination that is a file is `not_a_directory`, a read-only or full
   filesystem is `io` naming it, a directory this call created is removed on failure.
 
-Both return a `Transfer(files, dirs, links, bytes)`; `AsyncSandbox` has the same two methods.
+Both return a `Transfer(files, dirs, links, bytes, skipped_links, skipped_link_count)`; `AsyncSandbox` has the same two methods.
 
 ## Behaviour worth knowing
 

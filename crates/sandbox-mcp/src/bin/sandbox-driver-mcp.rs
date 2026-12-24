@@ -165,7 +165,8 @@ fn strings(req: &Value, key: &str) -> Result<Vec<String>, Value> {
 }
 
 fn counts(r: &Value) -> Value {
-    json!({"files": r["files"], "dirs": r["dirs"], "links": r["links"], "bytes": r["bytes"]})
+    json!({"files": r["files"], "dirs": r["dirs"], "links": r["links"], "bytes": r["bytes"],
+        "skipped_links": r["skipped_links"], "skipped_link_count": r["skipped_link_count"]})
 }
 
 fn bytes_arg(req: &Value, key: &str) -> Result<Vec<u8>, Value> {
