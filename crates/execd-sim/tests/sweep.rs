@@ -131,6 +131,47 @@ fn a_terminals_command_has_ended_before_what_follows_a_fault_in_its_output() {
     );
 }
 
+/// A command writing past its share into a disk that stays broken cannot end: execd is ended while
+/// the disk still refuses, once it has, and no step waits for the command.
+#[test]
+fn what_follows_a_refused_overflow_does_not_wait_for_the_command() {
+    for then in Then::ALL.map(Some).into_iter().chain([None]) {
+        let p = plan(&Combo {
+            op: OpKind::StartOverflow,
+            strike: Strike::At {
+                point: "log.append".into(),
+                fault: PointFault::FailStays,
+            },
+            then,
+        });
+        p.check().unwrap();
+        let call = p
+            .steps
+            .iter()
+            .find(|s| matches!(s.act, Act::Call { client: 1, .. }))
+            .unwrap()
+            .id;
+        assert!(
+            !p.steps.iter().any(|s| s.act == Act::Finish { step: call }),
+            "{p:#?}"
+        );
+        let kill = p
+            .steps
+            .iter()
+            .find(|s| matches!(s.act, Act::Fault(Fault::KillExecd | Fault::PowerLoss)));
+        assert_eq!(kill.is_some(), then.is_some());
+        if let Some(kill) = kill {
+            assert!(
+                kill.after.contains(&After::Struck {
+                    point: "log.append".into(),
+                    step: call,
+                }),
+                "{p:#?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_was_not_run_is_named() {
     let (table, reach) = universe();
