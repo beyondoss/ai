@@ -105,8 +105,8 @@ struct Index<'h> {
     left: BTreeMap<u32, usize>,
     /// Where the power was lost.
     losses: Vec<usize>,
-    /// The first fault of any kind.
-    faulted: Option<usize>,
+    /// Every fault and injected failure, in order.
+    faults: Vec<usize>,
     /// execd was ended or started again, and nothing else went wrong: no job's status is lost to that.
     restarted_only: bool,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
@@ -134,7 +134,7 @@ impl<'h> Index<'h> {
         let mut ids: BTreeMap<u32, usize> = BTreeMap::new();
         let mut left = BTreeMap::new();
         let (mut seen, mut settled) = (Vec::new(), None);
-        let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
+        let (mut points, mut losses, mut faults) = (Vec::new(), Vec::new(), Vec::new());
         let mut files = BTreeMap::new();
         let mut deaths = Vec::new();
         let mut killed = Vec::new();
@@ -183,7 +183,7 @@ impl<'h> Index<'h> {
                 Event::Settled => settled = Some(at),
                 Event::Point { name, id } => points.push((at, name.as_str(), *id)),
                 Event::Injected { fault, .. } => {
-                    faulted.get_or_insert(at);
+                    faults.push(at);
                     otherwise = true;
                     if *fault == PointFault::Die {
                         deaths.push(at);
@@ -191,7 +191,7 @@ impl<'h> Index<'h> {
                     }
                 }
                 Event::Fault(fault) => {
-                    faulted.get_or_insert(at);
+                    faults.push(at);
                     let restart = matches!(fault, Fault::KillExecd | Fault::RestartExecd);
                     restarted |= restart;
                     otherwise |= !restart;
@@ -224,7 +224,7 @@ impl<'h> Index<'h> {
             points,
             left,
             losses,
-            faulted,
+            faults,
             restarted_only: restarted && !otherwise,
             deaths,
             killed,
@@ -533,6 +533,11 @@ impl<'h> Index<'h> {
         self.calls.iter().find_map(|c| {
             matches!(c.op, Op::Start { run: r, .. } if r == run).then_some((c.sent, c.scope))
         })
+    }
+
+    /// The first fault of any kind.
+    fn faulted(&self) -> Option<usize> {
+        self.faults.first().copied()
     }
 
     /// Every run something was started or seen for.
@@ -1722,7 +1727,7 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
         if let Some((at, Answer::Error { code, .. })) = c.answer
             && *code >= 500
             && !(*code == 503 && ix.intake_may_be_shut(c, at))
-            && (ix.faulted.is_none_or(|f| f > at) || ix.settled.is_some_and(|s| at > s))
+            && (ix.faulted().is_none_or(|f| f > at) || ix.settled.is_some_and(|s| at > s))
         {
             v.accuse(
                 Promise::P7,
@@ -1906,7 +1911,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         // the job since with it.
         let unsaved = ix.calls.iter().any(|c| {
             matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
-        }) && ix.faulted.is_some();
+        }) && ix.faulted().is_some();
         // An accepted job stays listed until a removal, with its own status or the one that says it is lost.
         if let Some((at, claim)) = accepted
             && !ix.removal_asked(run)
@@ -1948,7 +1953,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
             let lost = c.answer.is_some_and(|a| {
                 !ix.kept_through_loss(a.0, false)
-                    || (*a.1 == Answer::Unsaved && ix.faulted.is_some())
+                    || (*a.1 == Answer::Unsaved && ix.faulted().is_some())
             });
             // A loss that is said is not a silent one: the caller asks again.
             let said = ix.calls.iter().any(|l| {
@@ -2095,7 +2100,7 @@ fn p11_input(ix: &Index<'_>, v: &mut Verdict) {
 /// lands.
 fn p11_signals(ix: &Index<'_>, v: &mut Verdict) {
     for (at, w) in &ix.seen {
-        let calm = ix.faulted.is_none_or(|f| f > *at);
+        let calm = ix.faulted().is_none_or(|f| f > *at);
         match w {
             Witness::Caught { run, signal } if calm && !ix.signal_sent(run, signal) => {
                 v.accuse(
@@ -2201,7 +2206,7 @@ fn p11_retire(ix: &Index<'_>, v: &mut Verdict) {
                 *at < idle && matches!(w, Witness::Exited { run: x, .. } if x == run)
             });
             // Nothing else may have ended it: no stop, signal or fault before the answer.
-            let ended = ix.faulted.is_some_and(|f| f < idle)
+            let ended = ix.faulted().is_some_and(|f| f < idle)
                 || ix.calls.iter().any(|c| {
                     c.sent < idle
                         && (ix.removes(c, run)
@@ -2227,7 +2232,7 @@ fn p11_retire(ix: &Index<'_>, v: &mut Verdict) {
             .find(|o| matches!(o.op, Op::Reopen) && o.sent > r.sent)
             .map(|o| o.sent)
             .into_iter()
-            .chain(ix.faulted.filter(|f| *f > r.sent))
+            .chain(ix.faults.iter().copied().find(|f| *f > r.sent))
             .chain(ix.settled)
             .min();
         for c in &ix.calls {
