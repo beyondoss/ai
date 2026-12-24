@@ -10,11 +10,14 @@ import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { Sandbox } from "../src/index.js";
 
 // A streamed write against a real execd over HTTP/2, where a `fetch` body that breaks arrives as a whole one. The
-// TLS end here forwards the client's frames to execd's h2c unchanged.
+// TLS end here forwards the client's bytes to execd unchanged. Before Node 26, `fetch` speaks only HTTP/1.1.
+const protocol = Number(process.versions.node.split(".")[0]) >= 26
+  ? "h2"
+  : "http/1.1";
 const execd = inject("execd");
 const d = execd ? describe : describe.skip;
 
-d("a streamed write over HTTP/2", () => {
+d(`a streamed write over ${protocol}`, () => {
   const negotiated = new Set<string | false | null>();
   let tls: Server;
   let url = "";
@@ -31,7 +34,7 @@ d("a streamed write over HTTP/2", () => {
     tls = createServer({
       key: readFileSync(key),
       cert: readFileSync(cert),
-      ALPNProtocols: ["h2"],
+      ALPNProtocols: ["h2", "http/1.1"],
     }, (client) => {
       negotiated.add(client.alpnProtocol);
       const server = connect(port, "127.0.0.1");
@@ -66,7 +69,7 @@ d("a streamed write over HTTP/2", () => {
         },
       }),
     );
-    expect(negotiated).toEqual(new Set(["h2"]));
+    expect(negotiated).toEqual(new Set([protocol]));
     expect((await sb.files.stat(f))?.size).toBe(2 * piece.length);
 
     await sb.files.write(f, "old");

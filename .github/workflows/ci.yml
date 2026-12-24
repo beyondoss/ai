@@ -931,12 +931,12 @@ jobs:
           path: target/differential
           if-no-files-found: ignore
           retention-days: 7
-  # The TypeScript SDK (sdk/ts) on Node 22 and 24 (readline splits lines on U+2028 from Node 24 on;
+  # The TypeScript SDK (sdk/ts) on Node 22, 24 and 26 (readline splits lines on U+2028 from Node 24 on;
   # the driver must not, driver-serve.ts) and the Python SDK (sdk/python/sandbox), on one runner.
   # Both run their loopback tests against a real execd built here. Each half runs whatever the others
   # did (`!cancelled()`), so one failure does not hide another's result.
   sdks:
-    name: sdk-ts (22, 24), sdk-python
+    name: sdk-ts (22, 24, 26), sdk-python
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -969,6 +969,13 @@ jobs:
         run: *ts
         env:
           NODE: "24"
+          EXECD_BIN: ${{ github.workspace }}/target/debug/execd
+      # Its `fetch` uses HTTP/2, which 22 and 24 do not.
+      - name: TypeScript, Node 26
+        if: ${{ !cancelled() }}
+        run: *ts
+        env:
+          NODE: "26"
           EXECD_BIN: ${{ github.workspace }}/target/debug/execd
       - name: the inlined WASM is what crates/job-client{,-ffi} build to
         if: ${{ !cancelled() }}
