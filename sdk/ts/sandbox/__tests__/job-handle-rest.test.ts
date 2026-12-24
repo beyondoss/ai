@@ -238,7 +238,10 @@ describe("the backend's own word that the sandbox is gone ends a handle", () => 
     closers.push(fake.close);
     const t = new HttpTransport({
       url: E2B,
-      fetch: (_url, init) => globalThis.fetch(fake.url, init),
+      fetch: (url, init) => {
+        const { pathname, search } = new URL(String(url));
+        return globalThis.fetch(new URL(pathname + search, fake.url), init);
+      },
     });
     return new Jobs(t, "s");
   }

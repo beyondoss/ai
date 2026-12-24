@@ -43,7 +43,7 @@ export async function markServer(script: Script) {
         at: process.hrtime.bigint(),
       });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ cols: job.cols, rows: job.rows }));
+      res.end(JSON.stringify({ pty: { cols: job.cols, rows: job.rows } }));
       return;
     }
     if (job.op === "start") {

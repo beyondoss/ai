@@ -470,7 +470,7 @@ export interface components {
              * @description Arguments.
              * @default []
              */
-            args: string[];
+            args?: string[];
             /** @description Working directory. Default: execd's root. */
             cwd?: string;
             /** @description Environment. At most 128 variables, 32768 bytes in all; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes, not starting `EXECD_`; values hold no NUL. */
@@ -485,7 +485,7 @@ export interface components {
              * @description `true` answers with NDJSON frames (`application/x-ndjson`) instead of one JSON document.
              * @default false
              */
-            stream: boolean;
+            stream?: boolean;
         };
         ExecResult: {
             /** @description The shell's code, or 128+S when signal S killed it. 124 on `timeout_ms`; 127 or 126 when it could not start (stderr says why). */
@@ -579,7 +579,7 @@ export interface components {
             /** @description The program to run. */
             command: string;
             /** @default [] */
-            args: string[];
+            args?: string[];
             cwd?: string;
             /** @description As in `ExecRequest`. */
             env?: {
@@ -591,20 +591,20 @@ export interface components {
              * @description Free text, echoed in the job row.
              * @default
              */
-            label: string;
+            label?: string;
             /** @description The bytes of output the job keeps, from 8 MiB (the default) to the ended jobs' budget. Accepted when it fits beside the running jobs at that moment, else `409 retain_over_budget` naming the most that would. It is not a reservation: if many programs run later the job can keep less, and what is dropped shows as a `gap`. */
             retain_bytes?: number;
             /**
              * @description Keep stdin open for `POST /v1/jobs/{id}/stdin`. Default: `/dev/null`. Ignored with `pty`.
              * @default false
              */
-            stdin_open: boolean;
+            stdin_open?: boolean;
             pty?: components["schemas"]["Pty"];
             /**
              * @description `true`: answer as an NDJSON stream whose first frame is the started object, and the job dies with the connection unless kept (`PATCH {"kept":true}`). `false`: the job is kept from the start.
              * @default false
              */
-            hold: boolean;
+            hold?: boolean;
         };
         JobStarted: {
             /** @description The job's process group id. */
@@ -725,7 +725,7 @@ export interface components {
              * @description SIGTERM, wait this long for the group to empty, then SIGKILL.
              * @default 300
              */
-            grace_ms: number;
+            grace_ms?: number;
             /** @description The incarnation the request means (the `mark` a start answered). Another incarnation's mark is `409 mark_mismatch`; nothing is changed or stopped. */
             mark?: string;
         };
@@ -816,7 +816,7 @@ export interface components {
                 /** @enum {string} */
                 op?: "start" | "attach" | "read" | "write" | "signal" | "resize" | "keep" | "seen" | "kill" | "wipe" | "remove" | "list";
                 /** @default  */
-                scope: string;
+                scope?: string;
                 id?: string;
                 ids?: string[];
                 hold?: boolean;

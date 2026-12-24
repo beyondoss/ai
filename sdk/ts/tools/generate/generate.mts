@@ -8,8 +8,10 @@ const root = resolve(import.meta.dirname, "../../../..");
 const spec = "crates/execd/src/rest/openapi.json";
 const out = join(root, "sdk/ts/sandbox/src/generated/execd.ts");
 
-// The parser takes a JSON string.
-const ast = await openapiTS(readFileSync(join(root, spec), "utf8"));
+// The parser takes a JSON string. `defaultNonNullable: false`: a member with a default is still optional in a request.
+const ast = await openapiTS(readFileSync(join(root, spec), "utf8"), {
+  defaultNonNullable: false,
+});
 const next =
   `// Generated from ${spec} by \`mise run generate:ts-types\`. Do not edit.\n\n${
     astToString(ast)

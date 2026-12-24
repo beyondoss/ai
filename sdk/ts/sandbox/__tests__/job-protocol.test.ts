@@ -14,7 +14,7 @@ import {
 import { decodeJobLine, HttpTransport } from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
 import { silenceMs } from "../src/transport.js";
-import { fakeEndpoint, json } from "./fake-endpoint.js";
+import { fakeEndpoint, json, refused } from "./fake-endpoint.js";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -89,9 +89,14 @@ describe("job frames keep their stream", () => {
       decodeJobLine(line({ started: 7, mark: "00ff", key: "j" }), "k").frame,
     ).toMatchObject({ key: false });
     for (
-      const v of [{ error: "boom" }, { gap: -1 }, { exit_code: 1.5 }, {
-        timed_out: true,
-      }]
+      const v of [
+        { error: "boom" },
+        { gap: -1 },
+        { exit_code: 1.5 },
+        {
+          timed_out: true,
+        },
+      ]
     ) {
       expect(decodeJobLine(line(v)).frame).toEqual({ t: "bad" });
     }
@@ -131,8 +136,14 @@ describe("job ops over HTTP", () => {
       b.job.at === 0
         ? [200, { written: 3 }]
         : b.job.at === 1
-        ? [409, { error: "stdin is closed", written: 3 }]
-        : [404, { error: "no such job" }]
+        ? [409, {
+          error: {
+            code: "stdin_closed",
+            message: "stdin is closed",
+            written: 3,
+          },
+        }]
+        : [404, { error: { code: "job_not_found", message: "no such job" } }]
     );
     expect(await t.jobs.writeStdin("s", "aa", 0, utf8("abc"), true)).toEqual({
       written: 3,
@@ -158,7 +169,11 @@ describe("job ops over HTTP", () => {
     let busy = 1;
     const { t, seen } = await jobs((b) => {
       if (b.job.op !== "write") return [200, {}];
-      if (busy-- > 0) return [429, { error: "too many writes wait" }];
+      if (busy-- > 0) {
+        return [429, {
+          error: { code: "too_many_writes", message: "too many writes wait" },
+        }];
+      }
       // The endpoint takes two bytes of a request, then the rest.
       return b.job.at === 5 ? [200, { written: 7 }] : [200, { written: 9 }];
     });
@@ -181,13 +196,20 @@ describe("job ops over HTTP", () => {
     });
   });
 
-  it("fails closed when an endpoint ignores env", async () => {
-    const { t } = await jobs(
-      () => [200, { exit_code: 0, stdout: "", stderr: "" }],
-    );
+  it("sends no env, and no start, to an endpoint from before /v1", async () => {
+    // Such an endpoint takes every POST as its own exec request and answers any other method 405.
+    const e = await fakeEndpoint((r, res) => {
+      if (r.method !== "POST") return json(res, 405, { error: "POST" });
+      json(res, 200, { exit_code: 0, stdout: "", stderr: "" });
+    }, { v1: false });
+    closers.push(e.close);
+    const t = new HttpTransport({ url: e.url });
     await expect(t.run("true", [], { env: { A: "1" } })).rejects.toMatchObject({
       kind: "not_offered",
     });
+    await expect(new JobCalls(t).start("s", "aa", { command: "true" })).rejects
+      .toMatchObject({ kind: "not_offered" });
+    expect(e.requests.filter((r) => r.method === "POST")).toEqual([]);
   });
 
   it("sends an idempotency key: one per start call, the caller's when given, checked", async () => {
@@ -230,7 +252,7 @@ describe("job ops over HTTP", () => {
         command: "true",
       }),
     ).rejects.toMatchObject({ kind: "not_offered" });
-    expect(ops).toEqual(["start", "kill"]);
+    expect(ops).toEqual(["start", "delete"]);
     const e = await fakeEndpoint((_r, res) => {
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       res.end("{\"started\":42,\"mark\":\"00ff\"}\n{\"exit_code\":0}\n");
@@ -258,7 +280,7 @@ describe("job ops over HTTP", () => {
     await expect(
       new JobCalls(t).start("s", "aa", { command: "cat", stdinOpen: true }),
     ).rejects.toMatchObject({ kind: "not_offered" });
-    expect(seen.map((b) => b.job.op)).toEqual(["start", "kill"]);
+    expect(seen.map((b) => b.job.op)).toEqual(["start", "delete"]);
   });
 });
 
@@ -274,8 +296,10 @@ describe("typed job errors (each a subclass of today's kind)", () => {
     const e = await fail(
       new JobCalls(
         await failing(409, {
-          error: "the key was used for a different command or id",
-          code: "key_conflict",
+          error: {
+            code: "key_conflict",
+            message: "the key was used for a different command or id",
+          },
         }),
       ).start("s", "aa", { command: "true" }),
     );
@@ -286,7 +310,11 @@ describe("typed job errors (each a subclass of today's kind)", () => {
 
   it("start: 409 is JobExistsError, 507 is DiskFullError", async () => {
     const exists = await fail(
-      new JobCalls(await failing(409, { error: "the job exists" })).start(
+      new JobCalls(
+        await failing(409, {
+          error: { code: "job_exists", message: "the job exists" },
+        }),
+      ).start(
         "s",
         "aa",
         {
@@ -311,7 +339,9 @@ describe("typed job errors (each a subclass of today's kind)", () => {
   });
 
   it("attach 404 and read `gone` are the same JobGoneError (a NotFoundError)", async () => {
-    const t = await failing(404, { error: "no such job" });
+    const t = await failing(404, {
+      error: { code: "job_not_found", message: "no such job" },
+    });
     const gone = await fail(
       (async () => {
         for await (const _ of new JobCalls(t).follow("s", "aa", 0)) {
@@ -342,27 +372,47 @@ describe("typed job errors (each a subclass of today's kind)", () => {
       failing(status, body).then((t) =>
         fail(t.jobs.writeStdin("s", "aa", 0, utf8("x"), false))
       );
-    const never = await w(409, { error: "the job has no stdin" });
+    const never = await w(409, {
+      error: { code: "no_stdin", message: "the job has no stdin" },
+    });
     expect(never).toBeInstanceOf(StdinClosedError);
     expect(never).toMatchObject({ reason: "never_opened", kind: "conflict" });
-    const closed = await w(409, { error: "stdin is closed", written: 7 });
+    const closed = await w(409, {
+      error: { code: "stdin_closed", message: "stdin is closed", written: 7 },
+    });
     expect(closed).toBeInstanceOf(StdinClosedError);
     expect(closed).toMatchObject({ reason: "closed", written: 7 });
-    const gap = await w(409, { error: "gap", written: 2 });
+    const gap = await w(409, {
+      error: { code: "gap", message: "gap", written: 2 },
+    });
     expect(gap).toBeInstanceOf(StdinGapError);
     expect(gap).toMatchObject({ written: 2 });
     for (const e of [never, closed, gap]) {
       expect(e).toBeInstanceOf(ConflictError);
     }
-    const hung = await w(409, { error: "the terminal hung up", written: 4 });
+    const hung = await w(409, {
+      error: {
+        code: "terminal_hung_up",
+        message: "the terminal hung up",
+        written: 4,
+      },
+    });
     expect(hung).toMatchObject({ reason: "hung_up", written: 4 });
-    const big = await w(413, { error: "a write is at most 131072 bytes" });
+    const big = await w(413, {
+      error: { code: "too_large", message: "a write is at most 131072 bytes" },
+    });
     expect(big).toMatchObject({ kind: "invalid_request" });
-    const gone = await w(404, { error: "no such job" });
+    const gone = await w(404, {
+      error: { code: "job_not_found", message: "no such job" },
+    });
     expect(gone).toBeInstanceOf(JobGoneError);
-    const odd = await w(500, { error: "boom" });
+    const odd = await w(500, {
+      error: { code: "internal_error", message: "boom" },
+    });
     expect(odd).toMatchObject({ kind: "endpoint", status: 500 });
-    const none = await w(404, { error: "no such job" });
+    const none = await w(404, {
+      error: { code: "job_not_found", message: "no such job" },
+    });
     expect(none).toBeInstanceOf(JobGoneError);
   });
 });
@@ -380,18 +430,25 @@ describe("the wire options, under their wire names", () => {
     await t.jobs.seen("s", "aa", 9);
     await t.jobs.kill("s", ["aa"], { remove: true, graceMs: 2500 });
     await t.jobs.wipe("s", { graceMs: 7 });
-    expect(e.requests.map((r) => r.body.job)).toEqual([
+    expect(e.requests.map((r) => [r.method, r.path, r.query])).toEqual([
+      ["PATCH", "/v1/jobs/aa", { scope: "s" }],
+      ["PATCH", "/v1/jobs/aa", { scope: "s" }],
+      ["DELETE", "/v1/jobs/aa", { scope: "s", grace_ms: "2500" }],
+      ["DELETE", "/v1/jobs", { scope: "s", grace_ms: "7" }],
+    ]);
+    // An absent `notify` would leave the old one, so `keep` names it: `null` removes it.
+    expect(e.requests.slice(0, 2).map((r) => r.body.job)).toEqual([
       {
         op: "keep",
         scope: "s",
         id: "aa",
+        kept: true,
+        notify: null,
         num: 3,
         kind: "background",
         seen: 120,
       },
-      { op: "seen", scope: "s", id: "aa", offset: 9 },
-      { op: "kill", scope: "s", ids: ["aa"], remove: true, grace_ms: 2500 },
-      { op: "wipe", scope: "s", grace_ms: 7 },
+      { op: "seen", scope: "s", id: "aa", seen: 9 },
     ]);
     // Layer 2: the default is 300 ms, and a named grace goes through.
     const jobs = new JobCalls(t);
@@ -581,24 +638,29 @@ describe("the mark on the wire", () => {
     });
   });
 
-  it("remove sends marks and returns what it skipped; no report is not_offered", async () => {
-    const { t, bodies } = await answering((b) =>
-      b.job.marks
-        ? [200, { running: ["a"], mismatch: ["b"] }]
-        : [200, {}]
-    );
-    const jobs = new JobCalls(t);
-    expect(await jobs.remove("s", ["a", "b"], { marks: { b: "m" } })).toEqual({
-      running: ["a"],
-      mismatch: ["b"],
+  it("remove deletes only an ended job, the incarnation it looked at", async () => {
+    const rows: Record<string, unknown> = {
+      a: { state: "running", mark: "01" },
+      b: { state: "ended", mark: "02" },
+      c: { state: "ended", mark: "03" },
+    };
+    const e = await fakeEndpoint((r, res) => {
+      const row = rows[r.path.slice("/v1/jobs/".length)];
+      if (row === undefined) return refused(res, 404, "job_not_found");
+      if (r.method === "GET") return json(res, 200, row);
+      res.writeHead(204).end();
     });
-    expect(bodies[0]!.job).toMatchObject({
-      ids: ["a", "b"],
-      marks: { b: "m" },
-    });
-    await expect(jobs.remove("s", ["a"])).rejects.toMatchObject({
-      kind: "not_offered",
-    });
+    closers.push(e.close);
+    const jobs = new JobCalls(new HttpTransport({ url: e.url }));
+    expect(
+      await jobs.remove("s", ["a", "b", "c", "d"], { marks: { b: "other" } }),
+    ).toEqual({ running: ["a"], mismatch: ["b"] });
+    expect(
+      e.requests.filter((r) => r.method === "DELETE").map((r) => [
+        r.path,
+        r.query,
+      ]),
+    ).toEqual([["/v1/jobs/c", { scope: "s", mark: "03" }]]);
     expect(await jobs.remove("s", [])).toEqual({ running: [], mismatch: [] });
   });
 });
@@ -643,7 +705,7 @@ describe("job terminals", () => {
         pty: { cols: 80, rows: 24 },
       }),
     ).rejects.toMatchObject({ kind: "not_offered" });
-    expect(seen.map((b) => b.job.op)).toEqual(["start", "kill"]);
+    expect(seen.map((b) => b.job.op)).toEqual(["start", "delete"]);
   });
 
   it("sends no pty member for a job without a terminal", async () => {
@@ -671,12 +733,19 @@ describe("job terminals", () => {
   it("resizes and types the refusals", async () => {
     const { t, seen } = await jobs((b) =>
       b.job.id === "aa"
-        ? [200, { cols: b.job.cols, rows: b.job.rows }]
+        ? [200, { pty: { cols: b.job.cols, rows: b.job.rows } }]
         : b.job.id === "bb"
-        ? [404, { error: "no such job" }]
+        ? [404, { error: { code: "job_not_found", message: "no such job" } }]
         : b.job.id === "cc"
-        ? [409, { error: "the job has no terminal" }]
-        : [400, { error: "pty: cols and rows are integers from 1 to 1024" }]
+        ? [409, {
+          error: { code: "no_terminal", message: "the job has no terminal" },
+        }]
+        : [400, {
+          error: {
+            code: "invalid_pty",
+            message: "pty: cols and rows are integers from 1 to 1024",
+          },
+        }]
     );
     expect(await t.jobs.resize("s", "aa", 120, 40)).toEqual({
       cols: 120,
@@ -702,9 +771,18 @@ describe("job terminals", () => {
     const { t } = await jobs((b) =>
       b.job.eof === true
         ? [400, {
-          error: "a terminal has no end of input: write 0x04 (Ctrl-D)",
+          error: {
+            code: "terminal_has_no_eof",
+            message: "a terminal has no end of input: write 0x04 (Ctrl-D)",
+          },
         }]
-        : [409, { error: "the terminal hung up", written: 4 }]
+        : [409, {
+          error: {
+            code: "terminal_hung_up",
+            message: "the terminal hung up",
+            written: 4,
+          },
+        }]
     );
     expect(await fail(t.jobs.writeStdin("s", "aa", 0, utf8("x"), true)))
       .toMatchObject({

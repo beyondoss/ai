@@ -1,6 +1,6 @@
 # @beyond.dev/execd
 
-**Connect to any sandbox that speaks the exec protocol.** This package does **not** create, pause, or
+**Connect to any sandbox that runs `execd`.** This package does **not** create, pause, or
 destroy VMs — lifecycle stays with the platform that gave you the URL (Beyond, E2B with
 [`execd`](../../../crates/execd/README.md) installed, Docker, …). Here you run commands, stream them,
 read and write files atomically, search, and keep background jobs. No runtime dependencies: `fetch`
@@ -97,7 +97,7 @@ Each command a file operation runs has a limit of its own, 120 s; a read or dele
 ### Time limits
 
 A command has no time limit unless you set one (`timeoutMs`), in `exec`, `stream` and jobs alike. A command that reaches
-its limit is a result (exit code 124), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
+its limit is a result (exit code 124, and `timedOut: true` from an execd that says so), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
 connection is noticed without one.
 
 ### Bulk copy
@@ -253,7 +253,11 @@ and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write 
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
-`read` keeps the wire's `state: "gone"`.
+`read` of a job that is not there answers
+`state: "gone"`. The calls are execd's `/v1` routes; a many-ids call is one request per job, 16 at a time.
+
+An execd from before `/v1` is refused (`not_offered`) wherever it would do something it was not asked: a job start, or a
+command with `env`. The transport asks once (`GET /v1/jobs`).
 
 ### Logs
 
