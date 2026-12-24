@@ -407,10 +407,17 @@ impl<'h> Index<'h> {
                     .filter(|d| (at..now).contains(*d))
                     .min()
                     .is_some_and(|died| {
+                        // A point is reached before its effect: only a later step of the ledger says a write went
+                        // through.
+                        let mut writing = false;
                         stays
                             || !events[at + 1..=*died].iter().any(|e| {
-                                matches!(e, Event::Point { name, .. }
-                                    if name == "ledger.append" || name == "ledger.rename")
+                                let Event::Point { name, .. } = e else {
+                                    return false;
+                                };
+                                let wrote = writing && name.starts_with("ledger.");
+                                writing |= name == "ledger.append" || name == "ledger.rename";
+                                wrote
                             })
                     })
             })
