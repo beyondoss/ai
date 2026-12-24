@@ -1883,6 +1883,16 @@ each and a job's `trap` running on each.
   test-only mutant `mut_end_scan_always`, so the before state stays measurable without staying in the binary. The one difference it makes: a process that carries the mark without being a descendant of execd — a client can read
   a job's mark off the wire and put it on a process of its own — no longer holds that job open.
   `a_marked_process_that_is_no_descendant_does_not_hold_the_job_open` pins both halves of that, with the knob on and off.
+
+- **A look that fails.** Looking for a job's processes (`/proc`, or a cgroup's `cgroup.procs`) can fail: no descriptor, no
+  memory, an unreadable file. `proc::Look` is then `Unseen`, never an empty list, and `proc::left_of` answers "none are left"
+  only for a look that saw them all. So a group is not gone and a job is not ended, removed or adopted as ended; a stop looks
+  again on each tick of its grace and of the second after `SIGKILL`, and one that never saw them names the job in `survivors`
+  with no pids (`409 survivors` on `DELETE`). A signal beyond the group (`Missed`) is looked for again for a second; a job
+  still missed is left out of `sent` (REST: `503 overloaded`; its group did hear it). `SIGKILL` also reaches whatever a
+  partial look did see; no other signal does, so that each process hears it once. A one-shot that cannot see what it left
+  kills its group and cgroup anyway. A terminal whose members cannot be seen is listed with none. A restart's sweep of an
+  unsaved start looks again within the start's bound, then logs that it may still run. `tests/unseen_processes.rs`.
   With a ledger a job is the keeper's child, not execd's, and execd's child list says nothing of it: the keeper, the
   subreaper of all it started, says in the message that ends the shell whether it had any other child; else the scan.
   The scan behind the fallback reuses one path buffer, one mark buffer and one read buffer (`proc::Scratch`) instead of a

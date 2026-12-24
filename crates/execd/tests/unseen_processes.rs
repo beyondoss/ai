@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use beyond_test_support::ports;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post};
@@ -189,16 +190,17 @@ async fn a_stop_that_can_look_again_within_its_grace_signals_what_it_missed() {
     let stop = tokio::spawn(async move {
         job(
             at,
-            json!({ "op": "kill", "ids": ["j"], "grace_ms": 60_000 }),
+            json!({ "op": "kill", "ids": ["j"], "grace_ms": 20_000 }),
         )
         .await
     });
-    points.reached("proc.list", 3).await;
+    points.reached("proc.list", 1).await;
     points.release("proc.list");
     let stop = stop.await.unwrap();
     assert_eq!(stop["survivors"], json!([]), "{stop}");
+    until("the stray died", || !stray.alive()).await;
     assert!(
-        began.elapsed() < Duration::from_secs(30),
+        began.elapsed() < Duration::from_secs(10),
         "the stray got no SIGTERM and the stop waited out its grace"
     );
 }
@@ -227,7 +229,7 @@ async fn a_signal_that_misses_processes_is_not_reported_sent() {
     let script = format!("{} trap '' HUP; exec sleep 300", stray.line());
     start(addr(&e), "j", &script).await;
     stray.started().await;
-    let signal = json!({ "op": "signal", "ids": ["j"], "signal": "HUP" });
+    let signal = json!({ "op": "signal", "ids": ["j"], "signal": "SIGHUP" });
 
     points.fail("proc.list", EMFILE);
     let sent = job(addr(&e), signal.clone()).await;
@@ -250,56 +252,78 @@ async fn a_signal_that_misses_processes_is_not_reported_sent() {
     until("the stray heard it", || stray.heard.exists()).await;
 }
 
+/// A command ends with its exchange: what left its group is found by looking again, and killed.
 #[tokio::test]
-async fn a_one_shot_that_cannot_look_still_kills_its_group() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(
-        dir.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o777),
-    )
-    .unwrap();
-    let file = dir.path().join("pid");
+async fn a_one_shot_that_cannot_look_looks_again_and_stops_what_left() {
+    let stray = Stray::new();
     let points = Points::new();
     let e = unfenced(&points);
     points.fail("proc.list", EMFILE);
-    let script = format!("sleep 300 >/dev/null 2>&1 & echo $! > {}", file.display());
-    let a = post(
-        addr(&e),
-        &[],
-        &json!({ "command": "sh", "args": ["-c", script] }),
-    )
-    .await;
+    // A member of the group, so the command has something to look for, and one that left it.
+    let script = format!(
+        "sleep 300 >/dev/null 2>&1 & {} while [ ! -e {} ]; do sleep 0.01; done",
+        stray.line(),
+        stray.pid.display()
+    );
+    let at = addr(&e);
+    let run = tokio::spawn(async move {
+        post(at, &[], &json!({ "command": "sh", "args": ["-c", script] })).await
+    });
+    points.reached("proc.list", 1).await;
+    points.release("proc.list");
+    let a = run.await.unwrap();
     assert_eq!(a.status, 200);
-    let gone = Instant::now() + Duration::from_secs(10);
-    while alive(&file) && Instant::now() < gone {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let left = alive(&file);
-    kill(&file);
-    points.clear();
-    assert!(!left, "the command ended and left its group running");
+    let answer = a.json();
+    let named = answer["background"].as_array().is_some_and(|b| {
+        b.iter()
+            .any(|p| p["pid"].as_u64() == pid_in(&stray.pid).map(u64::from))
+    });
+    assert!(named, "{answer}");
+    until("the stray died", || !stray.alive()).await;
 }
 
-/// The shell exits and its group lives for 7 s. The slow tick (5 s) is where `/proc` is read.
+/// Run the test `name` again in a process of its own whose execd has a director: the director in that
+/// process, else the child's outcome is asserted here.
+fn in_a_process_with_points(name: &str) -> Option<Points> {
+    if let Some(socket) = std::env::var_os(execd::__points::ENV) {
+        return Some(Points::at(socket.into()));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(execd::__points::ENV, dir.path().join("points"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{name} failed in its own process");
+    None
+}
+
+/// An embedding host is no subreaper: it reads `/proc` to say a command's group is gone.
 #[tokio::test]
 async fn a_stream_does_not_end_on_a_group_it_cannot_look_at() {
-    let points = Points::new();
-    let e = unfenced(&points);
+    let Some(points) =
+        in_a_process_with_points("a_stream_does_not_end_on_a_group_it_cannot_look_at")
+    else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let options = execd::Options::new(root.path());
+    let server = execd::serve(ports::tokio_listener().await, options).unwrap();
     points.fail("proc.list", EMFILE);
     let began = Instant::now();
     let a = post(
-        addr(&e),
+        server.local_addr(),
         &[],
-        &json!({ "command": "sh", "args": ["-c", "sleep 7 >/dev/null 2>&1 &"], "stream": true }),
+        &json!({ "command": "sh", "args": ["-c", "sleep 2 >/dev/null 2>&1 &"], "stream": true }),
     )
     .await;
     assert_eq!(a.status, 200);
     assert!(
-        began.elapsed() >= Duration::from_millis(6_500),
+        began.elapsed() >= Duration::from_millis(1_900),
         "the stream ended after {:?}, while its group lived",
         began.elapsed()
     );
-    points.clear();
+    assert!(points.count("proc.list") > 0);
 }
 
 /// The fenced form: the cgroup's list of members cannot be read, and it says it is not empty.
