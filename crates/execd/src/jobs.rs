@@ -3968,8 +3968,16 @@ fn tell_limit(ctx: &Ctx, cell: &JobCell) -> u64 {
 
 /// The running total moved: each running job's keeper is told what its job may keep now, one that is not
 /// writing included (P23). The keeper retires what the limit does not need at once, and what is left is
-/// published before this returns, so a start waits for the others to have let go.
+/// published before this returns, so a start waits for the others to have let go: for [`SYNC_WAIT`] in all, as
+/// a stuck disk holds no start for each job that runs. The rest are told meanwhile.
 async fn shrink(ctx: &Arc<Ctx>) {
+    let ctx = ctx.clone();
+    let told = tokio::spawn(async move { tell_limits(&ctx).await });
+    let _ = tokio::time::timeout(SYNC_WAIT, told).await;
+}
+
+/// Tell each running job's keeper its limit, if that is not what it was told last.
+async fn tell_limits(ctx: &Arc<Ctx>) {
     let cells = locked(&ctx.jobs.map).all();
     for (_, cell) in cells {
         let (limit, mark, name, link) = {
@@ -4001,7 +4009,7 @@ async fn shrink(ctx: &Arc<Ctx>) {
 }
 
 /// Tell the pipes' keeper `name` to keep `limit` bytes of job `mark`, and wait until it has read that: it
-/// answers what it is asked in order. Bounded by [`SYNC_WAIT`], so a stuck disk holds no start.
+/// answers what it is asked in order. Bounded by [`SYNC_WAIT`].
 async fn tell_keeper(ctx: &Arc<Ctx>, name: &str, mark: &str, limit: u64) -> bool {
     let own = locked(&ctx.pipes).clone().filter(|k| &*k.name == name);
     match own {
@@ -4749,7 +4757,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     fault::point_blocking(At::RecoverSaved, Who::Execd);
     // The recovered jobs took their shares one by one: the earlier ones may hold more than the level now.
     let all = ctx.clone();
-    tokio::spawn(async move { shrink(&all).await });
+    tokio::spawn(async move { tell_limits(&all).await });
     // A recovered ended job is a candidate for the retention at once: its deadline may be long past.
     ctx.jobs.wake_retention();
     Ok(())

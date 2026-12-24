@@ -22,6 +22,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use super::framed::{Framed, Trailing};
 use super::fsops::{self, Download, FsErr, Head, Out, Req, Upload};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
@@ -189,7 +190,7 @@ fn limit(q: &Query, default: usize) -> Result<usize, ApiError> {
 async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
     let allowed: &[&str] = match op {
         Op::FileRead | Op::FileStat => &["path", "etag"],
-        Op::FileWrite => &["path"],
+        Op::FileWrite => &["path", "framed"],
         Op::FileDelete => &["path", "recursive"],
         Op::FileList => &["path", "glob", "depth", "limit", "ignore"],
         _ => &[
@@ -238,6 +239,9 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
             "`etag=false` cannot be used with `If-Match`, `If-None-Match` or `If-Range`",
         ));
     }
+    // A body in frames says where it ends (`framed.rs`). Asked in the query, which an execd that does not know it
+    // refuses: a content type it would ignore, and store the lengths as the file's bytes.
+    let mut framing = flag(&q, "framed", false)?.then(Framed::default);
     let req = match op {
         Op::FileStat => Req::Stat {
             path: path.clone(),
@@ -338,7 +342,18 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
             let sent = match frame {
                 Ok(f) => match f.into_data() {
                     Ok(data) if !data.is_empty() => {
-                        let sent = input.send(In::Data(data)).await.is_ok();
+                        let data = match framing.as_mut() {
+                            None => data,
+                            Some(f) => match f.decode(data) {
+                                Ok(payload) => payload,
+                                Err(Trailing) => {
+                                    let why = "bytes follow the closing frame";
+                                    return Ok(bad_framing(input, head, why).await);
+                                }
+                            },
+                        };
+                        // Nothing but a length is progress too, with nothing to hand on.
+                        let sent = data.is_empty() || input.send(In::Data(data)).await.is_ok();
                         // After the send: the time the disk took is not the client's.
                         deadline = tokio::time::Instant::now() + idle;
                         sent
@@ -353,11 +368,31 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
             }
         }
         if whole {
+            // A framed body commits only with both ends: its closing frame and the transport's.
+            if framing.is_some_and(|f| !f.ended()) {
+                let why = "the body ended before its closing frame";
+                return Ok(bad_framing(input, head, why).await);
+            }
             let _ = input.send(In::End).await;
         }
     }
     drop(input);
     Ok(respond(head, output).await)
+}
+
+/// Refuse a framed body that does not end where it says, once the job has removed what it staged.
+async fn bad_framing(
+    input: mpsc::Sender<In>,
+    mut head: oneshot::Receiver<Head>,
+    why: &str,
+) -> Resp {
+    // Before the abort, an answer can only be the job's own refusal.
+    if let Ok(Head::Err(e)) = head.try_recv() {
+        return fs_error_resp(e);
+    }
+    drop(input);
+    let _ = head.await;
+    ApiError::new(400, "invalid_framing", why).into_resp()
 }
 
 /// The answer: the head, then the body as it arrives.

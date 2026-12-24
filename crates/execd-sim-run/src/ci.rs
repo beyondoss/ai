@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use execd_sim::generate::generate;
-use execd_sim::plan::Plan;
+use execd_sim::history::{Event, History};
+use execd_sim::plan::{Act, Plan};
 use execd_sim::sweep::Reach;
 
 use crate::campaign::{self, Campaign, Tally};
@@ -33,7 +34,18 @@ pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
         .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))
 }
 
-/// One shard of the sweep, and what of it was not run. It fails on a point no plan reaches; a single
+/// Whether a fault `plan` makes from outside is not in `history`.
+fn skipped_fault(plan: &Plan, history: &History) -> bool {
+    let asked = plan.steps.iter().filter(|s| matches!(s.act, Act::Fault(_)));
+    let came = history
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Fault(_)));
+    came.count() < asked.count()
+}
+
+/// One shard of the sweep, and what of it was not run. It fails on a point no plan reaches, and on a run whose
+/// fault from outside never came; a single
 /// combination that was not run in [`TRIES`] goes is reported, as its point was reached and whether it is
 /// reached again is timing.
 pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept> {
@@ -60,6 +72,9 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
     let runs: RefCell<BTreeMap<String, u32>> = RefCell::new(BTreeMap::new());
     // Each combination that did not happen, with why on its last go.
     let mut left = BTreeMap::new();
+    // Runs whose plan asks for a fault from outside that never came: what their names say was not
+    // judged. Every run counts, not the last try.
+    let mut skipped: BTreeMap<String, PathBuf> = BTreeMap::new();
     c.each(
         |_| {
             let next = queue.borrow_mut().pop_front();
@@ -74,6 +89,13 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
                     !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
                 });
             tally.take(c, &ran);
+            if ran
+                .result
+                .as_ref()
+                .is_ok_and(|(o, _)| skipped_fault(&ran.plan, &o.history))
+            {
+                skipped.insert(ran.name.clone(), c.keep(&ran).unwrap_or_default());
+            }
             if missed {
                 let why = match &ran.result {
                     Err(e) => format!("the run failed: {e:?}"),
@@ -117,9 +139,13 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
         never.len(),
         never.join(" ")
     );
+    println!("runs whose second event never happened: {}", skipped.len());
+    for (name, dir) in &skipped {
+        println!("  skipped: {name} ({})", dir.display());
+    }
     tally.unreached.clear();
     let code = match tally.code() {
-        0 if !never.is_empty() => GAP,
+        0 if !never.is_empty() || !skipped.is_empty() => GAP,
         code => code,
     };
     Ok(Swept {

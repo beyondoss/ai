@@ -676,7 +676,9 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+# 1.10 is the floor, for an embedder with its own lock too: before it, an HTTP/2 body cut by its sender (RST_STREAM
+# CANCEL) read as a complete one, and half an upload replaced the file.
+hyper = { version = "1.10", features = ["server", "http1", "http2"] }
 # `server-auto` serves HTTP/1.1 and prior-knowledge HTTP/2 (h2c) on the one listener.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ignore = "0.4"
@@ -721,6 +723,8 @@ loom = "=0.7.2"
 # against the real binary. A dev-dependency only: execd itself links neither.
 beyond-agent = { path = "../agent" }
 beyond-test-support = { path = "../test-support" }
+# A client that cancels its own stream half way through a body.
+h2 = "0.4"
 # The search walk's differential test (`fsops.rs`): generated trees, `walk_paid` against `ignore::Walk`.
 hegeltest = { version = "0.50.3", features = ["static-engine"] }
 hyper = { version = "1", features = ["client", "http2"] }

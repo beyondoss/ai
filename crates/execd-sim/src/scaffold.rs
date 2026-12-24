@@ -41,6 +41,8 @@ pub(crate) struct Build {
     pub calls: Vec<(u32, u32)>,
     /// Release, restart and leave steps: the aftermath waits for them.
     pub upsets: Vec<u32>,
+    /// Starts whose command cannot end while the plan's fault stays: calm ends them, no step does.
+    unending: BTreeSet<u32>,
 }
 
 impl Build {
@@ -161,6 +163,14 @@ impl Build {
         self.setup(Act::Place {
             path: path.into(),
             what,
+        });
+    }
+
+    /// Read `run`'s output once, so that execd holds the segment of its log.
+    pub fn read_output(&mut self, run: &str) {
+        self.setup_call(Op::Output {
+            run: run.into(),
+            from: 0,
         });
     }
 
@@ -326,10 +336,16 @@ impl Build {
 
     /// Let go of `call` at `point`, once it is there and `others` have been sent.
     pub fn release(&mut self, call: u32, point: &str, others: &[u32]) {
-        let mut after = vec![After::Reached {
+        let at = After::Reached {
             point: point.into(),
             step: call,
-        }];
+        };
+        self.release_at(call, point, at, others);
+    }
+
+    /// [`Self::release`], with what says `call` is at the point.
+    pub fn release_at(&mut self, call: u32, point: &str, at: After, others: &[u32]) {
+        let mut after = vec![at];
         after.extend(others.iter().map(|o| After::Sent(*o)));
         let id = self.push(
             after,
@@ -431,11 +447,24 @@ impl Build {
             let finish = self.push(vec![wait], Act::Finish { step: start });
             after.push(After::Done(finish));
         }
-        let fault = match then {
-            Then::Restart => Fault::KillExecd,
-            Then::PowerLoss => Fault::PowerLoss,
-        };
-        self.down(after, fault);
+        self.down(after, then.fault());
+    }
+
+    /// The command `call` starts writes into a disk that goes on refusing: it cannot end before
+    /// calm, so no step asks it to or waits for it.
+    pub fn never_ends_before_calm(&mut self, call: u32) {
+        self.unending.insert(call);
+    }
+
+    /// End execd as `then` says while the disk still refuses `call`'s output at `point`, once the
+    /// calls under test are answered.
+    pub fn while_refused(&mut self, call: u32, point: &str, then: Then) {
+        let mut after: Vec<After> = self.calls.iter().map(|(c, _)| After::Done(*c)).collect();
+        after.push(After::Struck {
+            point: point.into(),
+            step: call,
+        });
+        self.down(after, then.fault());
     }
 
     /// End the command the run `call` names, once `call` is sent.
@@ -510,7 +539,10 @@ impl Build {
             to(&mut s.id);
             for a in &mut s.after {
                 match a {
-                    After::Sent(x) | After::Done(x) | After::Reached { step: x, .. } => to(x),
+                    After::Sent(x)
+                    | After::Done(x)
+                    | After::Reached { step: x, .. }
+                    | After::Struck { step: x, .. } => to(x),
                 }
             }
             match &mut s.act {
@@ -524,6 +556,13 @@ impl Build {
         for u in &mut self.upsets {
             to(u);
         }
+        self.unending = std::mem::take(&mut self.unending)
+            .into_iter()
+            .map(|mut c| {
+                to(&mut c);
+                c
+            })
+            .collect();
         for (c, _) in &mut self.calls {
             to(c);
         }
@@ -603,11 +642,11 @@ impl Build {
         }
         let mut finished = settled.clone();
         for (start, _) in &jobs {
-            if !self
+            let asked = self
                 .steps
                 .iter()
-                .any(|s| s.act == Act::Finish { step: *start })
-            {
+                .any(|s| s.act == Act::Finish { step: *start });
+            if !asked && !self.unending.contains(start) {
                 let mut after = ready.clone();
                 after.extend(settled.iter().cloned());
                 finished.push(After::Done(self.push(after, Act::Finish { step: *start })));

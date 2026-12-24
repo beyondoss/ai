@@ -161,7 +161,7 @@ Response shapes (exact; tests assert these and nothing looser):
   worst-case no-match search ends within 3 s p95 warm and about 2 s of read time cold. `rg` has only a per-file `--max-bytes`
   and no whole-search cap (ripgrep GUIDE.md); Daytona's `files/find` documents no limit (daytona.io/docs/en/file-system-operations).
   E2B's and Modal's file APIs were not read.
-- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. Missing parents are made. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
+- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. Missing parents are made. A body of undeclared length goes with `framed=true` (`u32` big-endian length and bytes per frame, a zero length last; `400 invalid_framing` if it ends elsewhere): over HTTP/2, Node ends a request body that broke with `END_STREAM` before `RST_STREAM`, so the transport's end proves nothing. It is a query parameter, not a content type, so that an execd without it refuses the request and never stores the lengths. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
   `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
 - **Paths and sizes**: `path` in a stat or `PUT` answer echoes the request's `path` as written. A directory's `size` is
@@ -177,7 +177,7 @@ Response shapes (exact; tests assert these and nothing looser):
 
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
 the run-as user; `409 directory_not_empty` (DELETE without `recursive=true`); `412 precondition_failed` (`If-Match` /
-`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable or unsafe tar); `409 archive_conflict`; `400 missing_path` (no `path` parameter); `400 not_a_directory` (a path through a file); `403 permission_denied` also for a write the run-as user may not make; `412` for `If-Match` on a missing file; `416` carries `Content-Range: bytes */<size>`. All in the standard error shape.
+`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable, unsafe, or a tar without its end-of-archive blocks); `400 invalid_framing` (a framed write that does not end at its closing frame); `409 archive_conflict`; `400 missing_path` (no `path` parameter); `400 not_a_directory` (a path through a file); `403 permission_denied` also for a write the run-as user may not make; `412` for `If-Match` on a missing file; `416` carries `Content-Range: bytes */<size>`. All in the standard error shape.
 
 Not built, with reasons:
 

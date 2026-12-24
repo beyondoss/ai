@@ -577,6 +577,19 @@ describe("decodeFrameLine", () => {
       "exit",
     ]);
   });
+  it("carries a final frame's `background`, and refuses one that is not a list of {pid, argv0}", () => {
+    const background = [{ pid: 7, argv0: "sleep" }];
+    const b = JSON.stringify(background);
+    expect(dec(`{"exit_code":0,"background":${b}}`)).toEqual([
+      { type: "exit", code: 0, background },
+    ]);
+    expect(dec(`{"signal":9,"background":${b}}`)).toEqual([
+      { type: "signal", signal: 9, background },
+    ]);
+    expect(() => dec(`{"exit_code":0,"background":[{"pid":"7"}]}`)).toThrow(
+      /background/,
+    );
+  });
   it("reads {} and a blank line as heartbeats, and tolerates a CR", () => {
     expect(dec("{}")).toEqual(["heartbeat"]);
     expect(dec("   ")).toEqual(["heartbeat"]);
