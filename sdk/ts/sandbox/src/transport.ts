@@ -77,7 +77,12 @@ export type Frame =
   | { type: "timed_out" };
 
 /** The state of a job as the sandbox reports it. */
-export type JobState = Schemas["Job"]["state"] | "lost" | "gone";
+export type JobState =
+  | Schemas["Job"]["state"]
+  | "lost"
+  | "gone"
+  /** A state this client does not know, from a newer sandbox; the word is in `rawState`. */
+  | "unknown";
 
 /** A terminal's size: both are integers from 1 to 1024. */
 export type PtySize = Schemas["Pty"];
@@ -112,6 +117,8 @@ export interface JobInfoWire extends
   >
 {
   state: JobState;
+  /** With `state: "unknown"`: the word the sandbox used. */
+  rawState?: string;
   /** The exit code (128+N when signal N killed the shell); null unless `exited` or `ended`. */
   code: Schemas["Job"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
@@ -149,11 +156,23 @@ export interface AttachOptions extends HeldOptions {
   removeOnExit?: boolean;
 }
 
-/** Options of `remove`. */
-export interface RemoveOptions extends ReqOptions {
-  /** Per id, the mark of the incarnation to remove; a job with another mark is left. */
+/** Options of an op on one job. */
+export interface MarkOptions extends ReqOptions {
+  /**
+   * The incarnation the request means. A job with another mark is left alone and the call is `JobGoneError`.
+   * Absent: whichever job holds the id.
+   */
+  mark?: string;
+}
+
+/** Options of an op on several jobs. */
+export interface MarksOptions extends ReqOptions {
+  /** Per id, the mark of the incarnation the request means; a job with another mark is left alone. */
   marks?: Record<string, string>;
 }
+
+/** Options of `remove`. */
+export type RemoveOptions = MarksOptions;
 
 /** What `remove` skipped: jobs still running, and jobs whose mark was not the one named. */
 export interface RemoveResult {
@@ -172,6 +191,8 @@ export interface JobChunk extends
   >
 {
   state: JobState;
+  /** With `state: "unknown"`: the word the sandbox used. */
+  rawState?: string;
   code: Schemas["JobOutput"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
   signal?: NonNullable<Schemas["JobOutput"]["signal"]>;
@@ -400,20 +421,20 @@ export interface JobOps {
     scope: string,
     id: string,
     fields: KeepFields,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<void>;
   /** Record the offset of the output a person has been shown (wire op `seen`). */
   seen(
     scope: string,
     id: string,
     offset: number,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<void>;
   kill(
     scope: string,
     ids: string[],
     fields: { remove: boolean; graceMs: number },
-    req?: ReqOptions,
+    req?: MarksOptions,
   ): Promise<Survivor[]>;
   remove(
     scope: string,
@@ -432,7 +453,7 @@ export interface JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<StdinWritten>;
   /** Set a terminal job's size (wire op `resize`); absolute, so a retry is idempotent. */
   resize(
@@ -440,14 +461,14 @@ export interface JobOps {
     id: string,
     cols: number,
     rows: number,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<PtySize>;
   /** Send a named signal to each running job's group; the ids that were signalled. */
   signal(
     scope: string,
     ids: string[],
     signal: string,
-    req?: ReqOptions,
+    req?: MarksOptions,
   ): Promise<string[]>;
 }
 

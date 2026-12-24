@@ -200,6 +200,38 @@ export class TooLargeError extends SandboxError {
   }
 }
 
+/**
+ * `collect()` met more output than its limit (`maxBytes`, default 16 MiB). It carries what was read: the job is
+ * untouched, and the handle's position is after these bytes, so `output()` reads on from there.
+ */
+export class OutputTooLargeError extends TooLargeError {
+  readonly output: Uint8Array;
+  readonly stdout: Uint8Array;
+  readonly stderr: Uint8Array;
+  /** Bytes lost before they could be read. */
+  readonly dropped: number;
+
+  constructor(
+    detail: string,
+    read: {
+      output: Uint8Array;
+      stdout: Uint8Array;
+      stderr: Uint8Array;
+      dropped: number;
+    },
+  ) {
+    super(detail);
+    this.output = read.output;
+    this.stdout = read.stdout;
+    this.stderr = read.stderr;
+    this.dropped = read.dropped;
+  }
+
+  override get code(): string {
+    return "output_too_large";
+  }
+}
+
 /** The endpoint answered with something that is not the protocol. */
 export class ProtocolError extends SandboxError {
   constructor(detail: string, options?: { cause?: unknown }) {

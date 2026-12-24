@@ -206,6 +206,8 @@ export async function* held(
   let lines: AsyncIterator<Uint8Array> | undefined;
   let line: JobLine | undefined;
   let refused = "";
+  /** The incarnation this handle follows, once the kernel named it: what a resize means. */
+  let mark: string | undefined;
   let ev: KEvent | undefined = { t: "go" };
   // The event that follows `ev` when an action asks for two (a wait: the terminal's size, then the tick).
   let then: KEvent | undefined;
@@ -325,19 +327,10 @@ export async function* held(
             });
             break;
           case "started": {
+            mark = a.mark;
             const asked = init.flow === "start" ? init.spec.name : undefined;
-            if (asked !== undefined && line?.name === undefined) {
-              // An endpoint that does not echo the name ignored it: the job would be unfindable by it.
-              await ops.kill(init.scope, [init.id], {
-                remove: true,
-                graceMs: DEFAULT_KILL_GRACE_MS,
-              }).catch(() => {});
-              throw new NotOfferedError(
-                "the endpoint ignores job names: the job was stopped",
-              );
-            }
             if (asked !== undefined && line?.name !== asked) {
-              // A replayed start: the job the key names has another name, and is left alone.
+              // A replayed start: the job the key names has another name (or none), and is left alone.
               throw new KeyConflictError(
                 `job ${init.id}: the idempotency key started it as ${
                   JSON.stringify(line?.name)
@@ -357,6 +350,7 @@ export async function* held(
             break;
           }
           case "attached":
+            mark = a.mark;
             yield { type: "attached", mark: a.mark, from: a.from };
             break;
           case "shellExit":
@@ -405,9 +399,13 @@ export async function* held(
           case "resize":
             // The terminal's size, set where the kernel says (after an attach, or at once). A refusal is not
             // the handle's to act on: a job that ended or a terminal that hung up shows on the stream.
-            await ops.resize(init.scope, init.id, a.cols, a.rows).catch(
-              () => {},
-            );
+            await ops.resize(
+              init.scope,
+              init.id,
+              a.cols,
+              a.rows,
+              mark === undefined ? {} : { mark },
+            ).catch(() => {});
             break;
           case "fail":
             throw faultError(

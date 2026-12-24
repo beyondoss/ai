@@ -1,5 +1,7 @@
-import { concat, utf8 } from "./bytes.js";
+import { Collector, utf8, UTF8_START, utf8End, utf8Step } from "./bytes.js";
+import type { Utf8Held } from "./bytes.js";
 import {
+  ConflictError,
   EndedBeforeOutputError,
   InvalidRequestError,
   JobGoneError,
@@ -10,7 +12,7 @@ import {
 } from "./errors.js";
 import { held } from "./held.js";
 import type { HeldInit, TermCell } from "./held.js";
-import { checkPtySize } from "./job-calls.js";
+import { checkPtySize, collectLimit, outputTooLarge } from "./job-calls.js";
 import type { JobCalls } from "./job-calls.js";
 import type { Kernel } from "./kernel/kernel.js";
 import { Matcher } from "./match-output.js";
@@ -82,7 +84,11 @@ export interface OutputOptions {
    * To continue after your own restart use {@link Jobs.resume} with {@link Job.cursor}, not a number.
    */
   from?: number | "seen";
-  /** Decode to text, with one streaming UTF-8 decoder per stream. Default: bytes. */
+  /**
+   * Decode to text, each stream by itself. Default: bytes. A character split by a `break` is kept by the handle:
+   * the next `output()` gives it whole, and {@link Job.cursor} stays before it (so a resume from that cursor can
+   * give the other stream's later bytes a second time, and never loses any).
+   */
   encoding?: "utf8";
   /** What a gap does: `"report"` (default: `chunk.dropped`) or `"error"` ({@link OutputLostError}). */
   gaps?: "report" | "error";
@@ -110,6 +116,11 @@ export type WaitForOutputOptions = Omit<WaitOptions, "remove">;
 export interface CollectOptions {
   from?: number;
   remove?: boolean;
+  /**
+   * The most output to hold (default 16 MiB, as `exec`). More is {@link OutputTooLargeError}, which carries what
+   * was read; the job is not removed.
+   */
+  maxBytes?: number;
   heartbeatSeconds?: number;
   onReconnecting?: AttachOptions["onReconnecting"];
   signal?: AbortSignal;
@@ -153,6 +164,8 @@ export interface JobInfo {
   id: string;
   /** `"gone"` is never a value: it is {@link JobGoneError}. */
   state: Exclude<JobState, "gone">;
+  /** With `state: "unknown"`: the word a newer sandbox used. */
+  rawState?: string;
   /** The incarnation; opaque. */
   mark: string;
   command: string;
@@ -175,7 +188,14 @@ export interface JobInfo {
   outputStart: number;
 }
 
-/** The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (`write.rs`). */
+/**
+ * The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (`write.rs`).
+ *
+ * `write` and `end` go out one at a time, in the order you called them. When one fails, those already queued behind it
+ * fail with `ConflictError` and send nothing: no byte ever follows a hole. Writing the same bytes again after a failure
+ * finishes them (the position did not move). The order is this handle's: two handles of one job still collide.
+ * `writeAt` is at your own position and is not queued.
+ */
 export interface JobStdin {
   /** Appends at the handle's position. */
   write(data: Uint8Array | string): Promise<void>;
@@ -231,6 +251,13 @@ const SIGNAL_NAMES: Record<number, string> = {
 /** The Linux name of signal `n`. The sandbox is Linux whatever the client is. */
 export function signalName(n: number): string {
   return SIGNAL_NAMES[n] ?? `SIG${n}`;
+}
+
+/** A handle's text state: what each stream holds, and the output offset that is true of. */
+interface TextState {
+  upto: number;
+  stdout: Utf8Held;
+  stderr: Utf8Held;
 }
 
 /** How much of the end of the output {@link EndedBeforeOutputError} carries, in UTF-16 units. */
@@ -290,6 +317,7 @@ export function infoOf(w: JobInfoWire): JobInfo {
   return {
     id: w.id,
     state: w.state === "gone" ? "lost" : w.state,
+    ...(w.rawState === undefined ? {} : { rawState: w.rawState }),
     mark: w.mark,
     command: w.command,
     args: w.args,
@@ -370,6 +398,12 @@ export class Job {
   #position: number;
   #end: JobEnd | undefined;
   #written: number | undefined;
+  /** The text of the output decoded up to `upto`: the bytes of a character that is not whole yet, per stream. */
+  #text: TextState | undefined;
+  /** The stdin calls in order: the last one's end, and what failed those queued on this line. */
+  #line: { tail: Promise<void>; failed?: { error: unknown } } = {
+    tail: Promise.resolve(),
+  };
   /** The connection a `hold: true` start keeps open until {@link Job.keep}. */
   #hold: Hold | undefined;
 
@@ -406,8 +440,12 @@ export class Job {
     this.#term = at.pty === undefined ? undefined : { ...at.pty };
     this.#written = at.stdin === true ? 0 : undefined;
     this.stdin = {
-      write: (d) => this.#write(this.#written, d, false),
-      end: () => this.#write(this.#written, new Uint8Array(), true),
+      write: (d) => {
+        // Copied now: the caller's buffer is theirs again while this waits its turn.
+        const bytes = typeof d === "string" ? utf8(d) : new Uint8Array(d);
+        return this.#inOrder(() => this.#write(bytes, false));
+      },
+      end: () => this.#inOrder(() => this.#write(new Uint8Array(), true)),
       position: () => this.#position0(),
       writeAt: async (at2, d, o) => {
         const w = await this.#writeAt(at2, d, o?.eof === true);
@@ -423,7 +461,7 @@ export class Job {
   get cursor(): string {
     const k = this.kernel;
     return k.cursorOf(
-      k.stateForAttach(this.mark, this.#position),
+      k.stateForAttach(this.mark, this.#resume),
       this.scope,
       this.id,
     );
@@ -432,6 +470,17 @@ export class Job {
   /** @internal The furthest offset this handle delivered. */
   get position(): number {
     return this.#position;
+  }
+
+  /** Where to read on from so that nothing is lost: before any byte held for a character that is not whole. */
+  get #resume(): number {
+    const t = this.#text;
+    if (t?.upto !== this.#position) return this.#position;
+    let from = this.#position;
+    for (const h of [t.stdout, t.stderr]) {
+      if (h.bytes.length > 0) from = Math.min(from, h.at);
+    }
+    return from;
   }
 
   #init(offset: number): HeldInit {
@@ -457,12 +506,22 @@ export class Job {
   async *output(
     options: OutputOptions = {},
   ): AsyncGenerator<Chunk<Uint8Array | string>, void, void> {
-    const from = options.from === "seen"
+    const asked = options.from === "seen"
       ? (await this.info()).seen
-      : offsetOf("from", options.from ?? this.#position);
-    const decoders = options.encoding === "utf8"
-      ? { stdout: new TextDecoder(), stderr: new TextDecoder() }
+      : options.from === undefined
+      ? undefined
+      : offsetOf("from", options.from);
+    const decoding = options.encoding === "utf8";
+    // Text goes on from the handle's position with the bytes it holds; anything else starts before them.
+    let text: TextState | undefined = decoding
+        && this.#text?.upto === this.#position
+        && (asked === undefined || asked === this.#position)
+      ? this.#text
       : undefined;
+    const from = asked ?? (text ? this.#position : this.#resume);
+    if (decoding) {
+      text ??= { upto: from, stdout: UTF8_START, stderr: UTF8_START };
+    }
     let dropped = 0;
     const frames = held(this.calls.transport.jobs, this.#init(from), {
       mark: this.mark,
@@ -479,14 +538,27 @@ export class Job {
             );
           }
           dropped += f.bytes;
+          // A character held across a gap has lost its end.
+          if (text) {
+            text = {
+              upto: text.upto,
+              stdout: { ...UTF8_START, begun: text.stdout.begun },
+              stderr: { ...UTF8_START, begun: text.stderr.begun },
+            };
+          }
         } else if (f.type === "output") {
           const at = f.at ?? this.#position;
           const end = at + f.data.length;
           this.#advance(end);
           const stream = this.#term !== undefined ? "pty" : f.stream;
-          const data = decoders
-            ? decoders[f.stream].decode(f.data, { stream: true })
-            : f.data;
+          let data: Uint8Array | string = f.data;
+          if (text) {
+            const step = utf8Step(text[f.stream], f.data, at);
+            data = step.text;
+            text = { ...text, upto: end, [f.stream]: step.held };
+          }
+          // Kept before the yield, so a `break` there leaves the handle knowing what it holds.
+          if (end === this.#position) this.#text = text;
           yield { stream, data, offset: at, end, dropped };
           dropped = 0;
         } else {
@@ -498,10 +570,12 @@ export class Job {
       await frames.return();
     }
     throwIfAborted(options.signal);
-    if (decoders) {
+    if (text) {
       for (const s of ["stdout", "stderr"] as const) {
-        const rest = decoders[s].decode();
+        const rest = utf8End(text[s]);
         if (rest !== "") {
+          text = { ...text, [s]: UTF8_START };
+          if (text.upto === this.#position) this.#text = text;
           yield {
             stream: this.#term !== undefined ? "pty" : s,
             data: rest,
@@ -516,7 +590,7 @@ export class Job {
       // A gap closed the output with no byte after it: a chunk with no data says so.
       yield {
         stream: this.#term !== undefined ? "pty" : "stdout",
-        data: decoders ? "" : new Uint8Array(),
+        data: decoding ? "" : new Uint8Array(),
         offset: this.#position,
         end: this.#position,
         dropped,
@@ -524,8 +598,15 @@ export class Job {
     }
   }
 
+  get #marks(): Record<string, string> {
+    return { [this.id]: this.mark };
+  }
+
   #advance(end: number): void {
-    if (end > this.#position) this.#position = end;
+    if (end <= this.#position) return;
+    this.#position = end;
+    // What is held for a character belongs to the position it was decoded up to.
+    this.#text = undefined;
   }
 
   #req(o: {
@@ -546,12 +627,10 @@ export class Job {
 
   /** `output()` to the end plus {@link Job.wait}, in one result. */
   async collect(options: CollectOptions = {}): Promise<Collected> {
-    const out: Uint8Array[] = [];
-    const so: Uint8Array[] = [];
-    const se: Uint8Array[] = [];
+    const out = new Collector(collectLimit(options.maxBytes));
     let dropped = 0;
     let end: JobEnd | undefined;
-    const from = offsetOf("from", options.from ?? this.#position);
+    const from = offsetOf("from", options.from ?? this.#resume);
     const frames = held(this.calls.transport.jobs, this.#init(from), {
       mark: this.mark,
       removeOnExit: options.remove === true,
@@ -561,9 +640,10 @@ export class Job {
       for await (const f of frames) {
         if (f.type === "gap") dropped += f.bytes;
         else if (f.type === "output") {
+          if (!out.add(f.data, f.stream === "stderr")) {
+            throw outputTooLarge(this.id, out, dropped);
+          }
           this.#advance((f.at ?? this.#position) + f.data.length);
-          out.push(f.data);
-          (f.stream === "stderr" ? se : so).push(f.data);
         } else end = endOfFrame(f) ?? end;
       }
     } finally {
@@ -574,11 +654,16 @@ export class Job {
       throw new ProtocolError("the job stream ended before the job's end");
     }
     this.#end = end;
+    const read = out.take();
     return {
       end,
-      output: concat(out),
-      stdout: concat(so),
-      stderr: concat(se),
+      output: read.output,
+      get stdout() {
+        return read.stdout;
+      },
+      get stderr() {
+        return read.stderr;
+      },
       dropped,
     };
   }
@@ -701,6 +786,7 @@ export class Job {
    */
   async kill(options: KillOptions = {}): Promise<Survivor[]> {
     return this.calls.kill(this.scope, [this.id], {
+      marks: this.#marks,
       ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
       ...(options.remove === undefined ? {} : { remove: options.remove }),
     });
@@ -715,7 +801,9 @@ export class Job {
         }`,
       );
     }
-    const sent = await this.calls.signal(this.scope, [this.id], name);
+    const sent = await this.calls.signal(this.scope, [this.id], name, {
+      marks: this.#marks,
+    });
     return sent.includes(this.id);
   }
 
@@ -725,7 +813,7 @@ export class Job {
    */
   async remove(): Promise<void> {
     const r = await this.calls.remove(this.scope, [this.id], {
-      marks: { [this.id]: this.mark },
+      marks: this.#marks,
     });
     if (r.running.includes(this.id)) {
       throw new JobRunningError(
@@ -748,7 +836,7 @@ export class Job {
    * `notify` removes it).
    */
   async keep(options: KeepOptions = {}): Promise<void> {
-    await this.calls.keep(this.scope, this.id, options);
+    await this.calls.keep(this.scope, this.id, options, { mark: this.mark });
     // Only after the sandbox has recorded it: a stream closed first would kill the job.
     this.#hold?.release();
     this.#hold = undefined;
@@ -756,7 +844,9 @@ export class Job {
 
   /** Record the offset of the output a person has been shown (wire `seen`), for `output({ from: "seen" })`. */
   async markSeen(offset: number): Promise<void> {
-    await this.calls.seen(this.scope, this.id, offsetOf("offset", offset));
+    await this.calls.seen(this.scope, this.id, offsetOf("offset", offset), {
+      mark: this.mark,
+    });
   }
 
   async #position0(): Promise<number> {
@@ -765,12 +855,34 @@ export class Job {
     return w.written;
   }
 
-  async #write(
-    at: number | undefined,
-    data: Uint8Array | string,
-    eof: boolean,
-  ): Promise<void> {
-    const start = at ?? await this.#position0();
+  /** Run `send` after the stdin calls made before it, unless one of those queued with it failed. */
+  #inOrder(send: () => Promise<void>): Promise<void> {
+    const line = this.#line;
+    const sent = line.tail.then(async () => {
+      if (line.failed !== undefined) {
+        const { error } = line.failed;
+        throw new ConflictError(
+          `job ${this.id}: stdin: not sent, because a write before it failed and these bytes would follow a hole (${
+            error instanceof Error ? error.message : String(error)
+          })`,
+          { cause: error },
+        );
+      }
+      try {
+        await send();
+      } catch (error) {
+        line.failed = { error };
+        // A call made from now on was made knowing of the failure: it starts a new line.
+        this.#line = { tail: Promise.resolve() };
+        throw error;
+      }
+    });
+    line.tail = sent.catch(() => {});
+    return sent;
+  }
+
+  async #write(data: Uint8Array, eof: boolean): Promise<void> {
+    const start = this.#written ?? await this.#position0();
     await this.#writeAt(start, data, eof);
   }
 
@@ -780,7 +892,9 @@ export class Job {
     eof: boolean,
   ): Promise<{ written: number; closed: boolean }> {
     const bytes = typeof data === "string" ? utf8(data) : data;
-    const w = await this.calls.writeStdin(this.scope, this.id, at, bytes, eof);
+    const w = await this.calls.writeStdin(this.scope, this.id, at, bytes, eof, {
+      mark: this.mark,
+    });
     this.#written = w.written;
     return w;
   }
@@ -807,7 +921,9 @@ export class PtyJob extends Job {
     const r = this.kernel.step(at, { t: "resize", cols, rows }, Date.now(), 0);
     for (const a of r.actions) {
       if (a.t === "resize") {
-        await this.calls.resize(this.scope, this.id, a.cols, a.rows);
+        await this.calls.resize(this.scope, this.id, a.cols, a.rows, {
+          mark: this.mark,
+        });
       }
     }
   }

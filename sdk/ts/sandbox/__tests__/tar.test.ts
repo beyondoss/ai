@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { extract } from "../src/bulk.js";
+import { concat } from "../src/bytes.js";
 import { SandboxError } from "../src/errors.js";
 import {
   END_BLOCKS,
@@ -280,6 +281,30 @@ describe("extraction rules", () => {
     refused(rawTar([["../d/", "5", "", "", 0o755]]), /\.\./);
     refused(rawTar([file("/tmp/bulk-ts-abs.txt")]), /absolute/);
     expect(existsSync("/tmp/bulk-ts-abs.txt")).toBe(false);
+  });
+
+  it("checks a name that is not UTF-8 by its bytes", () => {
+    const odd = (s: string) => Buffer.from(s, "latin1").toString("latin1");
+    // rawTar writes names as UTF-8, so the raw byte goes in through the header writer.
+    const archive = (name: string) =>
+      concat([
+        writeHeader({
+          name: Buffer.from(odd(name), "latin1"),
+          kind: "0".charCodeAt(0),
+          mode: 0o644,
+          size: 0,
+          mtime: 0,
+          link: new Uint8Array(),
+        }),
+        END_BLOCKS,
+      ]);
+    refused(archive("\xff/../../escape"), /\.\./);
+    refused(archive("/\xff"), /absolute/);
+    const { err, local } = run(archive("d\xff/f\xfe"));
+    expect(err).toBeUndefined();
+    expect(
+      existsSync(Buffer.from(`${local}/d\xff/f\xfe`, "latin1")),
+    ).toBe(true);
   });
 
   it("never writes through a link", () => {

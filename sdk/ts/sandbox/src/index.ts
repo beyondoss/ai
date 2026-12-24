@@ -113,6 +113,7 @@ export {
   NotFoundError,
   NotOfferedError,
   OutputLostError,
+  OutputTooLargeError,
   PartialUploadError,
   PermissionDeniedError,
   PreconditionFailedError,

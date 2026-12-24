@@ -258,8 +258,17 @@ export async function upload(
 
 // ---- extraction -------------------------------------------------------------------------------
 
-/** Escape control characters the way a debug print would, for messages. */
+/** A name for a message: control characters escaped as a debug print would, and bytes that are not UTF-8 as `\\xNN`. */
 function shown(name: Uint8Array): string {
+  if (!validUtf8(name)) {
+    return Array.from(
+      name,
+      (b) =>
+        b >= 0x20 && b < 0x7f && b !== 0x5c
+          ? String.fromCharCode(b)
+          : `\\x${b.toString(16).padStart(2, "0")}`,
+    ).join("");
+  }
   return text(name).replace(/[\u0000-\u001f\u007f\\"]/g, (c) => {
     switch (c) {
       case "\n":
@@ -282,28 +291,42 @@ function unsafeMember(name: Uint8Array, why: string): SandboxError {
   return archiveError(`unsafe archive member ${shown(name)}: ${why}`);
 }
 
-/** A name or link target read the way rule 1 reads it: the components below the root. */
-function components(name: Uint8Array): string[] | string {
+/**
+ * A name or link target read the way rule 1 reads it: the components below the root, as the bytes they are (a Linux
+ * name need not be UTF-8, and `/` and `.` are the same bytes in any of them).
+ */
+function components(name: Uint8Array): Uint8Array[] | string {
   if (name.includes(0)) return "it has a NUL";
   if (name[0] === 0x2f) return "it is absolute";
-  let s: string;
-  try {
-    s = strict.decode(name);
-  } catch {
-    return "it is not valid UTF-8";
-  }
-  const out: string[] = [];
-  for (const c of s.split("/")) {
-    if (c === "" || c === ".") continue;
-    if (c === "..") return "it has a \"..\" component";
+  const out: Uint8Array[] = [];
+  let start = 0;
+  for (let i = 0; i <= name.length; i++) {
+    if (i < name.length && name[i] !== 0x2f) continue;
+    const c = name.subarray(start, i);
+    start = i + 1;
+    if (c.length === 0 || (c.length === 1 && c[0] === 0x2e)) continue;
+    if (c.length === 2 && c[0] === 0x2e && c[1] === 0x2e) {
+      return "it has a \"..\" component";
+    }
     out.push(c);
   }
   return out;
 }
 
+/** `dir` and the components below it, as a path of bytes. */
+function below(dir: Buffer, comps: Uint8Array[]): Buffer {
+  const parts: Uint8Array[] = [dir];
+  for (const c of comps) parts.push(SLASH, c);
+  return Buffer.concat(parts);
+}
+
+/** A set key that keeps every byte of the name apart. */
+const keyOf = (comps: Uint8Array[]): string =>
+  comps.map((c) => Buffer.from(c).toString("latin1")).join("/");
+
 interface Open {
   fd: number;
-  path: string;
+  path: Buffer;
   mode: number;
   mtime: number;
 }
@@ -313,7 +336,7 @@ export class Extractor implements TarSink {
   readonly counts: Transfer = { files: 0, dirs: 0, links: 0, bytes: 0 };
   private current: Open | undefined;
   private dirs: Array<
-    { depth: number; path: string; mode: number; mtime: number }
+    { depth: number; path: Buffer; mode: number; mtime: number }
   > = [];
   private files = new Set<string>();
 
@@ -324,16 +347,16 @@ export class Extractor implements TarSink {
   }
 
   /** Make every directory above the last of `comps` a real directory; the member's path. */
-  private parents(name: Uint8Array, comps: string[]): string {
-    let p = this.root;
+  private parents(name: Uint8Array, comps: Uint8Array[]): Buffer {
+    let p: Buffer = Buffer.from(this.root);
     for (const c of comps.slice(0, -1)) {
-      p = `${p}/${c}`;
+      p = below(p, [c]);
       let st: fs.Stats | undefined;
       try {
         st = fs.lstatSync(p);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw localError(p, e);
+          throw localError(shown(p), e);
         }
       }
       if (st === undefined) {
@@ -341,7 +364,7 @@ export class Extractor implements TarSink {
           fs.mkdirSync(p, { mode: 0o755 });
           fs.chmodSync(p, 0o755);
         } catch (e) {
-          throw localError(p, e);
+          throw localError(shown(p), e);
         }
       } else if (!st.isDirectory()) {
         throw unsafeMember(
@@ -350,29 +373,31 @@ export class Extractor implements TarSink {
         );
       }
     }
-    return `${p}/${comps[comps.length - 1]!}`;
+    return below(p, [comps[comps.length - 1]!]);
   }
 
   /** Remove a non-directory in the way of a member; true when a directory is there. */
-  private clear(path: string): boolean {
+  private clear(path: Buffer): boolean {
     let st: fs.Stats;
     try {
       st = fs.lstatSync(path);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw localError(path, e);
+      throw localError(shown(path), e);
     }
     if (st.isDirectory()) return true;
     try {
       fs.unlinkSync(path);
     } catch (e) {
-      throw localError(path, e);
+      throw localError(shown(path), e);
     }
     return false;
   }
 
-  private isDirectory(path: string): SandboxError {
-    return new IsDirectoryError(`${path}: Is a directory (os error 21)`);
+  private isDirectory(path: Buffer): SandboxError {
+    return new IsDirectoryError(
+      `${shown(path)}: Is a directory (os error 21)`,
+    );
   }
 
   begin(e: TarEntry): void {
@@ -383,7 +408,7 @@ export class Extractor implements TarSink {
       if (e.kind === T_DIR) return;
       throw unsafeMember(e.name, "it names the root");
     }
-    const key = comps.join("/");
+    const key = keyOf(comps);
     switch (e.kind) {
       case T_DIR: {
         const path = this.parents(e.name, comps);
@@ -391,7 +416,7 @@ export class Extractor implements TarSink {
           try {
             fs.mkdirSync(path, { mode: 0o700 });
           } catch (err) {
-            throw localError(path, err);
+            throw localError(shown(path), err);
           }
         }
         this.dirs.push({
@@ -412,7 +437,7 @@ export class Extractor implements TarSink {
           // "wx" is O_CREAT|O_EXCL, which never follows a link at the final component.
           fd = fs.openSync(path, "wx", 0o600);
         } catch (err) {
-          throw localError(path, err);
+          throw localError(shown(path), err);
         }
         this.files.add(key);
         this.counts.files++;
@@ -425,7 +450,7 @@ export class Extractor implements TarSink {
         try {
           fs.symlinkSync(Buffer.from(e.link), path);
         } catch (err) {
-          throw localError(path, err);
+          throw localError(shown(path), err);
         }
         this.counts.links++;
         break;
@@ -435,7 +460,7 @@ export class Extractor implements TarSink {
         if (typeof target === "string") {
           throw unsafeMember(e.name, `its link target is unsafe: ${target}`);
         }
-        const tkey = target.join("/");
+        const tkey = keyOf(target);
         if (target.length === 0 || !this.files.has(tkey)) {
           throw unsafeMember(
             e.name,
@@ -444,7 +469,7 @@ export class Extractor implements TarSink {
         }
         const path = this.parents(e.name, comps);
         if (this.clear(path)) throw this.isDirectory(path);
-        const src = `${this.root}/${tkey}`;
+        const src = below(Buffer.from(this.root), target);
         let ok = false;
         try {
           ok = fs.lstatSync(src).isFile();
@@ -455,7 +480,7 @@ export class Extractor implements TarSink {
         try {
           fs.linkSync(src, path);
         } catch (err) {
-          throw localError(path, err);
+          throw localError(shown(path), err);
         }
         this.files.add(key);
         this.counts.links++;
@@ -463,7 +488,7 @@ export class Extractor implements TarSink {
       }
       default:
         throw new IoError(
-          `${text(e.name)}: unsupported member type '${
+          `${shown(e.name)}: unsupported member type '${
             String.fromCharCode(e.kind)
           }'`,
         );
@@ -479,7 +504,7 @@ export class Extractor implements TarSink {
         o += fs.writeSync(cur.fd, bytes, o, bytes.length - o);
       }
     } catch (e) {
-      throw localError(cur.path, e);
+      throw localError(shown(cur.path), e);
     }
     this.counts.bytes += bytes.length;
   }
@@ -492,7 +517,7 @@ export class Extractor implements TarSink {
       fs.fchmodSync(cur.fd, cur.mode & 0o777);
       fs.futimesSync(cur.fd, cur.mtime, cur.mtime);
     } catch (e) {
-      throw localError(cur.path, e);
+      throw localError(shown(cur.path), e);
     } finally {
       fs.closeSync(cur.fd);
     }
@@ -518,7 +543,7 @@ export class Extractor implements TarSink {
         fs.chmodSync(d.path, d.mode & 0o777);
         fs.utimesSync(d.path, d.mtime, d.mtime);
       } catch (e) {
-        throw localError(d.path, e);
+        throw localError(shown(d.path), e);
       }
     }
     this.dirs = [];
