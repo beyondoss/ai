@@ -1,4 +1,4 @@
-//! A follower with nobody waiting looks at its job's log a little later (P4 still holds): every read that says
+//! A follower with nobody waiting looks at its job's log once in a rest (P4 still holds): every answer that says
 //! where the output ends looks for itself first. A line that is in the log when a read is asked for is in its
 //! answer.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -54,7 +54,7 @@ async fn a_read_made_after_a_line_is_in_the_log_is_never_short() {
             std::thread::sleep(Duration::from_micros(100));
         }
         // One way of asking a time, so that none is helped by another's look.
-        match i % 4 {
+        match i % 5 {
             0 => {
                 let path = format!("/v1/jobs/j/output?scope=s&offset={at}");
                 let v: Value = rest.call("GET", &path, &[], b"").await.json();
@@ -75,6 +75,11 @@ async fn a_read_made_after_a_line_is_in_the_log_is_never_short() {
                     .await
                     .json();
                 assert_eq!(v["outputEnd"].as_u64(), Some(end), "line {i}: get {v}");
+            }
+            3 => {
+                let body = json!({ "seen": 0 });
+                let v: Value = rest.json("PATCH", "/v1/jobs/j?scope=s", &body).await.json();
+                assert_eq!(v["outputEnd"].as_u64(), Some(end), "line {i}: patch {v}");
             }
             _ => {
                 let v: Value = rest

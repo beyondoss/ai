@@ -99,6 +99,8 @@ pub(super) struct Src {
     pub(super) scope: String,
     /// Kept from this request's first read of the output to its end.
     pub(super) pin: std::sync::OnceLock<output::Pin>,
+    /// Held by a follow that waits.
+    pub(super) watched: Option<output::Watched>,
     /// The memory of the last window, for the next: one for all of a request's sources, which it reads one at a
     /// time, so that a search over many programs holds no more than over one. Kept only while there is more to
     /// read.
@@ -211,6 +213,7 @@ impl Src {
             born,
             scope,
             pin: std::sync::OnceLock::new(),
+            watched: None,
             buf: Default::default(),
             mark: None,
             job,
