@@ -69,7 +69,8 @@ await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
 
 `sb.exec()` returns `stdout` and `stderr` as `Uint8Array` (`stdoutText` and `stderrText` are the lossy UTF-8 views). On the wire
 both are standard base64, so a `tar`, a `gzip` or a `cat` of a binary comes back intact. The file and job helpers decode output
-as text in one place (`text()` in `src/bytes.ts`).
+as text in one place (`text()` in `src/bytes.ts`). A program the command leaves running is killed when the command ends;
+`background` names each (`{ pid, argv0 }`). Run a server as a job instead.
 
 ### Files
 
@@ -83,7 +84,7 @@ execd's `code`.
 | `write(path, data, { ifUnchanged, createOnly })`            | atomic; makes parents; keeps owner and mode; writes through symlinks; answers the stat with its `etag`. A condition that fails is `PreconditionFailedError` |
 | `delete(path, { recursive })`                               | the path itself, never a link's target; a non-empty directory needs `recursive` (`directory_not_empty`); a path ending in `.` or `..` is refused            |
 | `mkdir(path)`                                               | `mkdir -p`, the one command: execd has no route for it                                                                                                      |
-| `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy }`                                        |
+| `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy, skippedUnreadable }`                     |
 | `search({ pattern, path, literal, ignoreCase, glob, ... })` | execd's one engine; skips ignored files unless `ignore: false`; `{ matches, truncated, truncatedBy, skippedUnreadable }`                                    |
 
 A read or list gives up after 120 s of silence; a write or upload after 600 s.
@@ -138,7 +139,7 @@ instead), and `stream` is `"pty"` for a terminal.
 | `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
 | `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
 | `job.remove()`                                                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
-| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin; a handle from `get` asks the sandbox where it is first                                                                                                               |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin, at most 128 KiB a write; a handle from `get` asks the sandbox where it is first                                                                                      |
 | `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                                       | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
 | `job.cursor` / `sb.jobs.resume(cursor)`                                                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
 | `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                                       | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
@@ -258,7 +259,8 @@ command with `env`. The transport asks once (`GET /v1/jobs`).
 ### Logs
 
 `sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
-`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. An entry of a type this version does not know, from a newer sandbox, is
+`{ type: "unknown", kind, raw }`, given in its place. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
 `until`, `tail`, `limit` (lines in all), `context`, `follow` and `allScopes`. Without `follow` it reads to the end.
 With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
 ends once that time has passed; leave the loop, or abort

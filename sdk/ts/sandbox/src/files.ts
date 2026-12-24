@@ -64,7 +64,11 @@ export type Truncation =
 /** One entry of a listing; `path` is relative to the directory listed. */
 export type DirEntry = Schemas["FileList"]["entries"][number];
 
-export type Listing = Truncation & { entries: DirEntry[] };
+export type Listing = Truncation & {
+  entries: DirEntry[];
+  /** Files and folders that could not be read, so may be missing from `entries`. */
+  skippedUnreadable: number;
+};
 
 export interface SearchQuery {
   /** A regex (Rust `regex` syntax), or plain text with `literal`. */

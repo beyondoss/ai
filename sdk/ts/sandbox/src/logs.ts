@@ -39,7 +39,17 @@ export type LogExited = Schemas["LogExited"];
 /** Output that is missing here: `bytes` of it, when the sandbox knows (not for a program that was removed). */
 export type LogGap = Schemas["LogGap"];
 
-export type LogEntry = Schemas["LogEntry"];
+/**
+ * An entry of a type this client does not know, from a newer sandbox: `kind` is its `type` and `raw` is all of it,
+ * unchecked. It is given in its place, so you learn there is something here which this version cannot read.
+ */
+export type LogUnknown = {
+  type: "unknown";
+  kind: string;
+  raw: Record<string, unknown>;
+};
+
+export type LogEntry = Schemas["LogEntry"] | LogUnknown;
 
 /** The query of `GET /v1/logs`: a parameter renamed or removed in the document fails the typecheck where it is set. */
 type Query = NonNullable<Operations["readLogs"]["parameters"]["query"]>;
@@ -576,8 +586,8 @@ function may<T>(
 }
 
 /**
- * One entry, member by member: what the document names and nothing else. An entry of a type this client does not know
- * cannot be given to a caller as a {@link LogEntry}, so it is `protocol`, as it has always been.
+ * One entry, member by member: what the document names and nothing else. A `type` this client does not know is a
+ * {@link LogUnknown}, so the read goes on past it; an entry whose `type` is not a string is `protocol`.
  */
 function entryOf(v: unknown): LogEntry {
   if (!isObject(v)) throw unreadableEntry(v);
@@ -651,7 +661,8 @@ function entryOf(v: unknown): LogEntry {
       return out;
     }
     default:
-      throw unreadableEntry(v);
+      if (typeof v.type !== "string") throw unreadableEntry(v);
+      return { type: "unknown", kind: v.type, raw: v };
   }
 }
 

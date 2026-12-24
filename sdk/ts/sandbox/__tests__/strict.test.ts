@@ -80,8 +80,8 @@ describe("a log entry is decoded field by field", () => {
       .toEqual([{ ...line, level: "warn", context_cut: true }]);
   });
 
-  it("refuses an entry of a type it does not know, as it always has", async () => {
-    await expect(read({ ...line, type: "new" })).rejects.toMatchObject({
+  it("refuses an entry whose type is not a string", async () => {
+    await expect(read({ ...line, type: 3 })).rejects.toMatchObject({
       kind: "protocol",
     });
   });

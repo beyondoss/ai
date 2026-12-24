@@ -51,7 +51,17 @@ export interface RunResult {
    * not say (exit code 124 alone does not tell: a command can exit 124 itself).
    */
   timedOut?: true;
+  /**
+   * Programs the command left running when it ended. They were killed: a one-shot command's processes end with it,
+   * and what should keep running is a job. Absent: it left none, or the sandbox's execd is older than this field.
+   */
+  background?: StoppedProcess[];
 }
+
+/** A process a command left running, which was killed. */
+export type StoppedProcess = NonNullable<
+  Schemas["ExecResult"]["background"]
+>[number];
 
 /** One frame of a streamed command. Heartbeats are not frames. */
 export type Frame =

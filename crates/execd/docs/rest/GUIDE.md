@@ -737,6 +737,7 @@ c "$H/v1/files/list?path=.&glob=*.rs"
 
 Without `glob`, one level. With `glob`, files only, at any depth (`depth=` limits it). `.gitignore` is honoured (`src/a.log` is
 ignored above), `.git` is skipped, and entries are sorted. `ignore=false` lists ignored files and `.git` too. `limit` is 1 to 10000 (default 1000); `truncated` tells you when it cut.
+`skipped_unreadable` is there when files or folders below `path` could not be read, so may be missing, and says how many.
 
 ### Search file contents
 

@@ -1479,6 +1479,13 @@ fn rel_text(root: &Path, p: &Path) -> String {
         .into_owned()
 }
 
+/// `skipped_unreadable`, absent when nothing was.
+fn mark_skipped(answer: &mut Value, skipped: u64) {
+    if skipped > 0 {
+        answer["skipped_unreadable"] = json!(skipped);
+    }
+}
+
 fn list(
     path: &Path,
     glob: Option<&str>,
@@ -1500,11 +1507,19 @@ fn list(
         skipped: 0,
         out: &*out,
     };
+    // Entries whose kind could not be asked; [`Spent::skipped`] has the directories.
+    let mut unreadable = 0u64;
     let mut visit = |p: &Path, _: u64| -> Result<bool, Fail> {
         fault::point_blocking(At::SearchVisit, Who::Execd);
-        // Kind and size are the target's; a link to nothing is not listed.
-        let Ok(m) = std::fs::metadata(p) else {
-            return Ok(false);
+        // Kind and size are the target's. A link to nothing is not listed, and one that cannot be asked is counted.
+        let m = match std::fs::metadata(p) {
+            Ok(m) => m,
+            Err(e) => {
+                if glob.is_none() || pat.admits(p, false) {
+                    unreadable += u64::from(e.kind() != io::ErrorKind::NotFound);
+                }
+                return Ok(false);
+            }
         };
         if glob.is_some() && (m.is_dir() || !pat.admits(p, false)) {
             return Ok(false);
@@ -1529,8 +1544,10 @@ fn list(
     } else {
         over_limit.then_some(Cut::Limit)
     };
+    let skipped = unreadable + spent.skipped;
     let mut answer = json!({"entries": entries});
     mark_cut(&mut answer, cause);
+    mark_skipped(&mut answer, skipped);
     reply_json(out, 200, Vec::new(), &answer)
 }
 
@@ -1825,9 +1842,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
     let cause = cut_cause(found.truncated, scan_cut);
     let mut answer = json!({"matches": found.hits});
     mark_cut(&mut answer, cause);
-    if found.skipped > 0 {
-        answer["skipped_unreadable"] = json!(found.skipped);
-    }
+    mark_skipped(&mut answer, found.skipped);
     reply_json(out, 200, Vec::new(), &answer)
 }
 

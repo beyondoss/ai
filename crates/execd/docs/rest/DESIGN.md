@@ -132,7 +132,9 @@ Response shapes (exact; tests assert these and nothing looser):
   included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`);
   `ignore=false`, on list and search, honours none and walks `.git` (a folder listing shows what is in the folder). A glob without `/`
   matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs). A folder that
-  can be read but not entered is `permission_denied`, not empty. The walk reads at most
+  can be read but not entered is `permission_denied`, not empty. `skipped_unreadable` (absent when none) counts the files
+  and folders below `path` that could not be read, as search's does: a folder that cannot be listed (with `depth` or
+  `glob`), and an entry whose kind cannot be asked (a link into a shut folder). The walk reads at most
   200,000 entries, as search's: then `truncated_by: "scan"`.
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`;

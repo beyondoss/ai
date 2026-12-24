@@ -54,6 +54,7 @@ import {
   type SearchRouteQuery,
   silenceMs,
   type StdinWritten,
+  type StoppedProcess,
   type StreamOptions,
   type Survivor,
   type Transport,
@@ -127,6 +128,11 @@ interface Exchange {
   /** The caller's {@link AbortSignal} fired (not the client's own deadline). */
   aborted(): boolean;
 }
+
+/** What one read of a body gives. Named through the reader: the DOM's own name for it is not in Node's types. */
+type BodyRead = Awaited<
+  ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>
+>;
 
 /** One HTTP request of this client. */
 export interface Request {
@@ -605,7 +611,7 @@ export class HttpTransport implements Transport {
   async readBeat(
     reader: ReadableStreamDefaultReader<Uint8Array>,
     silenceLimit: number,
-  ): Promise<ReadableStreamReadResult<Uint8Array>> {
+  ): Promise<BodyRead> {
     let silence: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
@@ -707,7 +713,7 @@ export class HttpTransport implements Transport {
             `exec endpoint ${this.url}: a frame exceeded ${MAX_LINE} bytes without a newline`,
           );
         }
-        let next: ReadableStreamReadResult<Uint8Array>;
+        let next: BodyRead;
         try {
           next = await this.readBeat(reader, silenceLimit);
         } catch (e) {
@@ -853,7 +859,11 @@ class HttpFiles implements FileRoutes {
       if (typeof symlink === "string") entry.symlink = symlink;
       return entry;
     });
-    return { entries, ...this.truncation(v) };
+    return {
+      entries,
+      skippedUnreadable: this.skippedUnreadable(v.skipped_unreadable),
+      ...this.truncation(v),
+    };
   }
 
   async search(query: SearchRouteQuery): Promise<SearchResult> {
@@ -871,11 +881,17 @@ class HttpFiles implements FileRoutes {
       ) throw this.malformed("a match");
       return { path, line, text: content, isMatch };
     });
-    const { skipped_unreadable: skipped = 0 } = v;
-    if (typeof skipped !== "number") {
-      throw this.malformed("`skipped_unreadable`");
-    }
-    return { matches, skippedUnreadable: skipped, ...this.truncation(v) };
+    return {
+      matches,
+      skippedUnreadable: this.skippedUnreadable(v.skipped_unreadable),
+      ...this.truncation(v),
+    };
+  }
+
+  /** `skipped_unreadable`, which execd leaves out when nothing was. */
+  private skippedUnreadable(n: unknown = 0): number {
+    if (typeof n !== "number") throw this.malformed("`skipped_unreadable`");
+    return n;
   }
 
   async uploadArchive(
@@ -1179,7 +1195,24 @@ export function decodeOutput(
     stdout,
     stderr,
     ...(v.timed_out === true ? { timedOut: true } : {}),
+    ...(v.background === undefined
+      ? {}
+      : { background: stoppedOf(v.background, url) }),
   };
+}
+
+function stoppedOf(v: unknown, url: string): StoppedProcess[] {
+  const malformed = () =>
+    new ProtocolError(
+      `exec endpoint ${url}: \`background\` is not a list of {pid, argv0}`,
+    );
+  if (!Array.isArray(v)) throw malformed();
+  return v.map((p: unknown) => {
+    if (!isObject<StoppedProcess>(p)) throw malformed();
+    const { pid, argv0 } = p;
+    if (typeof pid !== "number" || typeof argv0 !== "string") throw malformed();
+    return { pid, argv0 };
+  });
 }
 
 function b64Output(field: string, s: unknown, url: string): Uint8Array {

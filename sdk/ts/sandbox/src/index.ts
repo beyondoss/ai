@@ -22,6 +22,7 @@ export type {
   RunOptions,
   RunResult,
   StdinWritten,
+  StoppedProcess,
   StreamOptions,
   Survivor,
   Transport,
@@ -87,6 +88,7 @@ export type {
   LogLine,
   LogsOptions,
   LogStarted,
+  LogUnknown,
 } from "./logs.js";
 export { REGEXP_WINDOW } from "./match-output.js";
 

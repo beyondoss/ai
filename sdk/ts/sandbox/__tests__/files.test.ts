@@ -143,6 +143,15 @@ d("files over /v1", () => {
     );
   });
 
+  it("says how much a listing could not read", async () => {
+    const sb = await connect();
+    const dir = scratch();
+    mkdirSync(`${dir}/shut`, { mode: 0o000 });
+    writeFileSync(`${dir}/a`, "x");
+    expect((await sb.files.list(dir)).skippedUnreadable).toBe(0);
+    expect((await sb.files.list(dir, { depth: 2 })).skippedUnreadable).toBe(1);
+  });
+
   it("searches in execd, with context, limits, what it skipped and its errors", async () => {
     const sb = await connect();
     const dir = scratch();

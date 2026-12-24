@@ -1283,7 +1283,13 @@ fn entries(a: &Answer) -> Vec<Value> {
         .collect();
     // `truncated_by` is there exactly when the answer is cut.
     let cut = v["truncated"].as_bool().expect("truncated");
-    assert_eq!(top.len(), 2 + usize::from(cut), "members {top:?}");
+    // `skipped_unreadable` is there only when something was skipped.
+    let skipped = v.get("skipped_unreadable").is_some_and(|n| n != 0);
+    assert_eq!(
+        top.len(),
+        2 + usize::from(cut) + usize::from(skipped),
+        "members {top:?}"
+    );
     assert_eq!(v.get("truncated_by").is_some(), cut, "{v}");
     let list = v["entries"].as_array().expect("entries array").clone();
     for e in &list {
@@ -2008,6 +2014,47 @@ async fn search_says_how_much_it_could_not_read() {
     // What was asked for is not skipped: it is the error.
     is_err(&root_file, 403, "permission_denied");
     is_err(&root_dir, 403, "permission_denied");
+}
+
+/// row: 23
+#[tokio::test]
+async fn list_says_how_much_it_could_not_read() {
+    let fx = Fx::new();
+    assert_ne!(
+        std::fs::metadata(&fx.work).unwrap().uid(),
+        0,
+        "this test must not run as root"
+    );
+    std::fs::create_dir_all(fx.p("l/shut")).unwrap();
+    std::fs::write(fx.p("l/ok.txt"), "x").unwrap();
+    std::fs::write(fx.p("l/shut/in.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("shut/in.txt", fx.p("l/into.txt")).unwrap();
+    std::os::unix::fs::symlink("nowhere", fx.p("l/gone.txt")).unwrap();
+    let mode = |m| {
+        std::fs::set_permissions(fx.p("l/shut"), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    let base = fx.rel("l");
+    let ask = |key: &'static str, value: &'static str| {
+        let (fx, base) = (&fx, &base);
+        async move {
+            fx.get("/v1/files/list", &[("path", base), (key, value)], &[])
+                .await
+        }
+    };
+    let deep = ask("depth", "3").await;
+    let globbed = ask("glob", "*.txt").await;
+    let flat = ask("depth", "1").await;
+    mode(0o755);
+    // The shut folder and the link into it are counted; the link to nothing is only gone.
+    assert_eq!(entry_names(&entries(&deep)), ["ok.txt", "shut"]);
+    assert_eq!(deep.json()["skipped_unreadable"], 2);
+    assert_eq!(entry_names(&entries(&globbed)), ["ok.txt"]);
+    assert_eq!(globbed.json()["skipped_unreadable"], 2);
+    // Depth 1 never enters the folder: only the link is out of reach.
+    assert_eq!(flat.json()["skipped_unreadable"], 1);
+    let open = ask("depth", "3").await;
+    assert!(open.json().get("skipped_unreadable").is_none());
 }
 
 /// row: 24
