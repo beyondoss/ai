@@ -96,6 +96,34 @@ fn blocks_a_server(point: &str) -> bool {
             .any(|r| r.name == point && r.form == Form::Blocking)
 }
 
+/// The point at which execd is seen to have accepted a stop: nothing signalled yet.
+const ACCEPTED: &str = "stop.accepted";
+
+/// What becomes of an effect that is due.
+#[derive(Debug, PartialEq, Eq)]
+enum Owed {
+    Wait,
+    /// Judged: it happened, or it did not in time.
+    Report,
+    /// Nobody was owed it.
+    Forgive,
+}
+
+/// `late`: the bound has passed. `left`: the request ended unanswered. `accepted`: execd was seen to
+/// accept the stop, which it then carries out with or without its client. `ending`: the command has
+/// already caught the signal that ends it, so no other is there to be caught.
+fn owed(happened: bool, late: bool, left: bool, accepted: bool, ending: bool) -> Owed {
+    if happened {
+        Owed::Report
+    } else if !late {
+        Owed::Wait
+    } else if ending || (left && !accepted) {
+        Owed::Forgive
+    } else {
+        Owed::Report
+    }
+}
+
 /// What a stop or a signal sent while the disk is held must still do, within [`PROBE_BOUND_MS`] (P2,
 /// P7).
 struct Due {
@@ -166,6 +194,10 @@ struct JobSeen {
     /// The Finish steps waiting for it to exit.
     finishing: Vec<u32>,
     told: bool,
+    /// SIGTERM does not end it.
+    ignores_term: bool,
+    /// It caught a SIGTERM that ends it.
+    ending: bool,
 }
 
 struct Life {
@@ -619,6 +651,8 @@ impl Director<'_> {
                     }
                     Witness::Signalled { run } => {
                         self.doomed.insert(run.clone());
+                        let job = self.jobs.entry(run.clone()).or_default();
+                        job.ending = !job.ignores_term;
                     }
                     _ => {}
                 }
@@ -718,9 +752,14 @@ impl Director<'_> {
                 }
             }
         }
+        // A command that starts after calm was not there to be told to end with the others.
+        let late = self.calm && !self.doomed.contains(&run) && !self.unanswered(&run);
         let job = self.jobs.entry(run).or_default();
+        job.told |= late;
         job.connected = true;
         if !daemon {
+            job.ignores_term = go.ignores_term;
+            job.ending = false;
             let _ = control.send(serde_json::to_string(&go).unwrap_or_default());
         }
         if job.told {
@@ -821,7 +860,7 @@ impl Director<'_> {
 
     fn arrived(&mut self, a: Arrival) {
         self.heard = Instant::now();
-        if a.point == "stop.accepted"
+        if a.point == ACCEPTED
             && let Some(run) = self.run_at(&a)
         {
             self.accepted.push((run, self.events.len()));
@@ -1146,8 +1185,12 @@ impl Director<'_> {
             Op::Signal { run, signal } => (run, (signal != "SIGKILL").then_some(signal.as_str())),
             _ => return,
         };
-        // A command told to end may go before anything reaches it.
-        let there = self.jobs.get(run).is_some_and(|j| j.ran && !j.told);
+        // A command told to end may go before anything reaches it, and one that caught the signal that
+        // ends it is owed no other (`SIGKILL` is still owed: what it left behind must go).
+        let there = self
+            .jobs
+            .get(run)
+            .is_some_and(|j| j.ran && !j.told && !(signal.is_some() && j.ending));
         if !there || self.machine.of_run(run).is_empty() {
             return;
         }
@@ -1182,22 +1225,24 @@ impl Director<'_> {
                 }),
             };
             let took = due.since.elapsed();
-            if !happened && took < Duration::from_millis(PROBE_BOUND_MS) {
-                waiting.push(due);
-                continue;
-            }
-            // A client that left before execd took its request up is owed nothing. A stop execd did
-            // accept is carried out with or without its client.
-            let unanswered = self
+            // A client that left before execd took its request up is owed nothing.
+            let left = self
                 .calls
                 .get(&due.call)
                 .is_some_and(|c| !c.open && c.answer.is_none());
-            let taken = self
+            let accepted = self
                 .accepted
                 .iter()
                 .any(|(run, at)| *run == due.run && *at >= due.from);
-            if !happened && unanswered && !taken {
-                continue;
+            let ending = due.signal.is_some() && self.jobs.get(&due.run).is_some_and(|j| j.ending);
+            let late = took >= Duration::from_millis(PROBE_BOUND_MS);
+            match owed(happened, late, left, accepted, ending) {
+                Owed::Wait => {
+                    waiting.push(due);
+                    continue;
+                }
+                Owed::Forgive => continue,
+                Owed::Report => {}
             }
             let stops = self
                 .calls
@@ -2215,7 +2260,20 @@ fn unexplained<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{blocks_a_server, unexplained};
+    use super::{ACCEPTED, Owed, TABLE, blocks_a_server, owed, unexplained};
+
+    #[test]
+    fn a_stop_execd_accepted_is_owed_after_its_client_left() {
+        let (happened, late, left, accepted, ending) = (false, true, true, true, false);
+        assert_eq!(owed(happened, late, left, accepted, ending), Owed::Report);
+        assert_eq!(owed(false, false, true, false, false), Owed::Wait);
+        assert_eq!(owed(false, true, true, false, false), Owed::Forgive);
+        // A client still waiting is owed it whether or not execd was seen to take it up.
+        assert_eq!(owed(false, true, false, false, false), Owed::Report);
+        assert_eq!(owed(false, true, false, true, true), Owed::Forgive);
+        // Without the point, no left stop would ever be owed.
+        assert!(TABLE.iter().any(|r| r.name == ACCEPTED), "{ACCEPTED}");
+    }
 
     /// Only a step a serving thread makes is the director's own block: a held effect stays execd's to answer
     /// for, wherever it is made, and so does a step made off those threads.

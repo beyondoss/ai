@@ -261,11 +261,33 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether `run`'s keeper died writing a segment's header, and its job was listed as lost: what it had not
-    /// yet written went with the keeper. Excuses only an end told over a gap.
-    fn keeper_died_at_a_header(&self, run: &str) -> bool {
-        self.h.events.iter().any(|e| {
-            matches!(e, Event::Injected { point, fault: PointFault::Die, .. } if point == "log.header")
+    /// Whether the keeper that held `run` (of the incarnation in `span`) died, and the job was listed as
+    /// lost: what the keeper had not yet written went with it. Excuses only an end told over a gap. A
+    /// job that ran only after the death was never that keeper's.
+    fn lost_with_its_keeper(&self, run: &str, span: &Range<usize>) -> bool {
+        // Held: that keeper was asked to spawn it, or it was already seen running. A job's first record
+        // can come in after the death its keeper was told to die.
+        let held = |died: usize| {
+            let spawned = self.points.iter().any(|(at, name, id)| {
+                *at < died
+                    && *name == "keeper.exec"
+                    && self.calls.iter().any(|c| {
+                        Some(c.id) == *id
+                            && span.contains(&c.sent)
+                            && matches!(c.op, Op::Start { run: r, .. } if r == run)
+                    })
+            });
+            spawned
+                || self.seen.iter().any(|(at, w)| {
+                    *at < died
+                        && span.contains(at)
+                        && matches!(w, Witness::Ran { run: r, .. } | Witness::Wrote { run: r, .. } if r == run)
+                })
+        };
+        self.h.events.iter().enumerate().any(|(died, e)| {
+            matches!(e, Event::Injected { point, fault: PointFault::Die, .. }
+                if point == "keeper.exec" || point == "log.header")
+                && held(died)
         }) && self.calls.iter().any(|c| {
             matches!(c.answer, Some((_, Answer::Rows(rows)))
                 if rows.iter().any(|r| r.run == run && r.ended == Some(LOST)))
@@ -889,7 +911,9 @@ fn served_right(
                         && (ix.removal_not_saved(run, at) || ix.removal_halved(run, at)))
                     || (from > asked
                         && chunks.iter().all(|k| k.data.is_empty())
-                        && ix.keeper_died_at_a_header(run))
+                        // What the log already served is owed, keeper or none.
+                        && served.keys().next_back().is_none_or(|last| last < asked)
+                        && ix.lost_with_its_keeper(run, span))
                     || ix.output_dropped(run)))
         {
             v.accuse(
