@@ -1446,7 +1446,9 @@ interleave. An unterminated last line of a running job is not delivered until it
 
 **Tail** (`tail: N`, not with `cursor` or `limit`). The reader finds where the newest `N` matching lines begin by
 scanning logs backwards from their ends (8 KiB, then doubling), the runs with the newest output first, and stops when no
-unread line could be newer than the oldest it holds (`tail_reads`); it keeps keys and sizes, not text. From there it
+unread line could be newer than the oldest it holds (`tail_reads`); it keeps keys and sizes, not text. It keeps the
+lines it holds from before a loss, and reads from the loss's start when its gap is on the page; a run ending in a loss is
+ordered by that end. From there it
 reads forward as any resume does, so the answer is every entry from the oldest of those lines on, `started` and `exited`
 among them whether or not the job printed; with fewer than `N` lines it is everything kept. Lines past 1 MiB of text are
 left out, and the cursor frame says where the answer begins (`before`; REST also says `more`). No parameter takes
