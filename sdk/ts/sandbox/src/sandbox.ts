@@ -1,8 +1,8 @@
 import { download, upload } from "./bulk.js";
-import type { Transfer, UploadOptions } from "./bulk.js";
+import type { Transfer } from "./bulk.js";
 import { text, utf8 } from "./bytes.js";
 import { Files } from "./files.js";
-import type { Capabilities, FilesOptions } from "./files.js";
+import type { FilesOptions } from "./files.js";
 import { HttpTransport } from "./http.js";
 import type { HttpTransportOptions } from "./http.js";
 import { Jobs } from "./jobs.js";
@@ -15,7 +15,13 @@ import type {
 } from "./log-stats.js";
 import { Logs } from "./logs.js";
 import type { LogsOptions } from "./logs.js";
-import type { Frame, RunOptions, RunResult, Transport } from "./transport.js";
+import type {
+  Frame,
+  RunOptions,
+  RunResult,
+  StreamOptions,
+  Transport,
+} from "./transport.js";
 
 /**
  * What {@link Sandbox.exec} returns: the command's output as **bytes**, plus the same decoded as
@@ -26,7 +32,7 @@ export interface ExecResult extends RunResult {
   stderrText: string;
 }
 
-/** Options of {@link Sandbox.exec} and {@link Sandbox.stream}; `stdin` may be text. */
+/** Options of {@link Sandbox.exec}; `stdin` may be text. */
 export interface ExecOptions extends Omit<RunOptions, "stdin"> {
   stdin?: Uint8Array | string;
 }
@@ -62,38 +68,32 @@ export class Sandbox {
   }
 
   /**
-   * Connect to an exec endpoint (`{url, token}`) or wrap your own transport (`{transport}`), and
-   * probe once. A bad URL or token fails here. For a transport you already hold with no probe,
-   * use {@link Sandbox}’s constructor.
+   * Connect to an exec endpoint (`{url, token}`) or wrap your own transport (`{transport}`). A bad URL or token
+   * of an endpoint fails here, with one request. For a transport you already hold, use {@link Sandbox}’s
+   * constructor.
    */
   static async connect(options: ConnectOptions): Promise<Sandbox> {
-    const transport = "transport" in options
-      ? options.transport
-      : new HttpTransport(options);
-    const sandbox = new Sandbox(transport, {
+    let transport: Transport;
+    if ("transport" in options) {
+      transport = options.transport;
+    } else {
+      const http = new HttpTransport(options);
+      await http.proveV1();
+      transport = http;
+    }
+    return new Sandbox(transport, {
       files: options.files,
       scope: options.scope,
     });
-    await sandbox.capabilities();
-    return sandbox;
-  }
-
-  /** What the sandbox's environment offers (probed once, cached). Delegates to {@link Files.capabilities}. */
-  capabilities(): Promise<Capabilities> {
-    return this.files.capabilities();
   }
 
   /**
    * Copy local files into the sandbox directory `remoteDir` as a tar stream (created if missing).
    * `sources` is a directory (its contents land directly in `remoteDir`) or a list of paths (each
-   * under its base name). Modes and symlinks are kept; nothing is followed.
+   * under its base name). Modes and symlinks are kept; nothing is followed. All of it, or nothing.
    */
-  upload(
-    sources: string | string[],
-    remoteDir: string,
-    options?: UploadOptions,
-  ): Promise<Transfer> {
-    return upload(this.transport, sources, remoteDir, options);
+  upload(sources: string | string[], remoteDir: string): Promise<Transfer> {
+    return upload(this.transport, sources, remoteDir);
   }
 
   /**
@@ -152,7 +152,7 @@ export class Sandbox {
   stream(
     command: string,
     args: string[] = [],
-    options: RunOptions = {},
+    options: StreamOptions = {},
   ): AsyncIterable<Frame> {
     return this.transport.stream(command, args, options);
   }

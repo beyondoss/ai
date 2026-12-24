@@ -204,7 +204,8 @@ not apply to it. The number of requests is bounded by `max_in_flight`. A client 
 thread, and is cut off after 60 s without progress (a stalled write holds its path until then). List and search read at most 200,000 entries
 (`truncated_by: "scan"`); search at most 256 MiB.
 
-List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file), skip `.git`, and give
+List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file) and skip `.git`
+(with `ignore=false` they read no ignore file and walk `.git` too), and give
 entries in depth-first order sorted by name, as `ignore` does; search matches with `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Both walk with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them (the scan budget must count them) and opens ignore files in a way a FIFO blocks. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
@@ -222,6 +223,9 @@ The idle time is the only bound on a download whose client is there and takes no
 sooner, as on any answer ("A vanished peer, and a slow one").
 
 The ETag hashes the whole file before the first byte, so a read's first byte waits for it: `sha2`'s `asm` feature on arm64.
+A read or stat with `etag=false` hashes nothing and sends no ETag, for a caller that will put no condition on it (with a
+condition header it is `400`). A `Range` with `If-Range` is served only when it names the current ETag exactly (`fsops::select`);
+anything else is the whole file, so a resumed download never joins two versions.
 
 ### Archive (`rest/archive.rs`, K5)
 

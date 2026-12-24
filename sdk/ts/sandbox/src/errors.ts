@@ -78,8 +78,8 @@ function inherited(e: SandboxError): SandboxError | undefined {
 }
 
 /**
- * `error`, carrying what the answer with this status and body said: its `code` (`/v1` puts it in `error.code`, the
- * RPC in `code`, and for the rest the RPC's sentence, which is its contract, names it), a `hint` and `Retry-After`.
+ * `error`, carrying what the answer with this status and body said: its `code` (`/v1` puts it in `error.code`), a
+ * `hint` and `Retry-After`.
  */
 export function withAnswer<E extends SandboxError>(
   error: E,
@@ -89,55 +89,21 @@ export function withAnswer<E extends SandboxError>(
 ): E {
   let code: string | undefined;
   let hint: string | undefined;
-  let said = "";
   let v: unknown;
   try {
     v = JSON.parse(body);
   } catch {
-    said = body.trim();
+    // Not JSON: a proxy's own page names no code.
   }
   if (typeof v === "object" && v !== null) {
     const inner = "error" in v ? v.error : undefined;
     const holder = typeof inner === "object" && inner !== null ? inner : v;
     if ("code" in holder && typeof holder.code === "string") code = holder.code;
     if ("hint" in holder && typeof holder.hint === "string") hint = holder.hint;
-    if (typeof inner === "string") said = inner;
   }
-  code ??= codeOfSentence(said);
   if (code === undefined && status === 401) code = "unauthorized";
   error.wire = { status, code, hint, retryAfterS };
   return error;
-}
-
-/** The RPC's refusal sentences (execd's `Refused` table), each with the `/v1` code of the same refusal. */
-const SENTENCES: readonly (readonly [string, string])[] = [
-  ["no such job", "job_not_found"],
-  ["bad job id", "invalid_job_id"],
-  ["bad job name", "invalid_job_name"],
-  ["pty: ", "invalid_pty"],
-  ["bad idempotency key", "invalid_idempotency_key"],
-  ["retain_bytes: an integer", "invalid_retain_bytes"],
-  ["retain_bytes: the running jobs", "retain_over_budget"],
-  ["a running job has the name", "name_taken"],
-  ["unsupported signal", "unsupported_signal"],
-  ["refused notify", "invalid_notify"],
-  ["the key was used", "key_conflict"],
-  ["the job exists", "job_exists"],
-  ["stdin is closed", "stdin_closed"],
-  ["the job has no stdin", "no_stdin"],
-  ["the terminal hung up", "terminal_hung_up"],
-  ["the job has no terminal", "no_terminal"],
-  ["the job has ended", "job_ended"],
-  ["the terminal's keeper is not reading", "terminal_stalled"],
-  ["the job has not started yet", "job_starting"],
-  ["write too large", "too_large"],
-  ["too many writes", "too_many_writes"],
-  ["no pseudo-terminal is free", "no_terminal_free"],
-];
-
-function codeOfSentence(said: string): string | undefined {
-  if (said === "gap") return "gap";
-  return SENTENCES.find(([start]) => said.startsWith(start))?.[1];
 }
 
 /** The sandbox sends no hint, so the client says what to do next for the codes where there is something to do. */
@@ -297,10 +263,28 @@ export class IoError extends SandboxError {
   }
 }
 
-/** `writeIfUnchanged`: the file's mtime is not the expected one. */
+/** What is there refuses the change: a directory that is not empty, a job that exists. */
 export class ConflictError extends SandboxError {
   constructor(detail: string, options?: { cause?: unknown }) {
     super("conflict", detail, options);
+  }
+}
+
+/** A write's `ifUnchanged` or `createOnly` did not hold: nothing was written. */
+export class PreconditionFailedError extends ConflictError {}
+
+/** An upload puts a file where a directory is, or the reverse: nothing was changed. */
+export class ArchiveConflictError extends ConflictError {}
+
+/** An upload failed while it was being applied: `applied` paths are in place, `notApplied` are not. */
+export class PartialUploadError extends IoError {
+  readonly applied: string[];
+  readonly notApplied: string[];
+
+  constructor(detail: string, applied: string[], notApplied: string[]) {
+    super(detail);
+    this.applied = applied;
+    this.notApplied = notApplied;
   }
 }
 

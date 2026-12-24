@@ -81,6 +81,9 @@ command), and run `mise run test:clients`; fix what fails, and do not edit a
 scenario to make a client pass: a scenario is wrong only if the reference check
 says so.
 
+The TypeScript client's file calls differ from the shared contract on purpose (its `write` makes parents, for one).
+Its driver alone bridges that, in `sdk/ts/sandbox/src/driver-files.ts`, which lists each difference.
+
 ## Adding a backend
 
 A backend is a URL (and a bearer, if it has one) of an exec endpoint, and a

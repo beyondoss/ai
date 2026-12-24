@@ -22,6 +22,7 @@ import { decodeJobLine } from "./http.js";
 import type { JobLine } from "./http.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { Fault, KEvent, KState } from "./kernel/kernel.js";
+import { unref } from "./time.js";
 import type {
   AttachOptions,
   JobFrame,
@@ -143,7 +144,7 @@ const sleep = (ms: number, abort: Promise<void>): Promise<void> =>
   Promise.race([
     new Promise<void>((resolve) => {
       const t = setTimeout(resolve, ms);
-      (t as { unref?: () => void }).unref?.();
+      unref(t);
     }),
     abort,
   ]);

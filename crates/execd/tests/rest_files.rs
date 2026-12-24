@@ -588,6 +588,20 @@ async fn get_errors_are_structured() {
 
 /// row: 18
 #[tokio::test]
+async fn list_of_a_folder_that_cannot_be_entered_is_403_not_empty() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.p("shut")).unwrap();
+    std::fs::write(fx.p("shut/f"), b"x").unwrap();
+    std::fs::set_permissions(fx.p("shut"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    let path = fx.rel("shut");
+    let a = fx
+        .get("/v1/files/list", &[("path", path.as_str())], &[])
+        .await;
+    std::fs::set_permissions(fx.p("shut"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    is_err(&a, 403, "permission_denied");
+}
+
+#[tokio::test]
 async fn get_unreadable_file_is_403() {
     let fx = Fx::new();
     assert_ne!(
@@ -634,6 +648,121 @@ async fn put_creates_replaces_and_makes_parents() {
     assert_eq!(a.status, 201, "{}", String::from_utf8_lossy(&a.body));
     assert_stat(&a.json(), &fx.abs("abs.txt"), &fx.p("abs.txt"), true);
     assert_eq!(std::fs::read(fx.p("abs.txt")).unwrap(), b"abs");
+}
+
+/// `etag=false` on a read and a stat: the same bytes and the same object, and no ETag anywhere.
+#[tokio::test]
+async fn etag_false_answers_without_an_etag() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("e"), b"0123456789").unwrap();
+    let path = fx.rel("e");
+    let q = [("path", path.as_str()), ("etag", "false")];
+    for (headers, status, body) in [
+        (&[][..], 200, "0123456789"),
+        (&[("Range", "bytes=2-5")][..], 206, "2345"),
+    ] {
+        let a = fx.get("/v1/files", &q, headers).await;
+        assert_eq!(a.status, status, "{}", String::from_utf8_lossy(&a.body));
+        assert_eq!(a.body, body.as_bytes());
+        assert_eq!(a.header("etag"), None);
+    }
+    // No stated size (`/proc`).
+    let a = fx
+        .get(
+            "/v1/files",
+            &[("path", "/proc/version"), ("etag", "false")],
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.body, std::fs::read("/proc/version").unwrap());
+    assert_eq!(a.header("etag"), None);
+
+    let plain = fx.get("/v1/files/stat", &[("path", &path)], &[]).await;
+    let bare = fx.get("/v1/files/stat", &q, &[]).await;
+    assert_eq!(bare.status, 200, "{}", String::from_utf8_lossy(&bare.body));
+    assert_eq!(bare.header("etag"), None);
+    let mut want = plain.json();
+    assert!(want.as_object_mut().unwrap().remove("etag").is_some());
+    assert_eq!(bare.json(), want);
+    // `true` is the default.
+    let a = fx
+        .get("/v1/files/stat", &[("path", &path), ("etag", "true")], &[])
+        .await;
+    assert_eq!(a.json(), plain.json());
+}
+
+/// A condition needs the ETag the request says it does not want: refused on both routes, never ignored.
+#[tokio::test]
+async fn etag_false_with_a_condition_is_400() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("e"), b"x").unwrap();
+    let path = fx.rel("e");
+    for route in ["/v1/files", "/v1/files/stat"] {
+        for name in ["If-Match", "If-None-Match", "If-Range"] {
+            let a = fx
+                .get(route, &[("path", &path), ("etag", "false")], &[(name, "*")])
+                .await;
+            is_err(&a, 400, "invalid_request");
+        }
+        let a = fx.get(route, &[("path", &path), ("etag", "no")], &[]).await;
+        is_err(&a, 400, "invalid_request");
+    }
+    let a = fx
+        .put(
+            "/v1/files",
+            &[("path", &path), ("etag", "false")],
+            &[],
+            b"y",
+        )
+        .await;
+    is_err(&a, 400, "invalid_request");
+    assert_eq!(std::fs::read(fx.p("e")).unwrap(), b"x");
+}
+
+/// `If-Range` (RFC 9110 13.1.5): the range only while the file is still the one the client has, else the whole
+/// file, so a resumed download never joins two versions.
+#[tokio::test]
+async fn if_range_gives_the_range_only_on_a_strong_match() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("r"), b"0123456789").unwrap();
+    let path = fx.rel("r");
+    let q = [("path", path.as_str())];
+    let tag = |a: &Answer| a.header("etag").unwrap().to_owned();
+    let old = tag(&fx.get("/v1/files", &q, &[]).await);
+    let ranged = [("Range", "bytes=5-"), ("If-Range", old.as_str())];
+    let a = fx.get("/v1/files", &q, &ranged).await;
+    assert_eq!((a.status, a.body.as_slice()), (206, &b"56789"[..]));
+
+    std::fs::write(fx.p("r"), b"abcdefghij").unwrap();
+    let new = tag(&fx.get("/v1/files", &q, &[]).await);
+    let weak = format!("W/{new}");
+    let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    for stale in [old.as_str(), weak.as_str(), date, "*"] {
+        let a = fx
+            .get(
+                "/v1/files",
+                &q,
+                &[("Range", "bytes=5-"), ("If-Range", stale)],
+            )
+            .await;
+        assert_eq!(
+            (a.status, a.body.as_slice()),
+            (200, &b"abcdefghij"[..]),
+            "{stale}"
+        );
+        assert_eq!(a.header("content-range"), None);
+        assert_eq!(tag(&a), new);
+    }
+    // A range past the end of a file that has changed is ignored too, not `416`.
+    let a = fx
+        .get(
+            "/v1/files",
+            &q,
+            &[("Range", "bytes=50-"), ("If-Range", old.as_str())],
+        )
+        .await;
+    assert_eq!((a.status, a.body.len()), (200, 10));
 }
 
 /// row: 19
@@ -1348,6 +1477,62 @@ fn tree(fx: &Fx) {
         std::fs::write(fx.p(f), b"x").unwrap();
     }
     std::fs::write(fx.p("t/.gitignore"), b"ignored/\n*.log\n").unwrap();
+}
+
+/// `ignore=false`: what the ignore files name is listed and searched, and `.git` with it; `true` is the
+/// default.
+#[tokio::test]
+async fn ignore_false_lists_and_searches_everything() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.p("i/.git")).unwrap();
+    std::fs::create_dir_all(fx.p("i/built")).unwrap();
+    std::fs::write(fx.p("i/.gitignore"), "built/\n*.log\n").unwrap();
+    for f in ["i/.git/HEAD", "i/built/out", "i/a.log", "i/a.rs"] {
+        std::fs::write(fx.p(f), "needle\n").unwrap();
+    }
+    let base = fx.rel("i");
+    let paths = |a: &Answer, key: &str| -> Vec<String> {
+        assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+        a.json()[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let honoured = [".gitignore", "a.rs"];
+    let every = [
+        ".git",
+        ".git/HEAD",
+        ".gitignore",
+        "a.log",
+        "a.rs",
+        "built",
+        "built/out",
+    ];
+    for (ignore, want) in [
+        (&[][..], &honoured[..]),
+        (&[("ignore", "true")][..], &honoured[..]),
+        (&[("ignore", "false")][..], &every[..]),
+    ] {
+        let mut q = vec![("path", base.as_str()), ("depth", "3")];
+        q.extend_from_slice(ignore);
+        let a = fx.get("/v1/files/list", &q, &[]).await;
+        assert_eq!(paths(&a, "entries"), want, "{ignore:?}");
+    }
+    let q = [("path", base.as_str()), ("q", "needle")];
+    let a = fx.get("/v1/files/search", &q, &[]).await;
+    assert_eq!(paths(&a, "matches"), ["a.rs"]);
+    let q = [q[0], q[1], ("ignore", "false")];
+    let a = fx.get("/v1/files/search", &q, &[]).await;
+    assert_eq!(
+        paths(&a, "matches"),
+        [".git/HEAD", "a.log", "a.rs", "built/out"]
+    );
+    for route in ["/v1/files/list", "/v1/files/search"] {
+        let a = fx.get(route, &[q[0], q[1], ("ignore", "no")], &[]).await;
+        is_err(&a, 400, "invalid_request");
+    }
 }
 
 /// row: 23

@@ -18,6 +18,8 @@
     // The shell scripts the TypeScript client sends byte for byte, generated from the spec
     // (sdk/ts/sandbox/scripts/gen-scripts.mjs); a formatter must not requote them.
     "sdk/ts/sandbox/src/scripts.ts",
+    // Generated from execd's OpenAPI document (sdk/ts/tools/generate), checked byte for byte.
+    "sdk/ts/sandbox/src/generated/**",
   ],
   "exec": {
     "commands": [

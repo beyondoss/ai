@@ -1,18 +1,15 @@
 /**
- * Bulk copy: `upload` and `download` of whole trees as a tar stream over raw exec
- * (FILES-OVER-EXEC.md section 5.8).
+ * Bulk copy: `upload` and `download` of whole trees as a tar stream over `/v1/files/archive`.
  *
  * Layer 2 like {@link Files}: built only on {@link Transport}. The archive is written and read by
- * this package (`tar.ts`), so the client's machine needs no `tar`; the sandbox needs `sh` and a
- * `tar`, GNU or busybox. The local side of a download is untrusted input and is extracted by rules
- * that never write through a link.
+ * this package (`tar.ts`), so the client's machine needs no `tar`. The local side of a download is
+ * untrusted input and is extracted by rules that never write through a link.
  */
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename } from "node:path";
-import { text, utf8 } from "./bytes.js";
+import { text } from "./bytes.js";
 import {
-  classifyFailure,
   errorFor,
   InvalidRequestError,
   IoError,
@@ -21,10 +18,9 @@ import {
   SandboxError,
 } from "./errors.js";
 import type { ErrorKind } from "./errors.js";
-import { DOWNLOAD_SCRIPT, STAGE_SCRIPT, UPLOAD_SCRIPT } from "./scripts.js";
+import { fileRoutes } from "./files.js";
 import {
   archiveError,
-  BLOCK,
   END_BLOCKS,
   padLen,
   T_CONTIG,
@@ -38,17 +34,8 @@ import {
 import type { TarEntry, TarSink } from "./tar.js";
 import type { Transport } from "./transport.js";
 
-/**
- * Raw tar bytes per upload request. 16 MiB is 21.3 MB of base64: under the 64 MiB an `execd`
- * accepts, and equal to the one-shot response cap. A call holds about two chunks.
- */
-export const BULK_CHUNK_BYTES = 16 * 1024 * 1024;
-/** The deadline of the extraction command and of the download stream: a hung `tar` ends. */
-export const BULK_TIMEOUT_MS = 600_000;
-/** The stderr a download keeps for its error detail. */
-export const BULK_STDERR_BYTES = 64 * 1024;
-/** The deadline of a stage append and of a cleanup, the helpers' usual. */
-const STAGE_TIMEOUT_MS = 120_000;
+/** The pieces an upload's tar is sent in. */
+const CHUNK_BYTES = 1024 * 1024;
 
 /** What a copy moved: files, directories (not the root), links, and bytes of file content. */
 export interface Transfer {
@@ -56,30 +43,6 @@ export interface Transfer {
   dirs: number;
   links: number;
   bytes: number;
-}
-
-export interface UploadOptions {
-  /** Raw tar bytes per request (at least 512); default {@link BULK_CHUNK_BYTES}. */
-  chunkBytes?: number | undefined;
-}
-
-const sh = (script: string, args: string[]): string[] => [
-  "-c",
-  script,
-  "sh",
-  ...args,
-];
-
-function remotePath(what: string, p: string, notRoot: boolean): void {
-  if (!p.startsWith("/")) {
-    throw new InvalidRequestError(
-      `${what} must be absolute: ${JSON.stringify(p)}`,
-    );
-  }
-  if (notRoot && p.replace(/\/+$/, "") === "") {
-    throw new InvalidRequestError(`${what} must not be /`);
-  }
-  if (p.includes("\0")) throw new InvalidRequestError(`${what} has a NUL`);
 }
 
 /** A local filesystem failure in the spec's vocabulary, from the OS error code. */
@@ -122,7 +85,7 @@ function validUtf8(b: Uint8Array): boolean {
 const SLASH = Buffer.from("/");
 
 /**
- * The archive of `sources`, in chunks of `chunk` bytes (the last one may be shorter, or empty).
+ * The archive of `sources`, in chunks of `chunk` bytes (the last one may be shorter).
  * An async generator: the tree is read as the consumer asks for chunks, so a call holds a chunk or
  * two and not the archive.
  */
@@ -271,104 +234,26 @@ async function* build(
     }
   }
   yield* put(END_BLOCKS);
-  yield buf.subarray(0, pos);
-}
-
-function suffix(): string {
-  const b = new Uint8Array(8);
-  globalThis.crypto.getRandomValues(b);
-  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-async function runChecked(
-  t: Transport,
-  what: string,
-  dest: string,
-  script: string,
-  args: string[],
-  timeoutMs: number,
-  stdin?: Uint8Array,
-): Promise<void> {
-  const r = await t.run("sh", sh(script, args), {
-    timeoutMs,
-    ...(stdin !== undefined ? { stdin } : {}),
-  });
-  if (r.exitCode !== 0) {
-    throw classifyFailure(`${what} ${dest}`, text(r.stderr));
-  }
+  if (pos > 0) yield buf.subarray(0, pos);
 }
 
 /**
- * Upload `sources` into the sandbox directory `remoteDir` (created if missing). `sources` is a
- * local directory (its contents land directly in `remoteDir`) or a list of paths (each lands
- * under its base name).
+ * Upload `sources` into the sandbox directory `remoteDir` (created if missing), overwriting what has the same
+ * name and keeping the rest: all of it, or nothing. `sources` is a local directory (its contents land directly
+ * in `remoteDir`) or a list of paths (each lands under its base name). A file where a directory is, or the
+ * reverse, is `ArchiveConflictError`.
  */
 export async function upload(
-  transport: Transport,
+  transport: Pick<Transport, "files">,
   sources: string | string[],
   remoteDir: string,
-  options: UploadOptions = {},
 ): Promise<Transfer> {
-  remotePath("remote_dir", remoteDir, true);
-  const dest = remoteDir.replace(/\/+$/, "");
-  const chunk = Math.max(options.chunkBytes ?? BULK_CHUNK_BYTES, BLOCK);
-  const counts: Transfer = { files: 0, dirs: 0, links: 0, bytes: 0 };
-  const it = build(sources, chunk, counts);
-  try {
-    let cur = await it.next();
-    if (cur.done) throw new IoError("upload aborted");
-    let next = await it.next();
-    if (next.done) {
-      // The whole archive is one chunk: one command with it on stdin.
-      await runChecked(
-        transport,
-        "upload",
-        dest,
-        UPLOAD_SCRIPT,
-        [dest, ""],
-        BULK_TIMEOUT_MS,
-        cur.value,
-      );
-      return counts;
-    }
-    const stage = `${dest}.upload.${suffix()}`;
-    try {
-      let offset = 0;
-      for (;;) {
-        const bytes = cur.value as Uint8Array;
-        const last = next.done === true;
-        if (bytes.length > 0) {
-          await runChecked(
-            transport,
-            "upload",
-            dest,
-            STAGE_SCRIPT,
-            [stage, String(offset), String(bytes.length)],
-            STAGE_TIMEOUT_MS,
-            bytes,
-          );
-          offset += bytes.length;
-        }
-        if (last) {
-          await runChecked(transport, "upload", dest, UPLOAD_SCRIPT, [
-            dest,
-            stage,
-          ], BULK_TIMEOUT_MS);
-          return counts;
-        }
-        cur = next;
-        next = await it.next();
-      }
-    } catch (e) {
-      // The compensating action: the scripts remove the stage on the failures they see.
-      await transport
-        .run("rm", ["-f", "--", stage], { timeoutMs: STAGE_TIMEOUT_MS })
-        .catch(() => undefined);
-      throw e;
-    }
-  } finally {
-    await it.return();
-  }
+  let counts: Transfer = { files: 0, dirs: 0, links: 0, bytes: 0 };
+  await fileRoutes(transport).uploadArchive(remoteDir, () => {
+    counts = { files: 0, dirs: 0, links: 0, bytes: 0 };
+    return build(sources, CHUNK_BYTES, counts);
+  });
+  return counts;
 }
 
 // ---- extraction -------------------------------------------------------------------------------
@@ -670,50 +555,24 @@ export function extract(archive: Uint8Array, localDir: string): Transfer {
 
 /**
  * Download `remotePath` (a directory's contents, or one file) into `localDir`, created if missing.
- * The archive is streamed through the extractor and never held whole.
+ * The archive is streamed through the extractor and never held whole. An archive that does not arrive
+ * whole throws; what was extracted before that stays in `localDir`.
  */
 export async function download(
-  transport: Transport,
-  remotePathArg: string,
+  transport: Pick<Transport, "files">,
+  remotePath: string,
   localDir: string,
 ): Promise<Transfer> {
-  remotePath("remote_path", remotePathArg, false);
+  const archive = fileRoutes(transport).downloadArchive(remotePath);
   makeDir(localDir);
   const parser = new TarParser();
   const ex = new Extractor(localDir);
-  const err: Uint8Array[] = [];
-  let errLen = 0;
-  let code: number | undefined;
   try {
-    for await (
-      const f of transport.stream("sh", sh(DOWNLOAD_SCRIPT, [remotePathArg]), {
-        timeoutMs: BULK_TIMEOUT_MS,
-      })
-    ) {
-      if (f.type === "stdout") {
-        // A throw leaves the loop, which closes the stream and kills the command.
-        parser.feed(f.data, ex);
-      } else if (f.type === "stderr") {
-        const room = BULK_STDERR_BYTES - errLen;
-        if (room > 0) {
-          const part = f.data.subarray(0, room);
-          err.push(part);
-          errLen += part.length;
-        }
-      } else if (f.type === "exit") code = f.code;
-      else if (f.type === "signal") code = 128 + f.signal;
-      else if (f.type === "timed_out") {
-        code = 124;
-        err.push(utf8("command exceeded its timeout\n"));
-      }
-    }
+    // A throw leaves the loop, which drops the connection.
+    for await (const chunk of archive) parser.feed(chunk, ex);
+    parser.finish();
+    return ex.finish();
   } finally {
     ex.abort();
   }
-  if (code === undefined || code !== 0) {
-    const stderr = text(Buffer.concat(err));
-    throw classifyFailure(`download ${remotePathArg}`, stderr);
-  }
-  parser.finish();
-  return ex.finish();
 }

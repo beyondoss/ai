@@ -692,6 +692,13 @@ hello
 A range past the end is `416` with `Content-Range: bytes */12` and `{"error":{"code":"range_not_satisfiable","message":"the file is 12 bytes"}}`.
 A missing path is `404 not_found`. A directory is `400 is_directory`.
 
+To resume a download, send `If-Range` with the etag of the part you have. The range comes back (`206`) only while the file is
+still that one; otherwise the answer is the whole new file (`200`), so two versions are never joined:
+
+```sh
+c "$H/v1/files?path=src/hello.txt" -H 'Range: bytes=6-' -H 'If-Range: "b8f7fca62bff222b81939eb73fed6294"'
+```
+
 ### Stat
 
 ```sh
@@ -703,6 +710,18 @@ c "$H/v1/files/stat?path=src/hello.txt"
 ```
 
 `kind` is `file`, `directory` or `other`. A symlink adds `"symlink":"<target text>"`.
+
+### Skip the etag
+
+The etag is a hash of the whole file, so a read or a stat of a large file reads all of it first. `etag=false`, on either route, hashes
+nothing and sends no etag:
+
+```sh
+c "$H/v1/files?path=big.bin&etag=false" -H 'Range: bytes=0-4095'
+c "$H/v1/files/stat?path=big.bin&etag=false"
+```
+
+It cannot be combined with `If-Match`, `If-None-Match` or `If-Range` (`400 invalid_request`).
 
 ### List a directory or a tree
 
@@ -717,7 +736,7 @@ c "$H/v1/files/list?path=.&glob=*.rs"
 ```
 
 Without `glob`, one level. With `glob`, files only, at any depth (`depth=` limits it). `.gitignore` is honoured (`src/a.log` is
-ignored above), `.git` is skipped, and entries are sorted. `limit` is 1 to 10000 (default 1000); `truncated` tells you when it cut.
+ignored above), `.git` is skipped, and entries are sorted. `ignore=false` lists ignored files and `.git` too. `limit` is 1 to 10000 (default 1000); `truncated` tells you when it cut.
 
 ### Search file contents
 
@@ -729,7 +748,8 @@ c "$H/v1/files/search?path=.&q=hello&before=0&after=1"
 {"matches":[{"is_match":true,"line":1,"path":"src/hello.txt","text":"hello"},{"is_match":false,"line":2,"path":"src/hello.txt","text":"there"},{"is_match":true,"line":2,"path":"src/main.rs","text":"    println!(\"hello\");"},{"is_match":false,"line":3,"path":"src/main.rs","text":"}"}],"truncated":false}
 ```
 
-`q` is a regex. Other parameters: `literal`, `ignore_case`, `glob` (`!x` excludes), `before`, `after`, `limit` (default 100).
+`q` is a regex. Other parameters: `literal`, `ignore_case`, `glob` (`!x` excludes), `before`, `after`, `limit` (default 100),
+`ignore` (`false` searches ignored files and `.git` too).
 Lines are 1-based and clipped at 500 characters. A bad regex:
 
 ```
@@ -823,7 +843,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 400    | `invalid_query`                    | a bad regex or glob                                                                                                              | fix the pattern                                                 |
 | 400    | `invalid_archive`                  | the tar is unreadable or unsafe (`..`, absolute, through a symlink)                                                              | send a plain tar                                                |
 | 401    | `unauthorized`                     | missing or wrong bearer                                                                                                          | send the right token                                            |
-| 403    | `permission_denied`                | the run-as user may not do this to the path, or an archive upload's target is on a read-only file system (the `message` says so) | pick another path or fix its mode                               |
+| 403    | `permission_denied`                | the run-as user may not do this to the path, or a change's target is on a read-only file system (the `message` says so)          | pick another path or fix its mode                               |
 | 404    | `not_found`                        | no such `/v1` route, or no such file                                                                                             | check the path                                                  |
 | 404    | `job_not_found`                    | no such job (also a `mark` mismatch on read or follow)                                                                           | list the jobs; it may have been reaped                          |
 | 405    | `method_not_allowed`               | the route does not take this method                                                                                              | read the `Allow` header                                         |

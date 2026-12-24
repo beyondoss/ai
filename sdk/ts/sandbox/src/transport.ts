@@ -1,8 +1,12 @@
 /**
  * Layer 1: raw exec behind a small interface a user can replace (ssh, docker exec, a vendor SDK, a
  * test double). The HTTP implementation ({@link HttpTransport}) is the default, not the definition.
- * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else.
+ * Everything in layer 2 ({@link Files}, {@link Jobs}) is built on this interface and nothing else: files go
+ * through {@link Transport.files}; `mkdir` and `search` are commands.
  */
+
+import type { EtagStat, Listing, Stat } from "./files.js";
+import type { Operations, Schemas } from "./v1.js";
 
 /** Options of one exec call. */
 export interface RunOptions {
@@ -27,6 +31,9 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 
+/** Options of a stream: a stream takes no stdin, so it cannot be given any. */
+export type StreamOptions = Omit<RunOptions, "stdin"> & { stdin?: never };
+
 /**
  * What a command did: its exit code and the bytes it wrote. A command killed by signal S has
  * `exitCode` 128+S, a command that hit its timeout has `exitCode` 124 with stderr ending
@@ -39,6 +46,11 @@ export interface RunResult {
   stdout: Uint8Array;
   /** The bytes the command wrote to stderr. */
   stderr: Uint8Array;
+  /**
+   * The command's time limit ended it. Absent: it did not, or the sandbox's execd is older than this field and does
+   * not say (exit code 124 alone does not tell: a command can exit 124 itself).
+   */
+  timedOut?: true;
 }
 
 /** One frame of a streamed command. Heartbeats are not frames. */
@@ -55,61 +67,54 @@ export type Frame =
   | { type: "timed_out" };
 
 /** The state of a job as the sandbox reports it. */
-export type JobState = "running" | "exited" | "ended" | "lost" | "gone";
+export type JobState = Schemas["Job"]["state"] | "lost" | "gone";
 
 /** A terminal's size: both are integers from 1 to 1024. */
-export interface PtySize {
-  cols: number;
-  rows: number;
-}
+export type PtySize = Schemas["Pty"];
 
 /** A terminal job's size and whether its terminal is still held (`open`: false once its keeper is gone). */
 export interface PtyInfo extends PtySize {
-  open: boolean;
+  open: NonNullable<Schemas["PtyState"]["open"]>;
 }
 
 /** One job, as `list` reports it. */
-export interface JobInfoWire {
-  id: string;
+export interface JobInfoWire extends
+  Pick<
+    Schemas["Job"],
+    | "id"
+    | "kept"
+    | "num"
+    | "kind"
+    | "started"
+    | "ended"
+    | "label"
+    | "mark"
+    | "command"
+    | "args"
+    | "outputStart"
+    | "outputEnd"
+    /** The offset of the output a person has been shown. */
+    | "seen"
+    /** The name the job's output goes by in the logs; absent for a job started without one. */
+    | "name"
+    /** Which start under its name this is, as in the logs; present with `name`. */
+    | "run"
+  >
+{
   state: JobState;
   /** The exit code (128+N when signal N killed the shell); null unless `exited` or `ended`. */
-  code: number | null;
+  code: Schemas["Job"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
-  signal?: number;
-  kept: boolean;
-  num: number | null;
-  kind: string | null;
-  /** The offset of the output a person has been shown. */
-  seen: number;
-  /** Epoch seconds. */
-  started: number;
-  /** Epoch seconds when it ended; 0 while it runs. */
-  ended: number;
-  label: string;
-  /** The name the job's output goes by in the logs; absent for a job started without one. */
-  name?: string;
-  /** Which start under its name this is, as in the logs; present with `name`. */
-  run?: number;
+  signal?: NonNullable<Schemas["Job"]["signal"]>;
   /** Present on a terminal job only. */
   pty?: PtyInfo;
-  /** Which incarnation of `id` this is (see {@link JobStarted.mark}). */
-  mark: string;
-  command: string;
-  args: string[];
-  /** The offset of the oldest byte of output the sandbox holds. */
-  outputStart: number;
-  /** The offset after the newest byte of output so far. */
-  outputEnd: number;
 }
 
 /** What `start` answers: the process group and the mark of this incarnation of the id. */
-export interface JobStarted {
-  pgid: number;
-  /** Names this incarnation: a later job that reuses the id has another mark. */
-  mark: string;
-  /** The name it was started under, and which run of it. */
-  name?: string;
-  run?: number;
+export interface JobStarted
+  extends Pick<Schemas["JobStarted"], "mark" | "name" | "run">
+{
+  pgid: Schemas["JobStarted"]["started"];
 }
 
 /** Options of a held job (`startHeld`, `follow`). */
@@ -147,15 +152,19 @@ export interface RemoveResult {
 }
 
 /** One `read`: the state, where the data starts, where the output ends so far, and the bytes. */
-export interface JobChunk {
+export interface JobChunk extends
+  Pick<
+    Schemas["JobOutput"],
+    /** Where `data` starts: later than asked when old output was dropped. */
+    | "offset"
+    /** The end of the job's output so far, whatever `max` was. */
+    | "end"
+  >
+{
   state: JobState;
-  code: number | null;
+  code: Schemas["JobOutput"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
-  signal?: number;
-  /** Where `data` starts: later than asked when old output was dropped. */
-  offset: number;
-  /** The end of the job's output so far, whatever `max` was. */
-  end: number;
+  signal?: NonNullable<Schemas["JobOutput"]["signal"]>;
   data: Uint8Array;
   /** Which bytes of `data` came from stderr, as absolute `[from, len]` offsets; absent when none. */
   stderrRanges?: [number, number][];
@@ -276,22 +285,22 @@ export interface JobSpec {
   idempotencyKey?: string;
 }
 
+/** Every signal of the document: one added or removed there fails the typecheck here. */
+const SIGNALS: Record<Schemas["Signal"]["signal"], true> = {
+  SIGHUP: true,
+  SIGINT: true,
+  SIGQUIT: true,
+  SIGUSR1: true,
+  SIGUSR2: true,
+  SIGTERM: true,
+  SIGKILL: true,
+};
+
 /** The signals a job can be sent: names only. */
-export const JOB_SIGNALS = [
-  "SIGHUP",
-  "SIGINT",
-  "SIGQUIT",
-  "SIGUSR1",
-  "SIGUSR2",
-  "SIGTERM",
-  "SIGKILL",
-];
+export const JOB_SIGNALS: string[] = Object.keys(SIGNALS);
 
 /** What a `writeStdin` left: bytes of the stdin stream applied so far, and whether it is closed. */
-export interface StdinWritten {
-  written: number;
-  closed: boolean;
-}
+export type StdinWritten = Required<Schemas["StdinResult"]>;
 
 /** A process that survived a `kill`. */
 export interface Survivor {
@@ -343,18 +352,12 @@ export interface ReqOptions {
  * receiver learns what happened the way a reattach does, with `list`. The token is sent once and is never held by a
  * handle, a log line or an error.
  */
-export interface Notify {
-  url: string;
-  token: string;
-}
+export type Notify = NonNullable<Schemas["JobPatch"]["notify"]>;
 
 /** What `keep` records. Wire names. */
-export interface KeepFields {
-  /** The job's number in the agent's listing; absent: nobody's numbered job, only kept. */
-  num?: number;
-  kind?: string;
-  /** The offset of the output a person has been shown. */
-  seen?: number;
+export interface KeepFields
+  extends Pick<Schemas["JobPatch"], "num" | "kind" | "seen">
+{
   /** Where to report this job's state changes. A later `keep` without it removes it. */
   notify?: Notify;
 }
@@ -438,8 +441,57 @@ export interface JobOps {
   ): Promise<string[]>;
 }
 
+/** The query of `GET /v1/files/list`. */
+export type ListQuery = Operations["listFiles"]["parameters"]["query"];
+
+/** The conditions of a `PUT /v1/files`. */
+export type WriteCondition = NonNullable<
+  Operations["writeFile"]["parameters"]["header"]
+>;
+
+/** The file routes (`/v1/files`). A refusal is the typed error of its code. */
+export interface FileRoutes {
+  /**
+   * The bytes of `path` from `offset`, at most `max` of them (`Infinity`: to the end), in chunks as they arrive;
+   * nothing for an offset at or past the end. A symlink is followed. Stopping the iteration drops the connection.
+   */
+  read(
+    path: string,
+    options: { offset: number; max: number },
+  ): AsyncIterable<Uint8Array>;
+
+  /** `DELETE /v1/files`: the path itself; a directory that is not empty needs `recursive`. */
+  delete(path: string, recursive: boolean): Promise<void>;
+
+  /** `GET /v1/files/stat`; the answer has an `etag` only when `etag` is asked. */
+  stat(path: string, etag: true): Promise<EtagStat>;
+  stat(path: string, etag: boolean): Promise<Stat>;
+
+  /** `PUT /v1/files`. */
+  write(
+    path: string,
+    data: Uint8Array,
+    condition: WriteCondition,
+  ): Promise<EtagStat>;
+
+  /** `GET /v1/files/list`. */
+  list(query: ListQuery): Promise<Listing>;
+
+  /**
+   * `PUT /v1/files/archive`: a tar, merged into the directory `path`, all of it or none. `body` gives the tar's
+   * chunks from the start each time it is called. What it throws is thrown, and nothing is applied.
+   */
+  uploadArchive(
+    path: string,
+    body: () => AsyncIterator<Uint8Array>,
+  ): Promise<void>;
+
+  /** `GET /v1/files/archive`: the tar's chunks as they arrive. A cut connection throws. */
+  downloadArchive(path: string): AsyncIterable<Uint8Array>;
+}
+
 /**
- * The layer-1 interface: one-shot exec, streaming exec and jobs. Everything in layer 2 works over
+ * The layer-1 interface: one-shot exec, streaming exec, jobs and files. Everything in layer 2 works over
  * it.
  *
  * A transport reports failures as {@link SandboxError}s with the kinds of FILES-OVER-EXEC.md
@@ -463,11 +515,14 @@ export interface Transport {
   stream(
     command: string,
     args: string[],
-    options?: RunOptions,
+    options?: StreamOptions,
   ): AsyncIterable<Frame>;
 
   /** The sandbox's jobs. */
   readonly jobs: JobOps;
+
+  /** The sandbox's files. A transport without it does no file call but `mkdir` (`not_offered`). */
+  readonly files?: FileRoutes;
 
   /**
    * One `GET /v1/logs` with this query, answered with the status the endpoint gave and never retried. With `follow`,

@@ -164,9 +164,12 @@ describe("HttpTransport.run", () => {
       [404, "", "endpoint"],
       [
         422,
-        "the command ran, but its output exceeded the 5-byte response cap",
+        JSON.stringify({
+          error: { code: "output_too_large", message: "over the cap" },
+        }),
         "too_large",
       ],
+      [405, "", "not_offered"],
       [422, "something else", "endpoint"],
       [400, "bad", "endpoint"],
     ];

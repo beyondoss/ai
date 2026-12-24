@@ -15,11 +15,14 @@ import {
   withAnswer,
   withStatus,
 } from "./errors.js";
+import type { DirEntry, EtagStat, Listing, Stat, Truncation } from "./files.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
+import { after, duration, unref } from "./time.js";
 import {
+  type FileRoutes,
   type Frame,
   HEARTBEAT_MAX_S,
   HEARTBEAT_MIN_S,
@@ -30,9 +33,9 @@ import {
   type JobOpen,
   type JobOpened,
   type JobOps,
-  type JobSpec,
   type JobState,
   type KeepFields,
+  type ListQuery,
   type PtyInfo,
   type PtySize,
   type Refusal,
@@ -43,9 +46,21 @@ import {
   type RunResult,
   silenceMs,
   type StdinWritten,
+  type StreamOptions,
   type Survivor,
   type Transport,
+  type WriteCondition,
 } from "./transport.js";
+import {
+  errorOf,
+  fileError,
+  isObject,
+  type Operations,
+  predates,
+  type Schemas,
+  target,
+  type Unchecked,
+} from "./v1.js";
 
 /** The response cap: a larger one-shot answer fails with `too_large` (the command ran). */
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -58,9 +73,13 @@ const LOGS_MAX_BYTES = 32 * 1024 * 1024;
 const DEADLINE_GRACE_MS = 30_000;
 /** The most a frame line may hold before a newline. */
 const MAX_LINE = 1024 * 1024;
-/** The most a timer can hold. */
-const MAX_TIMER_MS = 2_147_483_647;
 const JOB_OP_TIMEOUT_MS = 30_000;
+/** The most a file route may stay silent: before its answer, and between chunks of it. */
+const FILE_TIMEOUT_MS = 120_000;
+/** The most a write or an upload may take, answer included: its body is as large as the file. */
+const TRANSFER_TIMEOUT_MS = 600_000;
+/** The most a stat, listing or search answer may hold: 10,000 matches of 500 characters fit. */
+const FILE_ANSWER_CAP = 64 * 1024 * 1024;
 /** Room for the JSON around two base64 strings. */
 const ENVELOPE_SLACK = 4096;
 
@@ -88,6 +107,8 @@ export interface HttpTransportOptions {
 
 interface Exchange {
   res: Response;
+  /** The answer began: stop the deadline and leave the body to whoever reads it. */
+  answered(): void;
   /** Release the exchange: stop the deadline and, unless the body is done, abandon it. */
   close(): void;
   /** What this exchange's deadline was, for the error that reports it. */
@@ -99,32 +120,34 @@ interface Exchange {
   aborted(): boolean;
 }
 
-interface Body {
-  command: string;
-  args: string[];
-  cwd?: string | undefined;
-  /** Absent: no limit, none is sent and this client sets no deadline of its own. */
-  timeoutMs?: number | undefined;
-  stdin?: Uint8Array | undefined;
-  stream?: boolean | undefined;
-  job?: Record<string, unknown> | undefined;
-  env?: Record<string, string> | undefined;
-  /** Sent as `Keepalive-Ping-Interval` (whole seconds, 1 to 240). */
+/** One HTTP request of this client. */
+export interface Request {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  /** A function makes a fresh stream each time the request is sent. */
+  body?: string | Uint8Array | (() => ReadableStream<Uint8Array>) | undefined;
+  headers?: Record<string, string> | undefined;
+  /** The whole exchange's limit; absent: none. */
+  deadlineMs?: number | undefined;
+  /** What the deadline was, for the error that reports it. */
+  overdue?: string | undefined;
+  signal?: AbortSignal | undefined;
+  /** Sent as `Keepalive-Ping-Interval`. */
   heartbeatSeconds?: number | undefined;
 }
 
-/** The default transport: the exec protocol over HTTP `POST`. */
+/** The default transport: execd's `/v1` routes over HTTP. `url` is the sandbox's exec URL; the routes are beside it. */
 export class HttpTransport implements Transport {
   readonly url: string;
   readonly jobs: JobOps;
+  readonly files: FileRoutes;
   private readonly tokenSource: string | (() => Promise<string>) | undefined;
   private tokenValue: string | undefined;
   private readonly headers: Record<string, string>;
   private readonly cap: number;
   private readonly grace: number;
   private readonly fetchFn: typeof fetch;
-  /** An `env` was proved applied by this endpoint. */
-  private envProved = false;
+  /** This endpoint was seen to serve `/v1`. */
+  private v1: Promise<void> | undefined;
 
   constructor(options: HttpTransportOptions) {
     this.url = options.url;
@@ -134,9 +157,13 @@ export class HttpTransport implements Transport {
       : undefined;
     this.headers = { ...options.headers };
     this.cap = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-    this.grace = options.deadlineGraceMs ?? DEADLINE_GRACE_MS;
+    this.grace = duration(
+      "deadlineGraceMs",
+      options.deadlineGraceMs ?? DEADLINE_GRACE_MS,
+    );
     this.fetchFn = options.fetch ?? ((...a) => globalThis.fetch(...a));
     this.jobs = new HttpJobs(this);
+    this.files = new HttpFiles(this);
   }
 
   // ---- layer 1: one-shot ---------------------------------------------------------------------
@@ -146,12 +173,7 @@ export class HttpTransport implements Transport {
     args: string[],
     options: RunOptions = {},
   ): Promise<RunResult> {
-    const { signal, timeoutMs: t, ...rest } = options;
-    await this.proveEnv(rest.env);
-    const ex = await this.post(
-      { command, args, ...rest, timeoutMs: t },
-      signal,
-    );
+    const ex = await this.startExec(command, args, options, false);
     try {
       return decodeOutput(
         this.parseObject(await this.readBounded(ex, bodyCap(this.cap))),
@@ -168,17 +190,13 @@ export class HttpTransport implements Transport {
   async *stream(
     command: string,
     args: string[],
-    options: RunOptions = {},
+    options: StreamOptions = {},
   ): AsyncGenerator<Frame> {
-    const { signal, timeoutMs, ...rest } = options;
-    await this.proveEnv(rest.env);
-    const ex = await this.post({
-      command,
-      args,
-      ...rest,
-      timeoutMs,
-      stream: true,
-    }, signal);
+    // The type forbids it; a caller without types is told before anything runs.
+    if (options.stdin !== undefined) {
+      throw new InvalidRequestError("a stream takes no stdin: use `run`");
+    }
+    const ex = await this.startExec(command, args, options, true);
     try {
       if (!isNdjson(ex.res)) {
         throw new ProtocolError(
@@ -243,113 +261,117 @@ export class HttpTransport implements Transport {
   }
 
   /**
-   * An endpoint that predates `env` ignores it and says nothing, so before the first `env` sent to
-   * one, prove it applies one (a command that prints a variable only `env` could have set) and fail
-   * closed otherwise: running the command without its environment is a silent wrong answer.
+   * An execd from before `/v1` takes a `POST` to any path as its own exec request: it would run what it was never
+   * asked to, or run a command without its `env`. So before such a `POST`, ask a `/v1` route only a newer one answers.
+   * Asked once per transport; a failure is not remembered.
    */
-  async proveEnv(env: Record<string, string> | undefined): Promise<void> {
-    if (!env || Object.keys(env).length === 0 || this.envProved) return;
-    const ex = await this.post({
-      command: "sh",
-      args: ["-c", "printf %s \"$BEYOND_ENV_PROBE\""],
-      timeoutMs: 10_000,
-      env: { BEYOND_ENV_PROBE: "1" },
-    });
-    let r: RunResult;
-    try {
-      r = decodeOutput(
-        this.parseObject(await this.readBounded(ex, bodyCap(this.cap))),
-        this.url,
-        this.cap,
-      );
-    } finally {
-      ex.close();
+  proveV1(): Promise<void> {
+    if (!this.v1) {
+      const p = this.askV1();
+      this.v1 = p;
+      p.catch(() => {
+        if (this.v1 === p) this.v1 = undefined;
+      });
     }
-    if (r.exitCode !== 0 || text(r.stdout) !== "1") {
-      throw new NotOfferedError(
-        `exec endpoint ${this.url} predates per-command env: it ran the command without the environment it was given`,
-      );
-    }
-    this.envProved = true;
+    return this.v1;
   }
 
-  /**
-   * POST one request. Resolves with the answer whatever its status: the one 401 refresh is made here,
-   * and nothing else is retried. The caller reads `ex.res.ok` and closes `ex`.
-   */
-  async postRaw(body: Body, signal?: AbortSignal): Promise<Exchange> {
-    checkHeartbeat(body.heartbeatSeconds);
-    const payload: Record<string, unknown> = {
-      command: body.command,
-      args: body.args,
+  private async askV1(): Promise<void> {
+    const query: Operations["listJobs"]["parameters"]["query"] = { scope: "" };
+    const v = await this.json(target("/v1/jobs", query), { method: "GET" });
+    const list: Unchecked<Schemas["JobList"]> = v;
+    if (!Array.isArray(list.jobs)) throw predates();
+  }
+
+  /** `POST /v1/exec`, once the status is a success. */
+  private async startExec(
+    command: string,
+    args: string[],
+    options: RunOptions,
+    stream: boolean,
+  ): Promise<Exchange> {
+    const { cwd, env, stdin, timeoutMs, signal } = options;
+    const body: Schemas["ExecRequest"] = { command, args };
+    if (cwd !== undefined) body.cwd = cwd;
+    if (env !== undefined && Object.keys(env).length > 0) {
+      await this.proveV1();
+      body.env = env;
+    }
+    if (stdin !== undefined) body.stdin = toBase64(stdin);
+    if (timeoutMs !== undefined) duration("timeoutMs", timeoutMs);
+    // `Infinity` is no limit: none is sent. The document takes a whole number.
+    if (timeoutMs !== undefined && timeoutMs !== Infinity) {
+      body.timeout_ms = Math.min(Math.ceil(timeoutMs), Number.MAX_SAFE_INTEGER);
+    }
+    if (stream) body.stream = true;
+    const request: Request = {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
     };
-    if (body.timeoutMs !== undefined) payload.timeout_ms = body.timeoutMs;
-    if (body.cwd !== undefined) payload.cwd = body.cwd;
-    if (body.stdin !== undefined) payload.stdin = toBase64(body.stdin);
-    if (body.stream) payload.stream = true;
-    if (body.job !== undefined) payload.job = body.job;
-    if (body.env !== undefined && Object.keys(body.env).length > 0) {
-      payload.env = body.env;
+    if (timeoutMs !== undefined) {
+      request.deadlineMs = timeoutMs + this.grace;
+      request.overdue = this.overdue(timeoutMs);
     }
-    const json = JSON.stringify(payload);
-    const deadline = body.timeoutMs === undefined
-      ? undefined
-      : Math.min(body.timeoutMs + this.grace, MAX_TIMER_MS);
-    const overdue = deadline === undefined
-      ? undefined
-      : `no answer within timeoutMs ${body.timeoutMs} ms plus ${this.grace} ms grace`;
-
-    let refreshed = false;
-    for (;;) {
-      const ex = await this.send(
-        this.url,
-        json,
-        deadline,
-        refreshed,
-        signal,
-        body.heartbeatSeconds,
-        overdue,
-      );
-      if (
-        ex.res.ok || ex.res.status !== 401
-        || typeof this.tokenSource !== "function"
-        || refreshed
-      ) {
-        return ex;
-      }
-      ex.close();
-      refreshed = true;
-    }
+    return this.expect(target("/v1/exec"), request);
   }
 
-  /** POST one request. Resolves once the status is known to be a success. */
-  async post(body: Body, signal?: AbortSignal): Promise<Exchange> {
-    const ex = await this.postRaw(body, signal);
+  private overdue(timeoutMs: number): string {
+    return `no answer within timeoutMs ${timeoutMs} ms plus ${this.grace} ms grace`;
+  }
+
+  /** The limit of a job request that is not a stream. */
+  limits(): Pick<Request, "deadlineMs" | "overdue"> {
+    return {
+      deadlineMs: JOB_OP_TIMEOUT_MS + this.grace,
+      overdue: this.overdue(JOB_OP_TIMEOUT_MS),
+    };
+  }
+
+  /** {@link HttpTransport.call}, resolving once the status is a success; anything else is the typed error. */
+  async expect(path: string, request: Request): Promise<Exchange> {
+    const ex = await this.call(path, request);
     if (ex.res.ok) return ex;
     const status = ex.res.status;
-    let detail: string;
-    let over = false;
+    let body: Uint8Array;
+    let over: boolean;
     try {
-      const r = await this.readCapped(ex);
-      detail = excerpt(r.body);
-      over = r.over;
+      ({ body, over } = await this.readCapped(ex));
     } finally {
       ex.close();
     }
+    if (status === 405) throw predates();
+    const detail = excerpt(body);
     const msg = `exec endpoint ${this.url} returned ${status}: ${detail}`;
     const after = retryAfterOf(ex.res);
     const typed = <E extends SandboxError>(e: E): E =>
-      withAnswer(e, status, detail, after);
+      withAnswer(e, status, text(body), after);
     if (status === 401 || status === 403) {
       throw typed(withStatus(new AuthError(msg), status));
     }
-    // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so the
-    // excerpt can lack the word "cap" — `over` is then the client's own verdict that the answer
-    // was too large (the command ran).
+    // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so `over` is then the
+    // client's own verdict that the answer was too large (the command ran).
     if (status === 422 && (over || detail.includes("cap"))) {
       throw typed(withStatus(new TooLargeError(msg), status));
     }
     throw typed(new EndpointError(msg, status));
+  }
+
+  /** A successful job answer's JSON object; an empty one (`204`) is `{}`. */
+  async json(
+    path: string,
+    request: Request,
+  ): Promise<Record<string, unknown>> {
+    const ex = await this.expect(path, { ...this.limits(), ...request });
+    try {
+      const { body, over } = await this.readCapped(ex);
+      if (over) {
+        throw new TooLargeError("a job answer exceeded the response cap");
+      }
+      return ex.res.status === 204 ? {} : this.parseObject(body);
+    } finally {
+      ex.close();
+    }
   }
 
   /** `GET v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
@@ -381,13 +403,12 @@ export class HttpTransport implements Transport {
     const url = new URL(path, this.url);
     const own = new URL(this.url).searchParams;
     for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
-    const deadline = options.follow ? undefined : LOGS_DEADLINE_MS;
-    const body = options.body ?? null;
-    let ex = await this.send(url.href, body, deadline, false, options.signal);
-    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
-      ex.close();
-      ex = await this.send(url.href, body, deadline, true, options.signal);
-    }
+    const ex = await this.request(url.href, {
+      method: options.body === undefined ? "GET" : "POST",
+      body: options.body,
+      deadlineMs: options.follow ? undefined : LOGS_DEADLINE_MS,
+      signal: options.signal,
+    });
     const { status, ok } = ex.res;
     const opened = { status, retryAfterS: retryAfterOf(ex.res), detail: "" };
     if (ok && options.follow) {
@@ -417,15 +438,36 @@ export class HttpTransport implements Transport {
     }
   }
 
+  /** One request, with the one `401` token refresh: the only retry this client makes. */
+  private async request(url: string, r: Request): Promise<Exchange> {
+    let ex = await this.send(url, r, false);
+    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
+      ex.close();
+      ex = await this.send(url, r, true);
+    }
+    return ex;
+  }
+
+  /** One request to a `/v1` route beside the exec URL, answered whatever its status. */
+  async call(path: string, r: Request): Promise<Exchange> {
+    const url = new URL(path, this.url);
+    for (const [k, v] of new URL(this.url).searchParams) {
+      url.searchParams.append(k, v);
+    }
+    return this.request(url.href, r);
+  }
+
   private async send(
     url: string,
-    json: string | null,
-    deadlineMs: number | undefined,
+    r: Request,
     refresh: boolean,
-    signal?: AbortSignal,
-    heartbeatSeconds?: number,
-    overdue: string = `no answer within ${deadlineMs} ms`,
   ): Promise<Exchange> {
+    const {
+      deadlineMs,
+      signal,
+      heartbeatSeconds,
+      overdue = `no answer within ${deadlineMs} ms`,
+    } = r;
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
     }
@@ -433,6 +475,7 @@ export class HttpTransport implements Transport {
     if (heartbeatSeconds !== undefined) {
       headers["keepalive-ping-interval"] = String(heartbeatSeconds);
     }
+    Object.assign(headers, r.headers);
     // Abort during token mint / header build never reaches the listener below: re-check.
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
@@ -448,20 +491,26 @@ export class HttpTransport implements Transport {
       res?.body?.cancel().catch(() => {});
     };
     signal?.addEventListener("abort", onCallerAbort, { once: true });
-    const timer = deadlineMs === undefined ? undefined : setTimeout(() => {
-      timedOut = true;
-      ctl.abort();
-    }, deadlineMs);
-    unref(timer);
+    const cancel = deadlineMs === undefined
+      ? () => {}
+      : after(deadlineMs, () => {
+        timedOut = true;
+        ctl.abort();
+      });
     const detach = () => {
-      clearTimeout(timer);
+      cancel();
       signal?.removeEventListener("abort", onCallerAbort);
     };
     try {
       res = await this.fetchFn(url, {
-        method: json === null ? "GET" : "POST",
+        method: r.method,
         headers,
-        ...(json === null ? {} : { body: json }),
+        ...(r.body === undefined
+          ? {}
+          : typeof r.body === "function"
+          // A streamed body must say it sends before it reads.
+          ? { body: r.body(), duplex: "half" }
+          : { body: asBody(r.body) }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
         redirect: "manual",
@@ -492,6 +541,7 @@ export class HttpTransport implements Transport {
       unbounded: deadlineMs === undefined,
       timedOut: () => timedOut,
       aborted: () => callerAborted,
+      answered: cancel,
       close: () => {
         detach();
         if (!ctl.signal.aborted) ctl.abort();
@@ -544,7 +594,7 @@ export class HttpTransport implements Transport {
   }
 
   /** One read, or {@link TransportError} after `silenceLimit` ms with nothing. */
-  private async readBeat(
+  async readBeat(
     reader: ReadableStreamDefaultReader<Uint8Array>,
     silenceLimit: number,
   ): Promise<ReadableStreamReadResult<Uint8Array>> {
@@ -572,7 +622,7 @@ export class HttpTransport implements Transport {
     }
   }
 
-  private bodyError(ex: Exchange, e: unknown): SandboxError {
+  bodyError(ex: Exchange, e: unknown): SandboxError {
     if (e instanceof SandboxError) return e;
     if (ex.timedOut()) {
       return new TimeoutError(
@@ -681,34 +731,287 @@ export class HttpTransport implements Transport {
       reader.cancel().catch(() => {});
     }
   }
+}
 
-  /** One job operation that is not a stream: its JSON answer. */
-  async jobCall(
-    job: Record<string, unknown>,
-    req: ReqOptions = {},
-  ): Promise<Record<string, unknown>> {
-    const ex = await this.post({
-      command: "true",
-      args: [],
-      timeoutMs: JOB_OP_TIMEOUT_MS,
-      job,
-      heartbeatSeconds: req.heartbeatSeconds,
+/** The `/v1/files` routes. */
+class HttpFiles implements FileRoutes {
+  private readonly t: HttpTransport;
+
+  constructor(t: HttpTransport) {
+    this.t = t;
+  }
+
+  async *read(
+    path: string,
+    { offset, max }: { offset: number; max: number },
+  ): AsyncGenerator<Uint8Array> {
+    // The bytes are all a read gives: no ETag is asked for, which would hash the whole file first.
+    const query: Operations["readFile"]["parameters"]["query"] = {
+      path,
+      etag: false,
+    };
+    const headers: NonNullable<
+      Operations["readFile"]["parameters"]["header"]
+    > = {};
+    // Asking for no bytes still asks: a path that cannot be read says so.
+    const last = offset + Math.max(max, 1) - 1;
+    const ranged = offset > 0 || max !== Infinity;
+    if (ranged) {
+      headers.Range = `bytes=${offset}-${max === Infinity ? "" : last}`;
+    }
+    const ex = await this.t.call(target("/v1/files", query), {
+      method: "GET",
+      headers: asHeaders(headers),
+      deadlineMs: FILE_TIMEOUT_MS,
     });
     try {
-      const { body, over } = await this.readCapped(ex);
-      if (over) {
-        throw new TooLargeError("a job answer exceeded the response cap");
+      const { status } = ex.res;
+      if (status === 416) return;
+      if (!ex.res.ok) throw await this.refusal(`read ${path}`, ex);
+      if (ranged && status !== 206) {
+        throw new ProtocolError(
+          `exec endpoint ${this.t.url} answered a range with ${status}`,
+        );
       }
-      return this.parseObject(body);
+      if (max !== 0) yield* this.chunks(ex);
     } finally {
       ex.close();
     }
   }
+
+  async delete(path: string, recursive: boolean): Promise<void> {
+    const query: Operations["deleteFile"]["parameters"]["query"] = { path };
+    if (recursive) query.recursive = true;
+    const ex = await this.t.call(target("/v1/files", query), {
+      method: "DELETE",
+      deadlineMs: FILE_TIMEOUT_MS,
+    });
+    try {
+      if (ex.res.status !== 204) {
+        throw await this.refusal(`delete ${path}`, ex);
+      }
+    } finally {
+      ex.close();
+    }
+  }
+
+  stat(path: string, etag: true): Promise<EtagStat>;
+  stat(path: string, etag: boolean): Promise<Stat>;
+  async stat(path: string, etag: boolean): Promise<Stat> {
+    const query: Operations["statFile"]["parameters"]["query"] = { path };
+    if (!etag) query.etag = false;
+    const v = await this.answer(
+      `stat ${path}`,
+      target("/v1/files/stat", query),
+      {
+        method: "GET",
+        deadlineMs: FILE_TIMEOUT_MS,
+      },
+    );
+    return etag ? this.withEtag(v) : this.statOf(v);
+  }
+
+  async write(
+    path: string,
+    data: Uint8Array,
+    condition: WriteCondition,
+  ): Promise<EtagStat> {
+    const query: Operations["writeFile"]["parameters"]["query"] = { path };
+    const v = await this.answer(`write ${path}`, target("/v1/files", query), {
+      method: "PUT",
+      headers: {
+        "content-type": "application/octet-stream",
+        ...asHeaders(condition),
+      },
+      body: data,
+      deadlineMs: TRANSFER_TIMEOUT_MS,
+    });
+    return this.withEtag(v);
+  }
+
+  async list(query: ListQuery): Promise<Listing> {
+    const v: Unchecked<Schemas["FileList"]> = await this.answer(
+      `list ${query.path}`,
+      target("/v1/files/list", query),
+      { method: "GET", deadlineMs: FILE_TIMEOUT_MS },
+    );
+    const entries = this.arrayOf(v.entries, (e) => {
+      const x: Unchecked<DirEntry> = e;
+      const { path, kind, size, symlink } = x;
+      if (
+        typeof path !== "string" || !isKind(kind) || typeof size !== "number"
+      ) throw this.malformed("a listing entry");
+      const entry: DirEntry = { path, kind, size };
+      if (typeof symlink === "string") entry.symlink = symlink;
+      return entry;
+    });
+    return { entries, ...this.truncation(v) };
+  }
+
+  async uploadArchive(
+    path: string,
+    body: () => AsyncIterator<Uint8Array>,
+  ): Promise<void> {
+    const query: Operations["writeArchive"]["parameters"]["query"] = { path };
+    // What the source threw, which `fetch` would report as its own failure.
+    let failed: { error: unknown } | undefined;
+    const stream = () => {
+      failed = undefined;
+      const source = body();
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const next = await source.next();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          } catch (error) {
+            failed = { error };
+            // An errored body ends the request short, so execd applies nothing.
+            controller.error(error);
+          }
+        },
+        async cancel() {
+          await source.return?.();
+        },
+      });
+    };
+    try {
+      const ex = await this.t.call(target("/v1/files/archive", query), {
+        method: "PUT",
+        headers: { "content-type": "application/x-tar" },
+        body: stream,
+        deadlineMs: TRANSFER_TIMEOUT_MS,
+      });
+      try {
+        if (ex.res.status !== 204) {
+          throw await this.refusal(`upload to ${path}`, ex);
+        }
+      } finally {
+        ex.close();
+      }
+    } catch (e) {
+      throw failed ? failed.error : e;
+    }
+  }
+
+  async *downloadArchive(path: string): AsyncGenerator<Uint8Array> {
+    const query: Operations["readArchive"]["parameters"]["query"] = { path };
+    const ex = await this.t.call(target("/v1/files/archive", query), {
+      method: "GET",
+      deadlineMs: FILE_TIMEOUT_MS,
+    });
+    try {
+      if (ex.res.status !== 200) {
+        throw await this.refusal(`download ${path}`, ex);
+      }
+      yield* this.chunks(ex);
+    } finally {
+      ex.close();
+    }
+  }
+
+  /** The body of an answer that began, chunk by chunk; a silent or cut connection throws. */
+  private async *chunks(ex: Exchange): AsyncGenerator<Uint8Array> {
+    ex.answered();
+    const reader = ex.res.body?.getReader();
+    if (!reader) return;
+    for (;;) {
+      // The limit runs only while a read is pending: a slow consumer is not a silent endpoint.
+      const next = await this.t.readBeat(reader, FILE_TIMEOUT_MS).catch(
+        (e: unknown) => {
+          throw this.t.bodyError(ex, e);
+        },
+      );
+      if (next.done) return;
+      yield next.value;
+    }
+  }
+
+  /** The JSON object of a successful answer. A listing is not a command's output, so no response cap applies. */
+  private async answer(
+    prefix: string,
+    path: string,
+    request: Request,
+  ): Promise<Record<string, unknown>> {
+    const ex = await this.t.call(path, request);
+    try {
+      if (!ex.res.ok) throw await this.refusal(prefix, ex);
+      const { body, over } = await this.t.readCapped(ex, FILE_ANSWER_CAP);
+      if (over) throw new TooLargeError(`${prefix}: the answer is too large`);
+      return this.t.parseObject(body);
+    } finally {
+      ex.close();
+    }
+  }
+
+  private statOf(v: Unchecked<Schemas["Stat"]>): Stat {
+    const { path, kind, size, mtime, mode, writable, symlink } = v;
+    if (
+      typeof path !== "string" || !isKind(kind) || typeof size !== "number"
+      || typeof mtime !== "string" || typeof mode !== "string"
+      || typeof writable !== "boolean"
+    ) throw this.malformed("a stat");
+    const stat: Stat = { path, kind, size, mtime, mode, writable };
+    if (typeof symlink === "string") stat.symlink = symlink;
+    return stat;
+  }
+
+  private withEtag(v: Unchecked<Schemas["Stat"]>): EtagStat {
+    if (typeof v.etag !== "string") throw this.malformed("a stat's etag");
+    return { ...this.statOf(v), etag: v.etag };
+  }
+
+  private arrayOf<T>(v: unknown, one: (item: object) => T): T[] {
+    if (!Array.isArray(v)) throw this.malformed("an answer with no list");
+    return v.map((item: unknown) => {
+      if (!isRecord(item)) throw this.malformed("a list item");
+      return one(item);
+    });
+  }
+
+  private truncation(
+    v: Unchecked<Pick<Schemas["FileList"], "truncated" | "truncated_by">>,
+  ): Truncation {
+    if (v.truncated === false) return { truncated: false };
+    const by = v.truncated_by;
+    if (v.truncated !== true || (by !== "limit" && by !== "scan")) {
+      throw this.malformed("`truncated`");
+    }
+    return { truncated: true, truncatedBy: by };
+  }
+
+  private malformed(what: string): ProtocolError {
+    return new ProtocolError(
+      `exec endpoint ${this.t.url} sent ${what} that is not one`,
+    );
+  }
+
+  private async refusal(prefix: string, ex: Exchange): Promise<SandboxError> {
+    const { body } = await this.t.readCapped(ex);
+    return fileError(
+      prefix,
+      ex.res.status,
+      text(body),
+      retryAfterOf(ex.res),
+    );
+  }
 }
 
-/** Let the process exit while a deadline timer is pending (Node and Bun; a no-op elsewhere). */
-function unref(timer: unknown): void {
-  (timer as { unref?: () => void } | undefined)?.unref?.();
+const isKind = (v: unknown): v is Stat["kind"] =>
+  v === "file" || v === "directory" || v === "other";
+
+/** `fetch` takes bytes over a plain buffer; bytes over a shared one are copied. */
+function asBody(b: string | Uint8Array): string | Uint8Array<ArrayBuffer> {
+  return typeof b === "string" || isOwned(b) ? b : new Uint8Array(b);
+}
+
+const isOwned = (b: Uint8Array): b is Uint8Array<ArrayBuffer> =>
+  b.buffer instanceof ArrayBuffer;
+
+/** A generated header object as `fetch` takes it. */
+function asHeaders(h: object): Record<string, string> {
+  const entries: [string, unknown][] = Object.entries(h);
+  return Object.fromEntries(entries.map(([k, v]) => [k, String(v)]));
 }
 
 function retryAfterOf(res: Response): number {
@@ -819,15 +1122,18 @@ export function bodyCap(cap: number): number {
  * The cap is on the decoded bytes of both streams together.
  */
 export function decodeOutput(
-  v: Record<string, unknown>,
+  answer: Record<string, unknown>,
   url: string,
   cap: number,
 ): RunResult {
+  const v: Unchecked<Schemas["ExecResult"] & Schemas["Error"]> = answer;
   const code = v.exit_code;
   // A long command's `200` is sent before its end, so a refusal of the answer arrives as its body.
   if (code === undefined && v.error !== undefined) {
     const said = JSON.stringify(v);
-    if (said.includes("cap")) throw withAnswer(tooLarge(url, cap), 422, said);
+    if (errorOf(said).code === "output_too_large") {
+      throw withAnswer(tooLarge(url, cap), 422, said);
+    }
     throw new EndpointError(`exec endpoint ${url}: ${said}`, 200);
   }
   if (typeof code !== "number" || !Number.isInteger(code)) {
@@ -838,7 +1144,12 @@ export function decodeOutput(
   const stdout = b64Output("stdout", v.stdout, url);
   const stderr = b64Output("stderr", v.stderr, url);
   if (stdout.length + stderr.length > cap) throw tooLarge(url, cap);
-  return { exitCode: code, stdout, stderr };
+  return {
+    exitCode: code,
+    stdout,
+    stderr,
+    ...(v.timed_out === true ? { timedOut: true } : {}),
+  };
 }
 
 function b64Output(field: string, s: unknown, url: string): Uint8Array {
@@ -881,7 +1192,7 @@ export function decodeFrameLine(line: Uint8Array, url = "endpoint"): Decoded[] {
       }`,
     );
   }
-  if (!isRecord(v)) {
+  if (!isObject<Schemas["Frame"]>(v)) {
     throw new ProtocolError(
       `exec endpoint ${url}: unparseable frame: ${s.slice(0, 200)}`,
     );
@@ -929,7 +1240,7 @@ function jobState(
 
 /** A job answer's `signal`, kept only where the state has a code to go with it. */
 function jobSignal(
-  v: Record<string, unknown>,
+  v: Unchecked<Pick<Schemas["Job"], "signal">>,
   st: { state: JobState },
 ): { signal: number } | Record<string, never> {
   return (st.state === "exited" || st.state === "ended")
@@ -940,7 +1251,7 @@ function jobSignal(
 
 /** A terminal's size as the wire echoes it, or null when absent or not two integers from 1 to 1024. */
 function ptySize(v: unknown): PtySize | null {
-  if (!isRecord(v)) return null;
+  if (!isObject<Schemas["Pty"]>(v)) return null;
   const { cols, rows } = v;
   const ok = (n: unknown): n is number =>
     typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 1024;
@@ -949,10 +1260,10 @@ function ptySize(v: unknown): PtySize | null {
 
 /** The `pty` member of a `list` entry or `read` answer: present on terminals only. */
 function ptyInfo(
-  v: Record<string, unknown>,
+  v: Unchecked<Pick<Schemas["Job"], "pty">>,
 ): { pty: PtyInfo } | Record<string, never> {
   const size = ptySize(v.pty);
-  return size && isRecord(v.pty)
+  return size && isObject<Schemas["PtyState"]>(v.pty)
     ? { pty: { ...size, open: v.pty.open === true } }
     : {};
 }
@@ -974,10 +1285,11 @@ export function describeSurvivors(pids: string[]): string {
   return `processes ${pids.join(", ")} in the sandbox`;
 }
 
-function parseSurvivors(v: Record<string, unknown>): Survivor[] {
-  const list = Array.isArray(v.survivors) ? v.survivors : [];
-  return list.map((s): Survivor => {
-    const rec = isRecord(s) ? s : {};
+function parseSurvivors(list: unknown): Survivor[] {
+  return (Array.isArray(list) ? list : []).map((s): Survivor => {
+    const rec: Unchecked<Schemas["Survivor"]> = isObject<Schemas["Survivor"]>(s)
+      ? s
+      : {};
     const pids = Array.isArray(rec.pids)
       ? rec.pids.filter((p): p is number => typeof p === "number").map(String)
       : [];
@@ -1025,6 +1337,44 @@ async function jobFailure(
   return e;
 }
 
+/** How many per-job requests of one many-ids call are in flight at once. */
+const JOBS_AT_ONCE = 16;
+
+/** `f` of each item, at most {@link JOBS_AT_ONCE} at a time; the answers in the items' order. */
+async function each<T, R>(
+  items: T[],
+  f: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = [];
+  let next = 0;
+  const work = async (): Promise<void> => {
+    for (let i = next++; i < items.length; i = next++) {
+      const item = items[i];
+      if (item !== undefined) out[i] = await f(item);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(items.length, JOBS_AT_ONCE) }, work),
+  );
+  return out;
+}
+
+/** The kernel's words for a stdin refusal (`crates/job-client`, `write.rs`): `/v1` names them by code. */
+const STDIN_WORDS: ReadonlyMap<string, string> = new Map([
+  ["gap", "gap"],
+  ["no_stdin", "the job has no stdin"],
+  ["terminal_hung_up", "the terminal hung up"],
+  ["stdin_closed", "stdin is closed"],
+]);
+
+/** `PATCH`'s body. The document types `notify` as never `null`, but `null` is how execd clears it. */
+type Patch = Omit<Schemas["JobPatch"], "notify"> & {
+  notify?: Schemas["JobPatch"]["notify"] | null;
+};
+
+const statusOf = (e: unknown): number | undefined =>
+  e instanceof EndpointError ? e.status : undefined;
+
 class HttpJobs implements JobOps {
   private readonly t: HttpTransport;
 
@@ -1032,87 +1382,96 @@ class HttpJobs implements JobOps {
     this.t = t;
   }
 
-  private job(op: string, scope: string, extra: Record<string, unknown> = {}) {
-    return { op, scope, ...extra };
+  private headers(req: ReqOptions = {}): Pick<Request, "heartbeatSeconds"> {
+    checkHeartbeat(req.heartbeatSeconds);
+    return { heartbeatSeconds: req.heartbeatSeconds };
   }
 
-  /** One non-stream job op: its JSON answer, a refusal typed. */
-  private async call(
-    id: string,
-    kind: "resize" | "other",
-    job: Record<string, unknown>,
+  /** A `POST` under `/v1/jobs/{id}`: see {@link HttpTransport.proveV1}. */
+  private async post(
+    path: string,
+    body: string,
     req?: ReqOptions,
   ): Promise<Record<string, unknown>> {
+    const headers = this.headers(req);
+    await this.t.proveV1();
+    return this.t.json(path, { method: "POST", body, ...headers });
+  }
+
+  private async patch(
+    scope: string,
+    id: string,
+    body: Patch,
+    req?: ReqOptions,
+    kind: "resize" | "other" = "other",
+  ): Promise<Record<string, unknown>> {
+    const query: Operations["patchJob"]["parameters"]["query"] = { scope };
     try {
-      return await this.t.jobCall(job, req);
+      return await this.t.json(target("/v1/jobs/{id}", query, id), {
+        method: "PATCH",
+        body: JSON.stringify(body),
+        ...this.headers(req),
+      });
     } catch (e) {
       throw await jobFailure(e, id, kind);
     }
   }
 
-  private startBody(
-    scope: string,
-    id: string,
-    spec: JobSpec,
-    hold: boolean,
-    req: ReqOptions,
-  ): Body {
-    return {
-      command: spec.command,
-      args: spec.args ?? [],
-      cwd: spec.cwd,
-      // A held start is a stream with no limit; a kept one is a quick answer.
-      timeoutMs: hold ? undefined : JOB_OP_TIMEOUT_MS,
-      ...(hold ? { stream: true } : {}),
-      job: this.job("start", scope, {
-        id,
-        hold,
-        label: spec.label ?? "",
-        stdin_open: spec.stdinOpen === true,
-        ...(spec.pty
-          ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } }
-          : {}),
-        ...(spec.name === undefined ? {} : { name: spec.name }),
-        ...(spec.retainBytes === undefined
-          ? {}
-          : { retain_bytes: spec.retainBytes }),
-        ...(spec.idempotencyKey !== undefined
-          ? { idempotency_key: spec.idempotencyKey }
-          : {}),
-      }),
-      env: spec.env,
-      heartbeatSeconds: req.heartbeatSeconds,
-    };
-  }
-
   async open(o: JobOpen): Promise<JobOpened> {
     const hb = o.heartbeatSeconds;
-    let body: Body;
+    checkHeartbeat(hb);
+    let path: string;
+    let request: Request;
+    const stream = o.op !== "start" || o.hold;
     if (o.op === "start") {
-      await this.t.proveEnv(o.spec.env);
-      body = this.startBody(
-        o.scope,
-        o.id,
-        o.spec,
-        o.hold,
-        hb === undefined ? {} : { heartbeatSeconds: hb },
-      );
-    } else {
-      body = {
-        command: "true",
-        args: [],
-        stream: true,
-        job: this.job("attach", o.scope, {
-          id: o.id,
-          offset: o.offset,
-          ...(o.mark === "" ? {} : { mark: o.mark }),
-          ...(o.output === undefined ? {} : { output: o.output }),
-        }),
-        heartbeatSeconds: hb,
+      await this.t.proveV1();
+      const { spec } = o;
+      const body: Schemas["JobStartRequest"] = {
+        id: o.id,
+        command: spec.command,
+        args: spec.args ?? [],
+        label: spec.label ?? "",
+        stdin_open: spec.stdinOpen === true,
+        hold: o.hold,
       };
+      if (spec.cwd !== undefined) body.cwd = spec.cwd;
+      if (spec.env !== undefined && Object.keys(spec.env).length > 0) {
+        body.env = spec.env;
+      }
+      if (spec.pty) body.pty = { cols: spec.pty.cols, rows: spec.pty.rows };
+      if (spec.name !== undefined) body.name = spec.name;
+      if (spec.retainBytes !== undefined) body.retain_bytes = spec.retainBytes;
+      const query: Operations["startJob"]["parameters"]["query"] = {
+        scope: o.scope,
+      };
+      path = target("/v1/jobs", query);
+      request = { method: "POST", body: JSON.stringify(body) };
+      if (spec.idempotencyKey !== undefined) {
+        const key: NonNullable<
+          Operations["startJob"]["parameters"]["header"]
+        >["Idempotency-Key"] = spec.idempotencyKey;
+        request.headers = { "idempotency-key": key };
+      }
+      // A held start is a stream with no limit; a kept one is a quick answer.
+      if (!o.hold) request = { ...request, ...this.t.limits() };
+    } else {
+      const query: Operations["readJobOutput"]["parameters"]["query"] = {
+        scope: o.scope,
+        offset: o.offset,
+        follow: true,
+      };
+      if (o.mark !== "") query.mark = o.mark;
+      if (o.output !== undefined) query.output = o.output;
+      path = target("/v1/jobs/{id}/output", query, o.id);
+      request = { method: "GET" };
     }
-    const ex = await this.t.postRaw(body);
+    request.heartbeatSeconds = hb;
+    const ex = await this.t.call(path, request);
     const status = ex.res.status;
+    if (status === 405) {
+      ex.close();
+      throw predates();
+    }
     if (!ex.res.ok) {
       try {
         const r = await this.t.readCapped(ex);
@@ -1128,7 +1487,7 @@ class HttpJobs implements JobOps {
         ex.close();
       }
     }
-    if (o.op === "start" && !o.hold) {
+    if (!stream) {
       // A kept job's start is one JSON answer, the same record a held start's first frame is.
       try {
         const r = await this.t.readCapped(ex);
@@ -1164,11 +1523,18 @@ class HttpJobs implements JobOps {
   }
 
   async list(scope: string, req?: ReqOptions): Promise<JobInfoWire[]> {
-    const v = await this.t.jobCall(this.job("list", scope), req);
-    if (!Array.isArray(v.jobs)) throw badJob("list", v);
+    const query: Operations["listJobs"]["parameters"]["query"] = { scope };
+    const answer: Unchecked<Schemas["JobList"]> = await this.t.json(
+      target("/v1/jobs", query),
+      { method: "GET", ...this.headers(req) },
+    );
+    if (!Array.isArray(answer.jobs)) throw badJob("list", answer);
     const out: JobInfoWire[] = [];
-    for (const j of v.jobs) {
-      if (!isRecord(j) || typeof j.id !== "string" || !isJobId(j.id)) continue;
+    for (const j of answer.jobs) {
+      if (
+        !isObject<Schemas["Job"]>(j) || typeof j.id !== "string"
+        || !isJobId(j.id)
+      ) continue;
       const st = jobState(j.state, j.code);
       if (!st) continue;
       // An endpoint that predates marks names none of these: its list is not trusted.
@@ -1213,26 +1579,37 @@ class HttpJobs implements JobOps {
     max: number,
     req?: ReqOptions,
   ): Promise<JobChunk> {
-    const v = await this.t.jobCall(
-      this.job("read", scope, { id, offset, max }),
-      req,
-    );
+    const query: Operations["readJobOutput"]["parameters"]["query"] = {
+      scope,
+      offset,
+      max,
+    };
+    let v: Unchecked<Schemas["JobOutput"]>;
+    try {
+      v = await this.t.json(target("/v1/jobs/{id}/output", query, id), {
+        method: "GET",
+        ...this.headers(req),
+      });
+    } catch (e) {
+      // No such job: the state this interface calls `gone`.
+      if (statusOf(e) === 404) {
+        return {
+          state: "gone",
+          code: null,
+          offset,
+          end: offset,
+          data: new Uint8Array(0),
+        };
+      }
+      throw e;
+    }
     const st = jobState(v.state, v.code);
     const data = typeof v.data === "string" ? fromBase64(v.data) : null;
     if (!st || data === null) throw badJob("read", v);
     let stderrRanges: [number, number][] | undefined;
     if (v.stderr_ranges !== undefined && v.stderr_ranges !== null) {
-      const r = v.stderr_ranges;
-      if (
-        !Array.isArray(r)
-        || !r.every((p) =>
-          Array.isArray(p) && p.length === 2
-          && p.every((n) =>
-            typeof n === "number" && Number.isInteger(n) && n >= 0
-          )
-        )
-      ) throw badJob("read", v);
-      stderrRanges = r as [number, number][];
+      if (!isRanges(v.stderr_ranges)) throw badJob("read", v);
+      stderrRanges = v.stderr_ranges;
     }
     return {
       ...st,
@@ -1251,21 +1628,18 @@ class HttpJobs implements JobOps {
     fields: KeepFields,
     req?: ReqOptions,
   ): Promise<void> {
+    // An absent `notify` would leave the old one; this `keep` removes it.
+    const body: Patch = {
+      kept: true,
+      notify: fields.notify
+        ? { url: fields.notify.url, token: fields.notify.token }
+        : null,
+    };
+    if (fields.num !== undefined) body.num = fields.num;
+    if (fields.kind !== undefined) body.kind = fields.kind;
+    if (fields.seen !== undefined) body.seen = fields.seen;
     try {
-      await this.call(
-        id,
-        "other",
-        this.job("keep", scope, {
-          id,
-          ...(fields.num !== undefined ? { num: fields.num } : {}),
-          ...(fields.kind !== undefined ? { kind: fields.kind } : {}),
-          ...(fields.seen !== undefined ? { seen: fields.seen } : {}),
-          ...(fields.notify !== undefined
-            ? { notify: { url: fields.notify.url, token: fields.notify.token } }
-            : {}),
-        }),
-        req,
-      );
+      await this.patch(scope, id, body, req);
     } catch (e) {
       // A `notify` that fails the grammar refuses the whole `keep`, and says which rule (never the token).
       if (e instanceof EndpointError && e.status === 400) {
@@ -1281,25 +1655,49 @@ class HttpJobs implements JobOps {
     offset: number,
     req?: ReqOptions,
   ): Promise<void> {
-    await this.call(id, "other", this.job("seen", scope, { id, offset }), req);
+    await this.patch(scope, id, { seen: offset }, req);
   }
 
   async kill(
     scope: string,
     ids: string[],
-    fields: { remove: boolean; graceMs: number },
+    { remove, graceMs }: { remove: boolean; graceMs: number },
     req?: ReqOptions,
   ): Promise<Survivor[]> {
-    if (ids.length === 0) return [];
-    const v = await this.t.jobCall(
-      this.job("kill", scope, {
-        ids,
-        remove: fields.remove,
-        grace_ms: fields.graceMs,
-      }),
-      req,
-    );
-    return parseSurvivors(v);
+    const survivors = await each(ids, async (id): Promise<Survivor[]> => {
+      try {
+        if (remove) {
+          const query: Operations["deleteJob"]["parameters"]["query"] = {
+            scope,
+            grace_ms: graceMs,
+          };
+          await this.t.json(target("/v1/jobs/{id}", query, id), {
+            method: "DELETE",
+            ...this.headers(req),
+          });
+          return [];
+        }
+        const query: Operations["stopJob"]["parameters"]["query"] = { scope };
+        const body: Schemas["Stop"] = { grace_ms: graceMs };
+        const v: Unchecked<Schemas["Survivors"]> = await this.post(
+          target("/v1/jobs/{id}/stop", query, id),
+          JSON.stringify(body),
+          req,
+        );
+        return parseSurvivors(v.survivors);
+      } catch (e) {
+        if (statusOf(e) === 404) return [];
+        // A `DELETE` that could not stop everything keeps the job and names what is left.
+        if (e instanceof EndpointError && e.code === "survivors") {
+          const said: Unchecked<Schemas["Error"]["error"]> = errorOf(
+            e.detail.slice(e.detail.indexOf("{")),
+          );
+          return parseSurvivors(said.survivors);
+        }
+        throw e;
+      }
+    });
+    return survivors.flat();
   }
 
   async remove(
@@ -1307,26 +1705,48 @@ class HttpJobs implements JobOps {
     ids: string[],
     req?: RemoveOptions,
   ): Promise<RemoveResult> {
-    if (ids.length === 0) return { running: [], mismatch: [] };
-    const v = await this.t.jobCall(
-      this.job("remove", scope, {
-        ids,
-        ...(req?.marks !== undefined ? { marks: req.marks } : {}),
-      }),
-      req,
-    );
-    const strings = (a: unknown): string[] | null =>
-      Array.isArray(a) && a.every((x) => typeof x === "string")
-        ? (a as string[])
-        : null;
-    const running = strings(v.running);
-    const mismatch = strings(v.mismatch);
-    if (!running || !mismatch) {
-      throw new NotOfferedError(
-        "the endpoint predates job marks: remove did not report what it skipped",
+    const skipped = await each(ids, (id) => this.removeEnded(scope, id, req));
+    return {
+      running: ids.filter((_, i) => skipped[i] === "running"),
+      mismatch: ids.filter((_, i) => skipped[i] === "mismatch"),
+    };
+  }
+
+  /**
+   * `DELETE` stops a running job, so look first and delete only an ended one, and only the incarnation looked at: an
+   * ended job never runs again. Why it was left, or nothing.
+   */
+  private async removeEnded(
+    scope: string,
+    id: string,
+    req?: RemoveOptions,
+  ): Promise<"running" | "mismatch" | undefined> {
+    const query: Operations["getJob"]["parameters"]["query"] = { scope };
+    try {
+      const row: Unchecked<Schemas["Job"]> = await this.t.json(
+        target("/v1/jobs/{id}", query, id),
+        { method: "GET", ...this.headers(req) },
       );
+      const named = req?.marks?.[id];
+      if (typeof row.mark !== "string") throw badJob("remove", row);
+      if (named !== undefined && named !== row.mark) return "mismatch";
+      if (row.state !== "ended") return "running";
+      const gone: Operations["deleteJob"]["parameters"]["query"] = {
+        scope,
+        mark: row.mark,
+      };
+      await this.t.json(target("/v1/jobs/{id}", gone, id), {
+        method: "DELETE",
+        ...this.headers(req),
+      });
+    } catch (e) {
+      if (statusOf(e) === 404) return undefined;
+      if (e instanceof EndpointError && e.code === "mark_mismatch") {
+        return "mismatch";
+      }
+      throw e;
     }
-    return { running, mismatch };
+    return undefined;
   }
 
   async writeStdin(
@@ -1355,14 +1775,22 @@ class HttpJobs implements JobOps {
     eof: boolean,
     req?: ReqOptions,
   ): Promise<Sent> {
+    const query: Operations["writeJobStdin"]["parameters"]["query"] = {
+      scope,
+      at,
+      eof,
+      timeout_ms: JOB_OP_TIMEOUT_MS,
+    };
+    const headers = this.headers(req);
     let ex: Exchange;
     try {
-      ex = await this.t.postRaw({
-        command: "true",
-        args: [],
-        timeoutMs: JOB_OP_TIMEOUT_MS,
-        job: this.job("write", scope, { id, at, eof, data: toBase64(data) }),
-        heartbeatSeconds: req?.heartbeatSeconds,
+      await this.t.proveV1();
+      ex = await this.t.call(target("/v1/jobs/{id}/stdin", query, id), {
+        method: "POST",
+        body: data,
+        headers: { "content-type": "application/octet-stream" },
+        ...this.t.limits(),
+        ...headers,
       });
     } catch (e) {
       if (e instanceof TransportError || e instanceof TimeoutError) {
@@ -1372,24 +1800,28 @@ class HttpJobs implements JobOps {
     }
     try {
       const r = await this.t.readCapped(ex);
-      const detail = excerpt(r.body);
-      let v: Record<string, unknown> = {};
+      const body = text(r.body);
+      const said = errorOf(body);
+      const code = typeof said.code === "string" ? said.code : "";
+      let v: Unchecked<Schemas["StdinResult"]> = {};
       try {
-        const j: unknown = JSON.parse(text(r.body));
-        if (isRecord(j)) v = j;
+        const j: unknown = JSON.parse(body);
+        if (isObject<Schemas["StdinResult"]>(j)) v = j;
       } catch {
         // Not JSON: the kernel sees no `written` and no `error`.
       }
+      const written = typeof v.written === "number" ? v.written : said.written;
       return {
         ev: {
           t: "answered",
           status: ex.res.status,
           retryAfterS: retryAfterOf(ex.res),
-          closed: v.closed === true,
-          ...(typeof v.written === "number" ? { written: v.written } : {}),
-          error: typeof v.error === "string" ? v.error : "",
+          closed: v.closed === true || code === "stdin_closed",
+          ...(typeof written === "number" ? { written } : {}),
+          error: STDIN_WORDS.get(code)
+            ?? (typeof said.message === "string" ? said.message : ""),
         },
-        detail,
+        detail: excerpt(r.body),
       };
     } finally {
       ex.close();
@@ -1403,14 +1835,15 @@ class HttpJobs implements JobOps {
     rows: number,
     req?: ReqOptions,
   ): Promise<PtySize> {
-    const v = await this.call(
+    const row: Unchecked<Schemas["Job"]> = await this.patch(
+      scope,
       id,
-      "resize",
-      this.job("resize", scope, { id, cols, rows }),
+      { pty: { cols, rows } },
       req,
+      "resize",
     );
-    const size = ptySize(v);
-    if (!size) throw badJob("resize", v);
+    const size = ptySize(row.pty);
+    if (!size) throw badJob("resize", row);
     return size;
   }
 
@@ -1420,35 +1853,59 @@ class HttpJobs implements JobOps {
     signal: string,
     req?: ReqOptions,
   ): Promise<string[]> {
-    if (!JOB_SIGNALS.includes(signal)) {
+    if (!isSignal(signal)) {
       throw new InvalidRequestError(
         `unsupported signal ${JSON.stringify(signal)}; one of ${
           JOB_SIGNALS.join(", ")
         }`,
       );
     }
-    if (ids.length === 0) return [];
-    const v = await this.t.jobCall(
-      this.job("signal", scope, { ids, signal }),
-      req,
-    );
-    if (!Array.isArray(v.sent)) throw badJob("signal", v);
-    return v.sent.filter((i): i is string => typeof i === "string");
+    const body: Schemas["Signal"] = { signal };
+    const query: Operations["signalJob"]["parameters"]["query"] = { scope };
+    const sent = await each(ids, async (id) => {
+      try {
+        await this.post(
+          target("/v1/jobs/{id}/signal", query, id),
+          JSON.stringify(body),
+          req,
+        );
+        return true;
+      } catch (e) {
+        // Not there, ended, or not yet started: not signalled.
+        const status = statusOf(e);
+        if (status === 404 || status === 409) return false;
+        throw e;
+      }
+    });
+    return ids.filter((_, i) => sent[i]);
   }
 
   async wipe(
     scope: string,
-    fields: { graceMs: number },
+    { graceMs }: { graceMs: number },
     req?: ReqOptions,
   ): Promise<Survivor[]> {
-    return parseSurvivors(
-      await this.t.jobCall(
-        this.job("wipe", scope, { grace_ms: fields.graceMs }),
-        req,
-      ),
+    const query: Operations["wipeJobs"]["parameters"]["query"] = {
+      scope,
+      grace_ms: graceMs,
+    };
+    const v: Unchecked<Schemas["Survivors"]> = await this.t.json(
+      target("/v1/jobs", query),
+      { method: "DELETE", ...this.headers(req) },
     );
+    return parseSurvivors(v.survivors);
   }
 }
+
+const isSignal = (s: string): s is Schemas["Signal"]["signal"] =>
+  JOB_SIGNALS.includes(s);
+
+const isRanges = (v: unknown): v is [number, number][] =>
+  Array.isArray(v)
+  && v.every((p) =>
+    Array.isArray(p) && p.length === 2
+    && p.every((n) => typeof n === "number" && Number.isInteger(n) && n >= 0)
+  );
 
 /** What one line of a job stream said: the frame the kernel is told of, and what the shell keeps of it. */
 export interface JobLine {
@@ -1472,7 +1929,10 @@ export interface JobLine {
 const bad = (note: string): JobLine => ({ frame: { t: "bad" }, note });
 
 /** A final frame with its `ended` time: absent stays absent (never the client's clock), a malformed one is `bad`. */
-function withEnded(line: JobLine, v: Record<string, unknown>): JobLine {
+function withEnded(
+  line: JobLine,
+  v: Unchecked<Schemas["Frame"]>,
+): JobLine {
   if (v.ended === undefined) return line;
   return typeof v.ended === "number" && wireCount(v.ended)
     ? { ...line, ended: v.ended }
@@ -1481,7 +1941,7 @@ function withEnded(line: JobLine, v: Record<string, unknown>): JobLine {
 
 /** A non-negative integer of the wire: a byte count or an offset. */
 const wireCount = (v: unknown): v is number =>
-  Number.isSafeInteger(v) && (v as number) >= 0;
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** A 32-bit signed integer of the wire. */
 const int32 = (v: unknown): v is number =>
@@ -1496,14 +1956,17 @@ const NEVER_CONNECTED = new Set([
   "EHOSTUNREACH",
 ]);
 
+/** What a runtime's `fetch` says about a connection it could not make. */
+interface NetworkError {
+  code: string;
+  cause: unknown;
+  errors: unknown[];
+  message: string;
+}
+
 function neverConnected(e: unknown, depth = 0): boolean {
   if (typeof e !== "object" || e === null || depth > 4) return false;
-  const { code, cause, errors, message } = e as {
-    code?: unknown;
-    cause?: unknown;
-    errors?: unknown;
-    message?: unknown;
-  };
+  const { code, cause, errors, message }: Unchecked<NetworkError> = e;
   if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
   // A runtime that names the code only in its message; `bad port` is fetch refusing a port it will not
   // connect to (1, among others): nothing was sent.
@@ -1527,9 +1990,11 @@ export function decodeJobLine(line: Uint8Array, sentKey?: string): JobLine {
   } catch (e) {
     return bad(`unparseable job frame (${errorText(e)}): ${s.slice(0, 200)}`);
   }
-  if (!isRecord(v)) return bad(`unparseable job frame: ${s.slice(0, 200)}`);
+  if (!isObject<Schemas["Frame"]>(v)) {
+    return bad(`unparseable job frame: ${s.slice(0, 200)}`);
+  }
   if (typeof v.error === "string") return bad(v.error);
-  if (isRecord(v.attached)) {
+  if (isObject<NonNullable<Schemas["Frame"]["attached"]>>(v.attached)) {
     const { mark, from } = v.attached;
     return typeof mark === "string" && wireCount(from)
       ? { frame: { t: "attached", mark, from } }

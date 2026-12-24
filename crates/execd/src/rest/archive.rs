@@ -102,7 +102,11 @@ fn stderr_error(stderr: &str) -> ApiError {
         ApiError::new(403, "permission_denied", "permission denied")
     } else if lower.contains("no such file") {
         ApiError::new(404, "not_found", "no such file or directory")
-    } else if lower.contains("no space left") || lower.contains("disk quota exceeded") {
+    } else if lower.contains("no space left")
+        || lower.contains("disk quota exceeded")
+        // GNU `tar` says only this of a member the disk took part of.
+        || lower.contains(": wrote only ")
+    {
         ApiError::new(507, "disk_full", "no space left on the device")
     } else if lower.contains("not a directory") {
         ApiError::new(
@@ -194,9 +198,31 @@ fn utf8(p: &Path) -> Result<String, ApiError> {
 
 /// A block no tar reads as a header: the stream's last word when `tar` failed after the `200` went out.
 const POISON: [u8; 512] = [0xFF; 512];
-/// The end of `tar`'s output (two zero blocks, padded to a 2-block record) plus slack: withheld until `tar`'s
-/// exit says the stream is whole.
-const HOLD: usize = 2048;
+/// The end of `tar`'s output, withheld until `tar`'s exit says the stream is whole: two zero blocks, padded to
+/// its record, which is 20 blocks (10 KiB) at most by GNU's and busybox's default. No flag asks for a smaller
+/// record: busybox `tar` has none.
+const HOLD: usize = 12 * 1024;
+
+/// Whether `tar -c` that exited `code` wrote the whole tree. GNU exits 1 when a file changed as it was read, and
+/// the archive is complete and said so. Busybox exits 1 for any failure, an unreadable file included, so 1 is
+/// whole only when every line is one of GNU's warnings.
+fn wrote_it_all(code: Option<i32>, stderr: &str) -> bool {
+    const CHANGED: [&str; 3] = [
+        "file changed as we read it",
+        "File removed before we read it",
+        "File shrank by",
+    ];
+    match code {
+        Some(0) => true,
+        Some(1) => {
+            !stderr.is_empty()
+                && stderr
+                    .lines()
+                    .all(|line| CHANGED.iter().any(|w| line.contains(w)))
+        }
+        _ => false,
+    }
+}
 
 async fn get(call: Call) -> Result<Resp, ApiError> {
     let abs = query_path(&call)?;
@@ -213,7 +239,7 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
             _ => return Err(ApiError::invalid_request("this path cannot be archived")),
         }
     };
-    let args = ["-b", "2", "-cf", "-", "--"]
+    let args = ["-cf", "-", "--"]
         .map(str::to_string)
         .into_iter()
         .chain([what])
@@ -265,19 +291,13 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
                 Ok(0) => {
                     let status = child.wait().await;
                     let text = stderr.await.unwrap_or_default();
-                    // 0: whole. 1: tar's "a file changed as it was read" warning: the archive is complete and said so.
-                    match status.map(|s| s.code()) {
-                        Ok(Some(0 | 1)) => {
-                            if sink.send(held).await {
-                                return sink.finish().await;
-                            }
+                    let code = status.map(|s| s.code());
+                    if matches!(code, Ok(c) if wrote_it_all(c, &text)) {
+                        if sink.send(held).await {
+                            return sink.finish().await;
                         }
-                        other => {
-                            crate::log_error!(
-                                "archive get failed status={other:?}: {}",
-                                text.trim()
-                            );
-                        }
+                    } else {
+                        crate::log_error!("archive get failed status={code:?}: {}", text.trim());
                     }
                     break;
                 }
@@ -763,4 +783,26 @@ async fn commit(
     journal::finish(&ctx, stage, record, steps, lock)
         .await
         .map_err(apply_failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrote_it_all;
+
+    #[test]
+    fn exit_1_is_a_whole_archive_only_with_gnu_change_warnings() {
+        assert!(wrote_it_all(Some(0), ""));
+        assert!(wrote_it_all(
+            Some(1),
+            "tar: ./log: file changed as we read it\n"
+        ));
+        // Busybox, on a file it may not read.
+        assert!(!wrote_it_all(
+            Some(1),
+            "tar: can't open './secret': Permission denied\ntar: error exit delayed from previous errors\n"
+        ));
+        assert!(!wrote_it_all(Some(1), ""));
+        assert!(!wrote_it_all(Some(2), ""));
+        assert!(!wrote_it_all(None, ""));
+    }
 }

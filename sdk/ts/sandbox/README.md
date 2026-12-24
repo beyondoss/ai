@@ -1,6 +1,6 @@
 # @beyond.dev/execd
 
-**Connect to any sandbox that speaks the exec protocol.** This package does **not** create, pause, or
+**Connect to any sandbox that runs `execd`.** This package does **not** create, pause, or
 destroy VMs — lifecycle stays with the platform that gave you the URL (Beyond, E2B with
 [`execd`](../../../crates/execd/README.md) installed, Docker, …). Here you run commands, stream them,
 read and write files atomically, search, and keep background jobs. No runtime dependencies: `fetch`
@@ -12,7 +12,7 @@ import { Sandbox } from "@beyond.dev/execd";
 const sb = await Sandbox.connect({
   url: process.env.EXEC_URL!,
   token: process.env.EXEC_TOKEN,
-}); // probes once; a bad URL or token fails here
+}); // one request: a bad URL or token fails here
 
 const { exitCode, stdoutText } = await sb.exec("uname", ["-sr"]); // argv, not a shell string
 await sb.files.write("/work/hello.txt", "hello\n"); // atomic, keeps the file's mode
@@ -30,31 +30,29 @@ for await (const frame of sb.stream("sh", ["-c", "make"])) {
 const dev = await sb.jobs.start("npm", ["run", "dev"]); // survives this process
 ```
 
-**Proven, not claimed.** The package ships a conformance driver (`dist/driver.mjs`) that runs the shared scenarios of
-[`sdk/conformance`](../../conformance/README.md) against a real `execd`, the same ones the Rust client runs. Every file helper
-runs the byte-for-byte script of [FILES-OVER-EXEC.md](../../conformance/FILES-OVER-EXEC.md), so it works on busybox as on Debian.
+**Proven, not claimed.** The package's tests run every call against a real `execd`, and it ships a conformance driver
+(`dist/driver.mjs`) for the shared scenarios of [`sdk/conformance`](../../conformance/README.md). Files are execd's `/v1`
+routes; only `mkdir` and `search` are commands. The types of every `/v1` request and answer are generated from execd's OpenAPI
+document (`mise run generate:ts-types`).
 
 ## Three layers, each usable alone
 
 ```text
 Sandbox    exec, stream, files, jobs, transport        one object over any transport
-Files, Jobs                                            built on Transport.run and nothing else
-Transport  run, stream, jobs                           raw exec; replace it with ssh, docker exec, a vendor SDK, a test double
+Files, Jobs                                            built on the Transport and nothing else
+Transport  run, stream, jobs, files                    replace it with ssh, docker exec, a vendor SDK, a test double
 ```
 
 1. **Transport** is the whole interface a sandbox needs:
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
-   `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal). One protocol, no versions: every endpoint is `execd`.
+   `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal), and optionally
+   `files` (the `/v1/files` routes). Without `files`, every file call but `mkdir` and `search` is `not_offered`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
    a `401`, retrying that request once. That is the only retry the package makes. It never follows a
    redirect: that would replay the command, and your headers, at another address.
-2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything but the transport, so a helper
-   you write has the same powers. `Files` looks at the sandbox once, in ONE `sh -c` round trip on the first operation that
-   needs it (`read`, `list`, `search` — a write needs nothing and never probes): `rg` or GNU `grep` or busybox `grep`;
-   `find -printf`; whether `dd`/`base64` can read windows. A listing without `-printf` takes two `find` passes. Writes
-   always send their content on stdin. `Sandbox.connect` runs that probe up front so a bad URL or token fails there.
-3. **`Sandbox`** composes both and always exposes raw exec (`sb.exec`, `sb.stream`, `sb.transport`) and
-   `sb.capabilities()` (the same probe). `new Sandbox(transport)` skips the probe for tests and BYO transports.
+2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything
+   but the transport, so a helper you write has the same powers.
+3. **`Sandbox`** composes both and always exposes raw exec (`sb.exec`, `sb.stream`, `sb.transport`).
 
 ### Why argv, not a shell string
 
@@ -65,9 +63,6 @@ a pipeline, run a **fixed** script and pass variables as `$1`, `$2`:
 
 ```ts
 await sb.exec("sh", ["-c", "find \"$1\" -name \"$2\"", "sh", dir, "*.ts"]);
-// or Files.sh for the same argv shape:
-import { sh } from "@beyond.dev/execd";
-await transport.run("sh", sh("find \"$1\" -name \"$2\"", [dir, "*.ts"]));
 ```
 
 ### Raw exec is bytes
@@ -78,22 +73,25 @@ as text in one place (`text()` in `src/bytes.ts`).
 
 ### Files
 
-| call                                                        | notes                                                                                                                                                      |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stat(path)`                                                | `null` if absent; follows symlinks; `mtime` in whole epoch seconds                                                                                         |
-| `read(path, { offset, max })`                               | windows of 96 KiB; a missing file is `not_found`, never an empty file                                                                                      |
-| `write(path, bytes \| string)`                              | temp file beside the target, `mv -f`; keeps mode; writes through symlinks; refuses a directory                                                             |
-| `writeIfUnchanged(path, data, expectedMtime)`               | `null` means "must not exist"; `conflict` otherwise. Two round trips, not a lock                                                                           |
-| `delete(path, { recursive })`                               | a file, link or directory; a directory with entries needs `recursive`, else `conflict` (code `directory_not_empty`); a missing path is `not_found`         |
-| `mkdir(path)`, `list(path, { includeHidden, limit })`       | `mkdir -p`; entries `{ name, kind, size }`                                                                                                                 |
-| `search({ pattern, root, literal, ignoreCase, glob, ... })` | context, limits, long-line windows; `capabilities().searchEngine` says which engine ran, and the engines differ in regex dialect and `.gitignore` handling |
+Paths are absolute, or relative to execd's root. Each call but `search` is one request; a refusal is a typed error with
+execd's `code`.
 
-Each command a file operation runs has a limit of its own, 120 s.
+| call                                                        | notes                                                                                                                                                       |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stat(path, { etag })`                                      | `null` if absent; follows symlinks. The ETag only when asked: it is a hash of the whole file, so without it 1 GB costs what 4 KB does                       |
+| `read(path, { offset, max })`, `readStream`                 | a missing file is `not_found`, never an empty file; a FIFO or device is refused                                                                             |
+| `write(path, data, { ifUnchanged, createOnly })`            | atomic; makes parents; keeps owner and mode; writes through symlinks; answers the stat with its `etag`. A condition that fails is `PreconditionFailedError` |
+| `delete(path, { recursive })`                               | the path itself, never a link's target; a non-empty directory needs `recursive` (`directory_not_empty`); a path ending in `.` or `..` is refused            |
+| `mkdir(path)`                                               | `mkdir -p`, the one command: execd has no route for it                                                                                                      |
+| `list(path, { glob, depth, limit, ignore })`                | everything in the folder, ignored files and `.git` too, unless `ignore: true`; `{ entries, truncated, truncatedBy }`                                        |
+| `search({ pattern, root, literal, ignoreCase, glob, ... })` | a command: `rg`, else GNU or busybox `grep`, whose regex and ignore rules differ; `{ hits, truncated, note }`                                               |
+
+A read or list gives up after 120 s of silence; a write or upload after 600 s.
 
 ### Time limits
 
 A command has no time limit unless you set one (`timeoutMs`), in `exec`, `stream` and jobs alike. A command that reaches
-its limit is a result (exit code 124), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
+its limit is a result (exit code 124, and `timedOut: true` from an execd that says so), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
 connection is noticed without one.
 
 ### Bulk copy
@@ -104,9 +102,11 @@ await sandbox.upload(["./a.txt", "./data"], "/work/in"); // each by base name
 await sandbox.download("/work/out", "./out"); // a directory, or one file
 ```
 
-Trees move as a `tar` stream over raw exec: modes, mtimes and symlinks are kept, nothing is followed, and the sandbox needs only `sh` and a GNU or busybox `tar`. The archive is written and read by this package, so the local machine needs no `tar` and holds no more than about two 16 MiB chunks (`BULK_CHUNK_BYTES`) of it. An upload that fits one chunk is one command with the tar on stdin; a larger one goes to a stage file beside the destination in checked, offset-numbered appends and is extracted by a final command (a 50 MiB file takes five). A download streams the tar through the extractor and never buffers it whole.
+Trees move as one `tar` stream over `/v1/files/archive`: modes, mtimes and symlinks are kept and nothing is followed. The archive is written and read by this package, so the local machine needs no `tar`, and it is never held whole.
 
-The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A destination that is a file is `not_a_directory`; a read-only or full filesystem is `io`. Whatever was extracted before a failure stays in `localDir` (a partial download is an error, never a result). On upload, a remote `DEST` this call created is removed on failure; a `DEST` that already existed keeps whatever `tar` had written. The shared matrix runs this against GNU and busybox `tar`, a read-only mount, a locked directory and a 1 MiB disk (FILES-OVER-EXEC.md section 5.8).
+An upload overwrites what has the same name, keeps the rest, and is all or nothing: nothing changes until the whole tar has arrived and been checked. A file where a directory is, or the reverse, is `ArchiveConflictError`. If applying it fails part-way, `PartialUploadError` says what is in place (`applied`) and what is not (`notApplied`).
+
+The sandbox is not trusted on download: a member with `..` or an absolute name, one below a symlink (made by the archive or already local), or a hard link to anything the archive did not write, is refused as `protocol` (`unsafe archive member ...`) and the stream is closed. A download that does not arrive whole throws, whether the connection was cut or the sandbox could not read a file; what was extracted before that stays in `localDir`.
 
 ### Jobs
 
@@ -249,7 +249,11 @@ and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write 
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
-`read` keeps the wire's `state: "gone"`.
+`read` of a job that is not there answers
+`state: "gone"`. The calls are execd's `/v1` routes; a many-ids call is one request per job, 16 at a time.
+
+An execd from before `/v1` is refused (`not_offered`) wherever it would do something it was not asked: a job start, or a
+command with `env`. The transport asks once (`GET /v1/jobs`).
 
 ### Logs
 
@@ -339,24 +343,9 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 
 ## Bring your own transport
 
-```ts
-import { Files, type Transport } from "@beyond.dev/execd";
-
-const overSsh: Pick<Transport, "run"> = {
-  async run(command, args, { stdin, timeoutMs } = {}) {
-    const { code, out, err } = await mySshClient.exec([command, ...args], {
-      stdin,
-      timeoutMs,
-    });
-    return { exitCode: code, stdout: out, stderr: err };
-  },
-};
-const files = new Files(overSsh); // `Files` needs only `run`; `Sandbox` and `Jobs` also need `stream` and `jobs`
-```
-
-Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero is a result.
-`__tests__/local-transport.test.ts` runs the whole of `Files` over a transport that spawns processes on the local
-machine, with no HTTP.
+`Transport` is the seam. A `Pick<Transport, "run" | "files">` is enough for `new Files(transport)`: without `files` only
+`mkdir` and `search` work. Report transport failures as `SandboxError`s (`transport`, `timeout`, ...); a command that exits non-zero
+is a result.
 
 ## Write your own helper
 
@@ -377,9 +366,7 @@ When you need a pipeline, send a fixed script and let the variable parts arrive 
 ## Notes
 
 - Output is bytes end to end: base64 on the wire, `Uint8Array` in the client. To pass arbitrary bytes into a command use `stdin`.
-- `Files.capabilities()` throws if the probe request fails at the transport level (unreachable, `auth`); nothing is cached from a
-  probe that did not run.
-- The conformance driver is `node dist/driver.mjs` (env `CONFORMANCE_URL`, `CONFORMANCE_BEARER`, `CONFORMANCE_CAPS`); see
+- The conformance driver is `node dist/driver.mjs` (env `CONFORMANCE_URL`, `CONFORMANCE_BEARER`); see
   [DRIVER.md](../../conformance/DRIVER.md).
 
 ## Development
@@ -389,5 +376,3 @@ mise run install:ts && mise run build:ts && mise run check:ts && mise run test:t
 ```
 
 `test:ts` starts a loopback `execd` (`EXECD_BIN`, else `target/debug/execd`, built with `cargo build -p beyond-execd` if absent). The build runs under the host cargo lock (`$BEYOND_BUILD_LOCK`, default `~/.cache/beyond-locks/rust-build.lock`, via `flock -o`) when that directory exists and `flock` is on PATH.
-`src/scripts.ts` is generated from the spec by `node scripts/gen-scripts.mjs`; a test fails when
-it and `FILES-OVER-EXEC.md` disagree.

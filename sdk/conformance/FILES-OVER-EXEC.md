@@ -284,6 +284,11 @@ bytes are collected. A **short chunk is end of file**, which also means a file
 whose size is an exact multiple of 98304 costs one extra command that returns
 nothing.
 
+A client whose execd serves `/v1/files` MAY read with `GET /v1/files` and a
+`Range` instead (the TypeScript client does). The error kinds are the same; a
+FIFO or device is refused (`io`) rather than read, and the whole range is one
+response. The rules below are for a read over `exec`.
+
 Rules:
 
 - A non-zero exit is an error, classified by section 3.3, with detail

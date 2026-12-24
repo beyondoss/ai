@@ -7,6 +7,8 @@
  *   CONFORMANCE_BEARER    the bearer token; absent or empty means none
  *   CONFORMANCE_TOKEN_CMD a shell command whose output is the bearer; run again after a 401
  *   CONFORMANCE_CAPS      JSON overriding probes: find_printf, search_engine
+ *
+ * The file ops go through `driver-files.ts`, which lists where `Files` differs from the shared contract.
  */
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync } from "node:fs";
@@ -35,6 +37,8 @@ import {
   materialize,
   withSandboxDir,
 } from "./driver-bulk.js";
+import * as fileOps from "./driver-files.js";
+import type { Caps } from "./driver-files.js";
 import { HANDLE_OPS, Handles } from "./driver-handle.js";
 import {
   DiskFullError,
@@ -49,11 +53,9 @@ import {
   StdinGapError,
 } from "./errors.js";
 import type { ErrorKind } from "./errors.js";
-import type { CapabilityOverrides } from "./files.js";
 import { HttpTransport } from "./http.js";
 import { JobCalls } from "./job-calls.js";
 import { Sandbox } from "./sandbox.js";
-import type { SearchEngine } from "./search.js";
 import type { JobInfoWire, Survivor } from "./transport.js";
 
 export const OPS = [
@@ -92,7 +94,7 @@ export interface DriverConfig {
   bearer?: string | undefined;
   /** A shell command whose stdout is the bearer; it takes the place of `bearer`. */
   tokenCmd?: string | undefined;
-  caps?: CapabilityOverrides | undefined;
+  caps?: Caps | undefined;
 }
 
 const jobJson = (j: JobInfoWire): Json => ({
@@ -137,7 +139,7 @@ export class Driver {
             ? tokenFromCommand(this.cfg.tokenCmd)
             : this.cfg.bearer || undefined,
         }),
-        { files: { overrides: this.cfg.caps } },
+        { files: { searchEngine: this.cfg.caps?.searchEngine } },
       ),
     );
     return this.connected;
@@ -201,14 +203,8 @@ export class Driver {
       return this.handles.run(op, req, sb);
     }
     switch (op) {
-      case "capabilities": {
-        const c = await files.capabilities();
-        return {
-          search_engine: c.searchEngine,
-          find_printf: c.findPrintf,
-          read_window: c.readWindow,
-        };
-      }
+      case "capabilities":
+        return await fileOps.capabilities(sb, this.cfg.caps ?? {});
       case "exec": {
         const stdin = req.stdin_b64 === undefined || req.stdin_b64 === null
           ? undefined
@@ -468,29 +464,19 @@ export class Driver {
               : {}),
           })).map((x) => x.detail),
         };
-      case "stat": {
-        const s = await files.stat(str(req, "path"));
-        return s === null
-          ? { exists: false }
-          : {
-            exists: true,
-            kind: s.kind,
-            size: s.size,
-            mtime: s.mtime,
-            writable: s.writable,
-          };
-      }
+      case "stat":
+        return await fileOps.stat(sb, str(req, "path"));
       case "read": {
         const offset = optCount(req, "offset");
         const max = optCount(req, "max");
-        const data = await files.read(str(req, "path"), {
+        const data = await fileOps.read(sb, str(req, "path"), {
           ...(offset !== undefined ? { offset } : {}),
           ...(max !== undefined ? { max } : {}),
         });
         return { data_b64: b64(data) };
       }
       case "write":
-        await files.write(str(req, "path"), bytes(req, "data_b64"));
+        await fileOps.write(sb, str(req, "path"), bytes(req, "data_b64"));
         return {};
       case "write_if_unchanged": {
         const path = str(req, "path");
@@ -500,7 +486,8 @@ export class Driver {
             "`expected_mtime` is required (null means the file must not exist)",
           );
         }
-        await files.writeIfUnchanged(
+        await fileOps.writeIfUnchanged(
+          sb,
           path,
           data,
           optNumber(req, "expected_mtime") ?? null,
@@ -510,14 +497,14 @@ export class Driver {
       case "mkdir":
         await files.mkdir(str(req, "path"));
         return {};
-      case "list": {
-        const limit = optCount(req, "limit");
-        const entries = await files.list(str(req, "path"), {
-          includeHidden: flag(req, "include_hidden"),
-          ...(limit !== undefined ? { limit } : {}),
-        });
-        return { entries };
-      }
+      case "list":
+        return await fileOps.list(
+          sb,
+          this.cfg.caps ?? {},
+          str(req, "path"),
+          flag(req, "include_hidden"),
+          optCount(req, "limit") ?? 10_000,
+        );
       case "search": {
         const glob = optStr(req, "glob");
         const limit = optCount(req, "limit");
@@ -550,7 +537,6 @@ export class Driver {
         if (!Array.isArray(req.entries)) {
           throw invalid("`entries` must be a list");
         }
-        const chunk = optCount(req, "chunk_bytes");
         const tmp = mkdtempSync(join(tmpdir(), "bulk-up-"));
         try {
           const src = join(tmp, "src");
@@ -560,7 +546,7 @@ export class Driver {
             ? src
             : strings(req, "sources").map((n) => join(src, n));
           return {
-            ...await sb.upload(sources, dest, { chunkBytes: chunk }),
+            ...await fileOps.upload(sb, sources, dest),
           };
         } finally {
           forceRemove(tmp);
@@ -570,7 +556,7 @@ export class Driver {
         const remote = str(req, "path");
         return withSandboxDir(
           req,
-          (local) => sb.download(remote, local),
+          (local) => fileOps.download(sb, remote, local),
         );
       }
       case "extract": {
@@ -656,19 +642,4 @@ function toError(e: unknown): DriverError {
     };
   }
   return { kind: "io", detail: e instanceof Error ? e.message : String(e) };
-}
-
-export function capsFromEnv(raw: string | undefined): CapabilityOverrides {
-  if (!raw) return {};
-  const v = JSON.parse(raw) as Json;
-  const o: CapabilityOverrides = {};
-  if (typeof v.find_printf === "boolean") o.findPrintf = v.find_printf;
-  if (
-    v.search_engine === "rg"
-    || v.search_engine === "grep"
-    || v.search_engine === "busybox-grep"
-  ) {
-    o.searchEngine = v.search_engine as SearchEngine;
-  }
-  return o;
 }

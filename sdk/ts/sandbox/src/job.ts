@@ -14,6 +14,7 @@ import { checkPtySize } from "./job-calls.js";
 import type { JobCalls } from "./job-calls.js";
 import type { Kernel } from "./kernel/kernel.js";
 import { Matcher } from "./match-output.js";
+import { after, duration } from "./time.js";
 import { JOB_SIGNALS } from "./transport.js";
 import type {
   AttachOptions,
@@ -320,18 +321,17 @@ function deadline(
 ): { signal: AbortSignal | undefined; done(): void } {
   if (ms === undefined) return { signal: outer, done: () => {} };
   const c = new AbortController();
-  const t = setTimeout(
+  const cancel = after(
+    duration("timeoutMs", ms),
     () => c.abort(new TimeoutError(`${missed} within ${ms} ms`)),
-    ms,
   );
-  (t as { unref?: () => void }).unref?.();
   const onOuter = (): void => c.abort(outer?.reason);
   if (outer?.aborted) onOuter();
   outer?.addEventListener("abort", onOuter, { once: true });
   return {
     signal: c.signal,
     done: () => {
-      clearTimeout(t);
+      cancel();
       outer?.removeEventListener("abort", onOuter);
     },
   };
@@ -705,7 +705,7 @@ export class Job {
 
   /** Send one signal to the group, with no grace. `true` if the job was running and was signalled. */
   async signal(name: SignalName): Promise<boolean> {
-    if (!(JOB_SIGNALS as string[]).includes(name)) {
+    if (!JOB_SIGNALS.includes(name)) {
       throw new InvalidRequestError(
         `unknown signal ${JSON.stringify(name)}: one of ${
           JOB_SIGNALS.join(", ")
