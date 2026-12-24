@@ -1084,7 +1084,9 @@ output. So an end a caller has seen:
   saved the row (`left_in_boot`): a power loss can keep that file and take the output.
 
 A removal never answered can be halved by a kill of execd or a power loss, its files gone and its row not saved: the job
-comes back lost (`-1`) with its gap told. A graceful stop finishes the removals under way first (`seal_removals`).
+comes back lost (`-1`) with its gap told, or with its own status if its keeper left that in the spool while the files
+went. So does one whose removal was answered while the disk refused the row, if execd dies before the row is written
+again. A graceful stop finishes the removals under way first (`seal_removals`).
 
 Waiting for the sync before the announcement cost every job's end that much (p50 2.2 to 18.2 ms, p95 3.1 to 26.6 ms),
 and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its

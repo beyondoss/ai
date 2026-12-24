@@ -118,12 +118,14 @@ struct Index<'h> {
 }
 
 /// The points the output keeper reaches itself: a death at one is the keeper's, not execd's.
-const KEEPER_POINTS: [&str; 5] = [
+const KEEPER_POINTS: [&str; 7] = [
     "keeper.exec",
+    "keeper.verdict",
     "log.create",
     "log.header",
     "log.append",
     "log.unlink",
+    "term.status",
 ];
 
 impl<'h> Index<'h> {
@@ -303,14 +305,21 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether a power cut before event `now` found `run`'s ended row on the disk.
+    /// Whether the first power cut after `run` wrote found its ended row on the disk. Only that one counts:
+    /// a row that first cut did not find was written by the boot after it, and says what the cut took.
     fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
-        self.losses.iter().filter(|l| **l < now).any(|l| {
-            self.seen.iter().any(|(at, w)| {
-                at > l
-                    && matches!(w, Witness::DurableEnded { runs } if runs.iter().any(|r| r == run))
-            })
-        })
+        let wrote = self
+            .seen
+            .iter()
+            .find(|(_, w)| matches!(w, Witness::Wrote { run: r, .. } if r == run));
+        let Some(cut) = wrote.and_then(|(at, _)| self.losses.iter().find(|l| *l > at)) else {
+            return false;
+        };
+        let found = self.seen.iter().find_map(|(at, w)| match w {
+            Witness::DurableEnded { runs } if at > cut => Some(runs),
+            _ => None,
+        });
+        *cut < now && found.is_some_and(|runs| runs.iter().any(|r| r == run))
     }
 
     /// Whether `run` came back lost from a death that found its start unanswered: execd died between the claim
@@ -1822,7 +1831,8 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
 
 /// P10: a job, its status or the callback it owes is never lost without a caller being told.
 /// P10: a removal answered is kept. After a machine crash it may not be yet (two syncs); after execd alone
-/// ended, only as [`Index::removal_not_saved`] says, and then lost, with its output told as a gap.
+/// ended, only as [`Index::removal_not_saved`] says, with its output told as a gap: lost, or with its own status, where its
+/// keeper left that in the spool as it was removed.
 fn p10_removed(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
         let (Op::Remove { run }, Some((answered, _))) = (c.op, c.answer) else {
@@ -1846,10 +1856,14 @@ fn p10_removed(ix: &Index<'_>, v: &mut Verdict) {
                 continue;
             }
             let back = match (l.op, answer) {
-                (_, Answer::Rows(rows)) => rows
-                    .iter()
-                    .find(|r| r.run == *run)
-                    .map(|r| r.ended == Some(-1) && ix.removal_not_saved(run, at)),
+                (_, Answer::Rows(rows)) => rows.iter().find(|r| r.run == *run).map(|r| {
+                    let own = ix.seen.iter().find_map(|(_, w)| match w {
+                        Witness::Exited { run: r, code } if r == run => Some(*code),
+                        _ => None,
+                    });
+                    let said = r.ended.is_none_or(|code| code == LOST || Some(code) == own);
+                    said && ix.removal_not_saved(run, at)
+                }),
                 (Op::Output { run: r, .. }, Answer::Output { chunks, .. }) if r == run => {
                     let empty = chunks.iter().all(|k| k.data.is_empty());
                     Some(empty && ix.removal_not_saved(run, at))

@@ -642,7 +642,7 @@ fn p3_a_removal_never_answered_leaves_a_told_gap_only_where_execd_was_killed() {
 }
 
 #[test]
-fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
+fn p10_a_removed_job_comes_back_only_after_its_refused_write_and_with_no_false_status() {
     let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
         let mut h = H::default();
         h.start("r1", None);
@@ -675,7 +675,10 @@ fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
     back(false, false, true, -1, true).breaks(P10);
     back(true, true, true, -1, true).breaks(P10);
     back(true, false, false, -1, true).breaks(P10);
-    back(true, false, true, 0, true).breaks(P10);
+    // Its own status, which its keeper left, is no lie; another is.
+    back(true, false, true, 0, true).holds();
+    back(true, false, true, 7, true).breaks(P10);
+    back(true, true, true, 0, true).breaks(P10);
     back(true, false, true, -1, false).breaks(P10);
 }
 
@@ -1252,6 +1255,27 @@ fn p3_a_job_lost_in_its_start_promises_no_output() {
 }
 
 #[test]
+fn p3_a_row_written_after_a_cut_owes_no_output_at_the_next() {
+    // `rows`: whether the first and the second cut found the ended row on the disk.
+    let cuts = |rows: [bool; 2]| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n");
+        for row in rows {
+            h.power_loss();
+            h.saw(Witness::DurableEnded {
+                runs: row.then(|| "r1".into()).into_iter().collect(),
+            });
+        }
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    cuts([false, true]).holds();
+    cuts([true, true]).breaks(P3);
+}
+
+#[test]
 fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
     // `before`: what the job wrote before the death; `served`: whether the log had already given it.
     let dies = |point: &str, before: bool, served: bool| {
@@ -1274,7 +1298,13 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
         h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
         h
     };
-    for point in ["keeper.exec", "log.create", "log.header"] {
+    for point in [
+        "keeper.exec",
+        "keeper.verdict",
+        "log.create",
+        "log.header",
+        "term.status",
+    ] {
         dies(point, true, false).holds();
         // A job the dead keeper never held.
         dies(point, false, false).breaks(P3);
@@ -1283,6 +1313,7 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
     }
     // execd died, not the keeper.
     dies("ledger.append", true, false).breaks(P3);
+    dies("verdict.read", true, false).breaks(P3);
 }
 
 #[test]

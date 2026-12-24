@@ -606,6 +606,10 @@ const UNREACHED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "only once the keeper that held the job is gone, which no operation does",
+        &["verdict.read"],
+    ),
+    (
         "only as execd stops on request, which no operation asks of it",
         &["stop.saved"],
     ),
