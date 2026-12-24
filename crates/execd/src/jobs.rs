@@ -127,6 +127,8 @@ pub(crate) struct Job {
     said: Option<pipes::Verdict>,
     /// The limit its keeper was last told ([`shrink`]); 0: none yet.
     told: u64,
+    /// Its keeper is being told one ([`tell_its_limit`]).
+    telling: bool,
     /// The job's open stdin, when it was started with `stdin_open`.
     stdin: Option<Arc<JobStdin>>,
     /// Streams open on it now (an `attach`, a held start): a terminal someone watches is attached.
@@ -3167,6 +3169,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 end_lost: false,
                                 said: None,
                                 told: 0,
+                                telling: false,
                                 notify: None,
                                 notify_lost: false,
                                 notifier: Notifier::default(),
@@ -3397,13 +3400,18 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     };
     // The spawn answers for the row from here: no await separates it from the step below.
     claimed.cell = None;
-    let act = {
+    let (act, moved) = {
         let mut j = locked(&cell);
         let act = kernel::step(&mut j.k, Ev::Spawned { pgid });
         j.sp = pg.sp;
         j.stdin = stdin.clone();
-        act
+        (act, j.told != output::limit_of(ctx, &j))
     };
+    // The total moved while the job was starting, when its keeper could not be told.
+    if moved {
+        let (ctx, cell) = (ctx.clone(), cell.clone());
+        tokio::spawn(async move { tell_its_limit(&ctx, &cell).await });
+    }
     // The run exists now, so the runs of its name before it stop being the last (L10): not at admission, where a
     // start that fails would leave the name with no last run.
     if let Some(name) = job.name.as_deref() {
@@ -3991,16 +3999,28 @@ async fn shrink(ctx: &Arc<Ctx>) {
 async fn tell_limits(ctx: &Arc<Ctx>) {
     let cells = locked(&ctx.jobs.map).all();
     for (_, cell) in cells {
+        tell_its_limit(ctx, &cell).await;
+    }
+}
+
+/// Tell job `cell`'s keeper its limit until it was told the one that holds. One caller at a time does, and the
+/// others leave it to that one, so an older limit never follows a newer. Never dropped half way: its callers are
+/// tasks of their own.
+async fn tell_its_limit(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let mut mine = false;
+    loop {
         let (limit, mark, name, link) = {
-            let mut j = locked(&cell);
-            if !ctx.jobs.running.holds(&j.mark) {
-                continue;
+            let mut j = locked(cell);
+            // One still starting has no keeper to tell: its start does once it is done.
+            if j.telling && !mine || j.k.pgid() == 0 {
+                return;
             }
             let limit = output::limit_of(ctx, &j);
-            if j.told == limit {
-                continue;
+            if j.told == limit || !ctx.jobs.running.holds(&j.mark) {
+                j.telling = false;
+                return;
             }
-            j.told = limit;
+            (j.told, j.telling, mine) = (limit, true, true);
             let link = j.stdin.as_ref().and_then(|s| s.term.clone());
             (limit, j.mark.clone(), j.keeper.clone(), link)
         };
@@ -4009,13 +4029,14 @@ async fn tell_limits(ctx: &Arc<Ctx>) {
             (None, Some(name)) => tell_keeper(ctx, &name, &mark, limit).await,
             (None, None) => false,
         };
-        if told {
-            output::catch_up(ctx, &cell).await;
-        } else {
+        if !told {
+            let mut j = locked(cell);
             // Said again at the next change.
-            locked(&cell).told = 0;
+            (j.told, j.telling) = (0, false);
             crate::log_warn!("cannot tell a job's keeper its output limit mark={mark}");
+            return;
         }
+        output::catch_up(ctx, cell).await;
     }
 }
 
@@ -4565,6 +4586,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             end_lost: false,
             said: None,
             told: 0,
+            telling: false,
             mark: e.mark.clone(),
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
@@ -5299,6 +5321,7 @@ mod retention_policy_tests {
             end_lost: false,
             said: None,
             told: 0,
+            telling: false,
             notify: None,
             notify_lost: false,
             notifier: Notifier::default(),
@@ -5691,6 +5714,7 @@ mod answer_tests {
             end_lost: false,
             said: None,
             told: 0,
+            telling: false,
             notify: None,
             notify_lost: false,
             notifier: Notifier::default(),
