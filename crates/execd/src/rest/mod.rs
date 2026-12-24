@@ -13,6 +13,7 @@
 pub(crate) mod archive;
 pub(crate) mod exec;
 pub(crate) mod files;
+mod framed;
 pub(crate) mod fsops;
 mod held;
 pub(crate) mod insight;

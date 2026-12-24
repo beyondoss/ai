@@ -118,7 +118,8 @@ describe("a streamed write", () => {
     read();
     // The whole body was sent, so the client cannot say what became of it.
     expect(await done).toMatchObject({ nothingWritten: false, status: 500 });
-    expect(received).toBe(count * CHUNK);
+    // Each chunk after its 4-byte length, then the closing one.
+    expect(received).toBe(count * (4 + CHUNK) + 4);
     server.closeAllConnections();
     server.close();
   });

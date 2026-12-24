@@ -491,3 +491,138 @@ async fn a_cut_download_over_h2_is_an_error_not_a_short_body() {
     );
     conn.abort();
 }
+
+/// An upload over HTTP/2 whose sender cancels the stream half way, as a proxy does when its client goes away, leaves
+/// the old file and no temp file. With no declared length, only the end of the stream says the body was whole. Many
+/// times over: hyper before 1.10 raced the end of the body against the end of the request.
+#[tokio::test]
+async fn an_upload_cancelled_over_h2_keeps_the_old_file() {
+    let e = Execd::start(&[], &[]);
+    let f = e.dir.path().join("f");
+    std::fs::write(&f, b"old").unwrap();
+    let sock = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    let (client, conn) = h2::client::handshake(sock).await.unwrap();
+    tokio::spawn(conn);
+    for round in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let req = hyper::Request::put(format!("http://{}/v1/files?path={}", e.addr, f.display()))
+            .body(())
+            .unwrap();
+        let mut ready = client.clone().ready().await.unwrap();
+        let (_answer, mut body) = ready.send_request(req, false).unwrap();
+        // More than execd gathers before it opens the temp file.
+        body.send_data(bytes::Bytes::from(vec![b'n'; 512 << 10]), false)
+            .unwrap();
+        while names(e.dir.path()) == ["f"] {
+            assert!(Instant::now() < deadline, "the upload never began");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        body.send_reset(h2::Reason::CANCEL);
+        while names(e.dir.path()) != ["f"] {
+            assert!(Instant::now() < deadline, "the temp file stayed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let kept = std::fs::read(&f).unwrap();
+        assert_eq!(
+            kept.len(),
+            3,
+            "round {round}: half an upload replaced the file"
+        );
+    }
+}
+
+// ---- framed writes: `PUT /v1/files?framed=true` ----
+
+/// The frames of `pieces` on the wire: each after its `u32` big-endian length, a zero length last.
+fn framed(pieces: &[&[u8]]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for p in pieces.iter().chain([&[][..]].iter()) {
+        wire.extend_from_slice(&u32::try_from(p.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(p);
+    }
+    wire
+}
+
+/// A framed `PUT` of `f` whose body reaches execd as `parts`: each one chunk of a chunked body, so one body frame
+/// of its own. The chunked body ends properly whatever its frames say.
+async fn put_parts(e: &Execd, f: &Path, parts: &[&[u8]]) -> support::http::Answer {
+    let mut wire = format!(
+        "PUT /v1/files?framed=true&path={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        f.display()
+    )
+    .into_bytes();
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        wire.extend_from_slice(part);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let mut s = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    s.write_all(&wire).await.unwrap();
+    answer_of(s).await
+}
+
+/// A framed write is the file's bytes, however its frames and lengths are split across the body's.
+#[tokio::test]
+async fn a_framed_write_lands_byte_for_byte_split_anywhere() {
+    let e = Execd::start(&[], &[]);
+    let f = e.dir.path().join("f");
+    let pieces: [&[u8]; 4] = [b"ab", b"cde", &[0; 3], b"f"];
+    let want = pieces.concat();
+    let wire = framed(&pieces);
+    let mut splits: Vec<Vec<&[u8]>> = (0..wire.len())
+        .map(|i| vec![&wire[..i], &wire[i..]])
+        .collect();
+    splits.push(wire.chunks(1).collect());
+    for parts in &splits {
+        let a = put_parts(&e, &f, parts).await;
+        assert!(matches!(a.status, 200 | 201), "{parts:?}: {}", a.status);
+        assert_eq!(std::fs::read(&f).unwrap(), want, "{parts:?}");
+    }
+    assert_eq!(put_parts(&e, &f, &[&framed(&[])]).await.status, 200);
+    assert_eq!(std::fs::read(&f).unwrap(), b"", "no pieces: an empty file");
+    // Past what execd gathers before it writes, with lengths inside body frames.
+    let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let wire = framed(&big.chunks(100_000).collect::<Vec<_>>());
+    let a = put_parts(&e, &f, &wire.chunks(7001).collect::<Vec<_>>()).await;
+    assert_eq!(a.status, 200);
+    assert!(std::fs::read(&f).unwrap() == big, "bytes differ");
+}
+
+/// A framed body that does not end at its closing frame writes nothing, though the transport says it was whole.
+#[tokio::test]
+async fn a_framed_body_that_ends_elsewhere_keeps_the_old_file() {
+    let e = Execd::start(&[], &[]);
+    let f = e.dir.path().join("f");
+    std::fs::write(&f, b"old").unwrap();
+    let refused = |a: support::http::Answer, what: String| {
+        assert_error(&a, 400, "invalid_framing");
+        assert_eq!(std::fs::read(&f).unwrap(), b"old", "{what}");
+        assert_eq!(names(e.dir.path()), ["f"], "{what}: something stayed");
+    };
+    let wire = framed(&[b"ab", b"cde"]);
+    // Every cut: inside a length, inside a piece, before the closing frame.
+    for cut in 0..wire.len() {
+        refused(
+            put_parts(&e, &f, &[&wire[..cut]]).await,
+            format!("cut {cut}"),
+        );
+    }
+    let trailing = [wire.as_slice(), b"x"].concat();
+    refused(put_parts(&e, &f, &[&trailing]).await, "trailing".into());
+    refused(
+        put_parts(&e, &f, &[&wire, b"x"]).await,
+        "trailing, apart".into(),
+    );
+    // A length is only a claim: nothing is sized by it.
+    refused(
+        put_parts(&e, &f, &[&[0xff; 4], b"few"]).await,
+        "a 4 GiB claim".into(),
+    );
+    // Cut after execd has opened its temporary file.
+    let big = framed(&[&vec![b'n'; 600_000]]);
+    refused(
+        put_parts(&e, &f, &[&big[..big.len() - 4]]).await,
+        "a large cut".into(),
+    );
+}
