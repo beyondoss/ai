@@ -319,6 +319,8 @@ pub(crate) struct Jobs {
     retention: tokio::sync::Notify,
     /// The running jobs' output budget ([`crate::Options::running_bytes`]).
     running: Budget,
+    /// Held while keepers are told their limits ([`tell_limits`]), so that an older one never follows a newer.
+    telling: tokio::sync::Mutex<()>,
     /// A stop of execd has killed every group: every row written from now says so (S6, [`record_stopped`]).
     halted: AtomicBool,
     /// Read by each removal from its take until its files are gone and its row saved; a graceful stop writes it
@@ -335,6 +337,7 @@ impl Jobs {
             ledger,
             retention: tokio::sync::Notify::new(),
             running: Budget::new(0, 0),
+            telling: tokio::sync::Mutex::default(),
             halted: AtomicBool::new(false),
             removing: Arc::default(),
         }
@@ -3397,13 +3400,18 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     };
     // The spawn answers for the row from here: no await separates it from the step below.
     claimed.cell = None;
-    let act = {
+    let (act, moved) = {
         let mut j = locked(&cell);
         let act = kernel::step(&mut j.k, Ev::Spawned { pgid });
         j.sp = pg.sp;
         j.stdin = stdin.clone();
-        act
+        (act, j.told != output::limit_of(ctx, &j))
     };
+    // The total moved while the job was starting, when its keeper could not be told.
+    if moved {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { tell_limits(&ctx).await });
+    }
     // The run exists now, so the runs of its name before it stop being the last (L10): not at admission, where a
     // start that fails would leave the name with no last run.
     if let Some(name) = job.name.as_deref() {
@@ -3989,6 +3997,7 @@ async fn shrink(ctx: &Arc<Ctx>) {
 
 /// Tell each running job's keeper its limit, if that is not what it was told last.
 async fn tell_limits(ctx: &Arc<Ctx>) {
+    let _telling = ctx.jobs.telling.lock().await;
     let cells = locked(&ctx.jobs.map).all();
     for (_, cell) in cells {
         let (limit, mark, name, link) = {
@@ -4012,7 +4021,7 @@ async fn tell_limits(ctx: &Arc<Ctx>) {
         if told {
             output::catch_up(ctx, &cell).await;
         } else {
-            // Said again at the next change.
+            // Said again at the next change, or once its start is done.
             locked(&cell).told = 0;
             crate::log_warn!("cannot tell a job's keeper its output limit mark={mark}");
         }
@@ -4026,7 +4035,9 @@ async fn tell_keeper(ctx: &Arc<Ctx>, name: &str, mark: &str, limit: u64) -> bool
     match own {
         Some(k) => {
             let told = async {
-                k.set_limit(mark, limit).await.is_ok() && k.ask(b'S', mark).await.is_some()
+                // `?`: it does not have the job, or not yet.
+                k.set_limit(mark, limit).await.is_ok()
+                    && matches!(k.ask(b'S', mark).await, Some((v, _)) if v != b'?')
             };
             tokio::time::timeout(SYNC_WAIT, told).await.unwrap_or(false)
         }
