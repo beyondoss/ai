@@ -572,7 +572,7 @@ export interface Transport {
   readonly files?: FileRoutes;
 
   /**
-   * One `GET /v1/logs` with this query, answered with the status the endpoint gave and never retried. With `follow`,
+   * One `POST /v1/logs` with this query, answered with the status the endpoint gave and never retried. With `follow`,
    * a success's `lines` are the stream's; otherwise, and for a refusal, `lines` yields the body. It throws only when
    * no answer came. A transport without it reads no logs.
    */
@@ -582,7 +582,7 @@ export interface Transport {
   ): Promise<JobOpened>;
 
   /**
-   * One `GET /v1/logs/fields` or `POST /v1/logs/aggregations` with this query, answered as {@link Transport.openLogs}
+   * One `POST /v1/logs/fields` or `POST /v1/logs/aggregations` with this query, answered as {@link Transport.openLogs}
    * is without `follow`. A transport without it gives no log counts or fields.
    */
   queryLogs?(

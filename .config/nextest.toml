@@ -6,6 +6,12 @@
 filter = 'package(beyond-execd) & test(=downloads_nobody_reads_hold_no_blocking_thread)'
 threads-required = "num-test-threads"
 
+# This one runs 400 programs, whose pipes are most of what one user may have (`pipe-user-pages-soft`): beside it, a test
+# that raises its own pipe is refused. It runs alone.
+[[profile.default.overrides]]
+filter = 'package(beyond-execd) & test(=a_cursor_too_long_for_get_reads_every_line_once_by_post)'
+threads-required = "num-test-threads"
+
 [profile.default]
 # Print a "SLOW" line once a test crosses 60s so slow tests are visible without failing anyone.
 slow-timeout = { period = "60s" }

@@ -102,6 +102,11 @@ const FILES: Table = &[
 ];
 const ARCHIVE: Table = &[("GET", Op::ArchiveRead), ("PUT", Op::ArchiveWrite)];
 
+/// The reads that also take `POST`, with GET's parameters in a JSON body: those that name a cursor, which grows
+/// with the running programs and outgrows a request head (`logs.rs` `params`).
+const LOGS: Table = &[("GET", Op::Logs), ("POST", Op::Logs)];
+const LOGS_FIELDS: Table = &[("GET", Op::LogsFields), ("POST", Op::LogsFields)];
+
 /// The operation for a request, or `404 not_found` / `405 method_not_allowed` + `Allow`.
 fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), ApiError> {
     if path == "/openapi.json" {
@@ -126,8 +131,8 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
             };
             (t, Some(id))
         }
-        (Some("logs"), None, None, None) => (&[("GET", Op::Logs)], None),
-        (Some("logs"), Some("fields"), None, None) => (&[("GET", Op::LogsFields)], None),
+        (Some("logs"), None, None, None) => (LOGS, None),
+        (Some("logs"), Some("fields"), None, None) => (LOGS_FIELDS, None),
         (Some("logs"), Some("aggregations"), None, None) => {
             (&[("POST", Op::LogsAggregations)], None)
         }
@@ -309,6 +314,11 @@ impl ApiError {
 #[allow(dead_code, reason = "the lanes' body readers")]
 pub(crate) async fn read_body(call: &mut Call) -> Result<Vec<u8>, ApiError> {
     let max = call.ctx.opts.max_request_bytes;
+    read_body_of(call, max).await
+}
+
+/// [`read_body`] for a route whose own bound is smaller.
+pub(crate) async fn read_body_of(call: &mut Call, max: usize) -> Result<Vec<u8>, ApiError> {
     let declared = call
         .parts
         .headers
@@ -538,8 +548,9 @@ mod tests {
         }
         let e = resolve("GET", "/v1/exec").unwrap_err();
         assert_eq!((e.status, e.allow.as_deref()), (405, Some("POST")));
-        let e = resolve("POST", "/v1/logs").unwrap_err();
-        assert_eq!((e.status, e.allow.as_deref()), (405, Some("GET")));
+        assert_eq!(ok("POST", "/v1/logs"), (Op::Logs, None));
+        let e = resolve("PUT", "/v1/logs").unwrap_err();
+        assert_eq!((e.status, e.allow.as_deref()), (405, Some("GET, POST")));
         let e = resolve("POST", "/v1/files").unwrap_err();
         assert_eq!(e.allow.as_deref(), Some("GET, PUT, DELETE"));
     }
