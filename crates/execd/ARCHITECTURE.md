@@ -1248,7 +1248,8 @@ such read, and a stream of that job keeps sending heartbeats while it waits. It 
 archive, the journal and the listener), and no stop or restart waits for it. With every place taken, a read fails after 5 s as one
 the disk refused does, and nothing is moved past. A caller that leaves while its read waits never has it begun. Where no thread can
 be made, a read takes a kept one when it is free, and with none it fails the same way: it is never made on the runtime, which a
-disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_no_place_bound`).
+disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_no_place_bound`). A follower's look takes one of a quarter of the places at most, and a start waits 1 s at most for its
+job's first: it goes on, and is published when it ends (`a_hung_look_leaves_readers_a_place`).
 
 **Reads that take no thread** (`jobs/output.rs`). What the page cache already holds is read where it is asked for, on the
 runtime, with `preadv2(RWF_NOWAIT)` (fault point `log.nowait`): from the newest segment, held open, and a record found
