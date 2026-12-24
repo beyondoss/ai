@@ -117,6 +117,9 @@ struct Index<'h> {
     files: BTreeMap<(u32, &'h str), &'h str>,
 }
 
+/// The writes a job's output reaches its log by: a segment made, its header, a record.
+const LOG_WRITES: [&str; 3] = ["log.create", "log.header", "log.append"];
+
 /// The points the output keeper reaches itself: a death at one is the keeper's, not execd's.
 const KEEPER_POINTS: [&str; 7] = [
     "keeper.exec",
@@ -263,10 +266,11 @@ impl<'h> Index<'h> {
             })
         };
         self.h.events.iter().any(|e| match e {
-            Event::Injected { point, fault, .. } if point == "log.append" => match fault {
+            Event::Injected { point, fault, .. } => match fault {
                 PointFault::Hold => false,
-                PointFault::Die => listed(LOST),
-                _ => listed(SPOOL_FAILED),
+                // A death at an earlier write is [`Self::lost_with_its_keeper`]'s to judge.
+                PointFault::Die => point == "log.append" && listed(LOST),
+                _ => LOG_WRITES.contains(&point.as_str()) && listed(SPOOL_FAILED),
             },
             _ => false,
         })
