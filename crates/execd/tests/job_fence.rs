@@ -127,7 +127,8 @@ async fn a_job_that_leaves_its_group_and_clears_its_environment_is_still_killed(
 
     let k = job(
         &e,
-        json!({ "op": "kill", "ids": ["a"], "grace_ms": 200 }),
+        // `wait_ended`: a kill answers once the processes are gone, a step before the job's end is recorded.
+        json!({ "op": "kill", "ids": ["a"], "grace_ms": 200, "wait_ended": true }),
         None,
     )
     .await;
