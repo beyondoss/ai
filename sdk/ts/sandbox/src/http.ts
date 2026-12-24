@@ -1345,10 +1345,16 @@ export function decodeOutput(
     stdout,
     stderr,
     ...(v.timed_out === true ? { timedOut: true } : {}),
-    ...(v.background === undefined
-      ? {}
-      : { background: stoppedOf(v.background, url) }),
+    ...backgroundOf(v.background, url),
   };
+}
+
+/** The `background` member of a result or a final frame, absent when the answer has none. */
+function backgroundOf(
+  v: unknown,
+  url: string,
+): { background?: StoppedProcess[] } {
+  return v === undefined ? {} : { background: stoppedOf(v, url) };
 }
 
 function stoppedOf(v: unknown, url: string): StoppedProcess[] {
@@ -1423,9 +1429,17 @@ export function decodeFrameLine(line: Uint8Array, url = "endpoint"): Decoded[] {
   if (typeof v.error === "string") {
     out.push({ type: "error", message: v.error });
   } else if (typeof v.exit_code === "number" && Number.isInteger(v.exit_code)) {
-    out.push({ type: "exit", code: v.exit_code });
+    out.push({
+      type: "exit",
+      code: v.exit_code,
+      ...backgroundOf(v.background, url),
+    });
   } else if (typeof v.signal === "number" && Number.isInteger(v.signal)) {
-    out.push({ type: "signal", signal: v.signal });
+    out.push({
+      type: "signal",
+      signal: v.signal,
+      ...backgroundOf(v.background, url),
+    });
   } else if (v.timed_out === true) out.push({ type: "timed_out" });
   if (out.length === 0) out.push("heartbeat");
   return out;
