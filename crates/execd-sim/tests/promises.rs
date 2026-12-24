@@ -1254,7 +1254,7 @@ fn p3_a_job_lost_in_its_start_promises_no_output() {
 #[test]
 fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
     // `before`: what the job wrote before the death; `served`: whether the log had already given it.
-    let after = |before: bool, served: bool| {
+    let dies = |point: &str, before: bool, served: bool| {
         let mut h = H::default();
         h.start("r1", Some("k"));
         if before {
@@ -1265,7 +1265,7 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
         }
         h.events.push(Event::Injected {
             id: 1,
-            point: "keeper.exec".into(),
+            point: point.into(),
             fault: PointFault::Die,
         });
         h.wrote("r1", "2\n");
@@ -1274,11 +1274,15 @@ fn p3_a_keeper_that_dies_loses_only_what_it_held_and_had_not_logged() {
         h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
         h
     };
-    after(true, false).holds();
-    // A job the dead keeper never held.
-    after(false, false).breaks(P3);
-    // Bytes the log had are still owed.
-    after(true, true).breaks(P3);
+    for point in ["keeper.exec", "log.create", "log.header"] {
+        dies(point, true, false).holds();
+        // A job the dead keeper never held.
+        dies(point, false, false).breaks(P3);
+        // Bytes the log had are still owed.
+        dies(point, true, true).breaks(P3);
+    }
+    // execd died, not the keeper.
+    dies("ledger.append", true, false).breaks(P3);
 }
 
 #[test]
