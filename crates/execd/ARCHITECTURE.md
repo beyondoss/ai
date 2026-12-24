@@ -1259,7 +1259,9 @@ the same read again, or the next page, takes no thread and lists nothing; they a
 removed. A request that reads an output several times (a search, a page) keeps both for its own length
 (`output::Pin`). While it lasts it also reads each window into the memory of the last and keeps where the segments it has
 seen begin, so that one below them is found without a listing (`mut_log_lists_each_read`), and keeps what the last read took of
-its segment and gave no record of, so that the next does not ask the file for it again (`mut_log_carry_dropped`). At most 16 outputs hold segments in the whole process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
+its segment and gave no record of, so that the next does not ask the file for it again (`mut_log_carry_dropped`). That
+part, and the older segment, are kept only for an output whose newest segment is held, so the 16 bound them too:
+at most 1 MiB, however many programs one search reads. At most 16 outputs hold segments in the whole process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
 the same way when the log's directory has not changed. A follower that rests after a look nobody waited for ends its
 rest when a reader starts to wait (`output::awaited`), not when one only asks; `mut_log_awaited_rests`.
 

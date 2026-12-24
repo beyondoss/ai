@@ -207,6 +207,7 @@ impl Warm {
     fn put_carry(&mut self, carry: Option<Carry>) {
         if let Some(carry) = carry
             && self.pins > 0
+            && self.held.is_some()
         {
             self.carry = carry;
         }
@@ -394,6 +395,10 @@ fn read_log(
     let older = cursor.older_held();
     cursor.add_starts(&mut starts);
     let carry = cursor.take_carry();
+    // Held first: what is kept beside a newest segment is kept only while that one is, so [`HELD_MAX`] bounds it.
+    if let Some(held) = newest {
+        hold(&at.warm, held);
+    }
     let mut warm = locked(&at.warm);
     warm.put_carry(carry);
     warm.note_all(passed);
@@ -404,14 +409,10 @@ fn read_log(
         }
         warm.starts = starts;
     }
-    // A finished program's stays with its newest, which is what bounds how many are held.
-    if warm.pins > 0 || (warm.finished && (newest.is_some() || warm.held.is_some())) {
+    if (warm.pins > 0 || warm.finished) && warm.held.is_some() {
         warm.older = older.or_else(|| warm.older.take());
     }
     drop(warm);
-    if let Some(held) = newest {
-        hold(&at.warm, held);
-    }
     Ok(w)
 }
 
