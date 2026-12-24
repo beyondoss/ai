@@ -25,7 +25,7 @@ import {
   withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
-import { duration } from "./time.js";
+import { duration, pause } from "./time.js";
 import type { JobOpened, Transport } from "./transport.js";
 import { isObject, type Operations, type Schemas } from "./v1.js";
 import type { Unchecked } from "./v1.js";
@@ -775,17 +775,3 @@ function refusal(
 /** The index in `text` of its character number `chars`: a character outside the BMP is two units. */
 const utf16 = (text: string, chars: number): number =>
   Array.from(text).slice(0, chars).join("").length;
-
-/** Wait `ms`, or until `signal` aborts. The wait alone does not keep the process up: the loop's caller does. */
-function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-    if (signal?.aborted) done();
-  });
-}

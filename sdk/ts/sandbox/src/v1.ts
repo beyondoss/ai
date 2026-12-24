@@ -41,6 +41,19 @@ export function isObject<T = Record<string, unknown>>(
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function component(s: string): string {
+  try {
+    return encodeURIComponent(s);
+  } catch (e) {
+    throw new InvalidRequestError(
+      `${
+        JSON.stringify(s)
+      } has a lone surrogate: it is not text that can be sent`,
+      { cause: e },
+    );
+  }
+}
+
 /** A route of the document, `{id}` filled in, with its query. */
 export function target<Q extends object>(
   route: keyof paths,
@@ -48,7 +61,7 @@ export function target<Q extends object>(
   id?: string,
 ): string {
   let path: string = route.slice(1);
-  if (id !== undefined) path = path.replace("{id}", encodeURIComponent(id));
+  if (id !== undefined) path = path.replace("{id}", component(id));
   const pairs: string[] = [];
   const entries: [string, unknown][] = query === undefined
     ? []
@@ -56,7 +69,7 @@ export function target<Q extends object>(
   for (const [k, v] of entries) {
     // `encodeURIComponent`, not `URLSearchParams`: execd reads a `+` as a plus, not a space.
     if (v !== undefined) {
-      pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+      pairs.push(`${component(k)}=${component(String(v))}`);
     }
   }
   return pairs.length === 0 ? path : `${path}?${pairs.join("&")}`;

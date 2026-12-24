@@ -1855,8 +1855,13 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let Some(cell) = ctx.jobs.get(&(job.scope.clone(), job.id.clone())) else {
         return Refused::NoJob.resp();
     };
+    // The mark is checked under the lock that hands out this incarnation's stdin: every byte after it
+    // goes to that pipe, never to whichever job holds the id by then (M1).
     let (term_state, stdin) = {
         let j = locked(&cell);
+        if !guard_ok(&job.mark, &j.mark) {
+            return Refused::MarkMismatch.resp();
+        }
         (j.k.term, j.stdin.clone())
     };
     // A terminal has no end of input, and nothing goes to one that hung up (T10 to T12).
@@ -2608,6 +2613,10 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     };
     let (answer, act, link) = {
         let mut j = locked(&cell);
+        // Checked and applied in one step: another incarnation's mark changes no size (M1).
+        if !guard_ok(&job.mark, &j.mark) {
+            return Refused::MarkMismatch.resp();
+        }
         let answer = kernel::resizable(&j.k);
         let act = kernel::step(&mut j.k, Ev::Resize { size });
         (answer, act, j.stdin.as_ref().and_then(|s| s.term.clone()))
@@ -2658,6 +2667,10 @@ pub(crate) async fn patch_job(
         return Patched::NoJob;
     };
     let kept = patch.keep.is_some();
+    if answer {
+        // The row says where the output is as it is asked.
+        output::fresh(ctx, [cell.clone()]).await;
+    }
     // The patched job's own row, made under the lock that patched it (never a lookup of the id after).
     let row = {
         let mut j = locked(&cell);
@@ -2804,13 +2817,18 @@ pub(crate) enum Signalled {
     Absent,
     /// The table has no such job.
     NoJob,
+    /// The mark named another incarnation: nothing was signalled.
+    Mismatch,
     /// The job's group was signalled; what left it could not be looked for.
     Unseen,
 }
 
 /// The group to signal for `cell`'s job, or why there is none: the kernel decides under the job's lock.
 fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
-    let mut j = locked(cell);
+    signal_locked(&mut locked(cell))
+}
+
+fn signal_locked(j: &mut Job) -> Result<(proc::Pg, String), Unsent> {
     match kernel::step(&mut j.k, Ev::Signal) {
         Act::Signal => Ok((j.pg(), j.mark.clone())),
         Act::Refused { why } => Err(why),
@@ -2818,12 +2836,25 @@ fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
     }
 }
 
-/// `signal` one job (K3).
-pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signalled {
+/// `signal` one job (K3): the incarnation `mark` names (any, with none), checked under the lock that
+/// decides the signal.
+pub(crate) async fn signal_job(
+    ctx: &Arc<Ctx>,
+    key: &Key,
+    mark: Option<String>,
+    sig: Signal,
+) -> Signalled {
     let Some(cell) = ctx.jobs.get(key) else {
         return Signalled::NoJob;
     };
-    match signal_target(&cell) {
+    let target = {
+        let mut j = locked(&cell);
+        if !guard_ok(&mark, &j.mark) {
+            return Signalled::Mismatch;
+        }
+        signal_locked(&mut j)
+    };
+    match target {
         Ok((g, m)) => {
             if proc::signal_jobs_through(vec![(g, m)], sig)
                 .await
@@ -5086,6 +5117,7 @@ async fn follow(
     // Bytes read and not yet framed: a window on disk costs a thread, so one read serves up to
     // [`READ_AHEAD`] of them.
     let mut ahead = output::Window::default();
+    let mut watched = None;
     // Where the last read stopped, so that the next one lists nothing.
     let mut place = None;
     loop {
@@ -5239,8 +5271,9 @@ async fn follow(
                 return Ok(StreamEnd::Finished);
             }
             Next::Wait => {
-                if let Some(cell) = bound(ctx, key, attached) {
-                    output::awaited([&cell]);
+                // From the first wait on: the job's follower looks at every write while this stream lasts.
+                if watched.is_none() {
+                    watched = bound(ctx, key, attached).and_then(|cell| output::watched(&cell));
                 }
                 tokio::select! {
                     _ = changed.changed() => {}

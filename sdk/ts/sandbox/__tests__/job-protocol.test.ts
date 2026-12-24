@@ -8,11 +8,13 @@ import {
   JobGoneError,
   KeyConflictError,
   NotFoundError,
+  ProtocolError,
   StdinClosedError,
   StdinGapError,
 } from "../src/errors.js";
 import { decodeJobLine, HttpTransport } from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
+import { Jobs } from "../src/jobs.js";
 import { silenceMs } from "../src/transport.js";
 import { fakeEndpoint, json, refused } from "./fake-endpoint.js";
 
@@ -845,5 +847,56 @@ describe("job terminals", () => {
       pgid: 7,
       pty: { cols: 80, rows: 24 },
     });
+  });
+});
+
+describe("a list from a newer or a broken sandbox", () => {
+  const row = (over: Record<string, unknown>) => ({
+    id: "aa",
+    mark: "00ff",
+    command: "x",
+    args: [],
+    outputStart: 0,
+    outputEnd: 0,
+    state: "running",
+    code: null,
+    kept: true,
+    num: null,
+    kind: null,
+    seen: 0,
+    started: 1,
+    ended: 0,
+    label: "",
+    ...over,
+  });
+  const listing = async (jobs: unknown[]) => {
+    const e = await fakeEndpoint((_, res) => json(res, 200, { jobs }));
+    try {
+      return await new Jobs(new HttpTransport({ url: e.url }), "s").list();
+    } finally {
+      await e.close();
+    }
+  };
+
+  it("lists a job in a state it does not know, with the sandbox's word", async () => {
+    expect(await listing([row({ state: "paused" })])).toMatchObject([
+      { id: "aa", state: "unknown", rawState: "paused", end: null },
+    ]);
+  });
+
+  it("skips no row: one that breaks the contract is a ProtocolError", async () => {
+    for (
+      const bad of [
+        row({ id: "NOT AN ID" }),
+        row({ state: 3 }),
+        row({ state: "ended", code: null }),
+        row({ args: [1] }),
+        "not a row",
+      ]
+    ) {
+      await expect(listing([row({}), bad])).rejects.toBeInstanceOf(
+        ProtocolError,
+      );
+    }
   });
 });

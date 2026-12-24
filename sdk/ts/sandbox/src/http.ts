@@ -27,7 +27,7 @@ import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
 import { writeStdin as writeThroughKernel } from "./stdin.js";
 import type { Sent } from "./stdin.js";
-import { after, duration, unref } from "./time.js";
+import { after, duration } from "./time.js";
 import {
   type FileRoutes,
   type Frame,
@@ -43,6 +43,8 @@ import {
   type JobState,
   type KeepFields,
   type ListQuery,
+  type MarkOptions,
+  type MarksOptions,
   type PtyInfo,
   type PtySize,
   type Refusal,
@@ -105,6 +107,11 @@ export interface HttpTransportOptions {
   headers?: Record<string, string> | undefined;
   /** Response cap for one-shot answers; default 16 MiB. */
   maxResponseBytes?: number | undefined;
+  /**
+   * The id of the sandbox this endpoint serves, for a backend whose answer for a gone sandbox is a `502` that
+   * names it: a job handle then ends with `SandboxGoneError` instead of retrying. Default: none.
+   */
+  sandboxId?: string | undefined;
   /** A `fetch` to use instead of the global one. */
   fetch?: typeof fetch | undefined;
   /**
@@ -181,6 +188,8 @@ function queryBody(query: URLSearchParams): string {
 /** The default transport: execd's `/v1` routes over HTTP. `url` is the sandbox's exec URL; the routes are beside it. */
 export class HttpTransport implements Transport {
   readonly url: string;
+  /** {@link HttpTransportOptions.sandboxId}; `""` with none. */
+  readonly sandboxId: string;
   readonly jobs: JobOps;
   readonly files: FileRoutes;
   private readonly tokenSource: string | (() => Promise<string>) | undefined;
@@ -194,6 +203,7 @@ export class HttpTransport implements Transport {
 
   constructor(options: HttpTransportOptions) {
     this.url = options.url;
+    this.sandboxId = options.sandboxId ?? "";
     this.tokenSource = options.token;
     this.tokenValue = typeof options.token === "string"
       ? options.token
@@ -677,7 +687,6 @@ export class HttpTransport implements Transport {
               ),
             silenceLimit,
           );
-          unref(silence);
         }),
       ]);
     } finally {
@@ -1283,28 +1292,13 @@ function errorText(e: unknown): string {
  * force a full-body decode + `Array.from`.
  */
 /**
- * The sandbox id an E2B endpoint URL names: its host is exactly `<port>-<id>.e2b.app`, the port digits and the id
- * lowercase letters and digits. Any other host names none (`""`).
- */
-export function e2bSandboxId(url: string): string {
-  let host: string;
-  try {
-    host = new URL(url).hostname;
-  } catch {
-    return "";
-  }
-  const m = /^(\d+)-([a-z0-9]+)\.e2b\.app$/.exec(host);
-  return m?.[2] ?? "";
-}
-
-/**
  * A refusal's body as the fields the client kernel reads (`Kernel.authority`). This only parses: a body that is
  * not a JSON object, or a field of another type, is a field that is not there.
  */
 export function refusalOf(
   status: number,
   body: Uint8Array,
-  url: string,
+  sandboxIdOfEndpoint: string,
 ): Refusal {
   let said: Record<string, unknown> = {};
   try {
@@ -1322,7 +1316,7 @@ export function refusalOf(
       : {}),
     codeText: typeof code === "string" ? code : "",
     sandboxId: typeof sandboxId === "string" ? sandboxId : "",
-    ours: e2bSandboxId(url),
+    ours: sandboxIdOfEndpoint,
   };
 }
 
@@ -1491,7 +1485,7 @@ export function decodeFrameLine(line: Uint8Array, url = "endpoint"): Decoded[] {
 function jobState(
   state: unknown,
   code: unknown,
-): { state: JobState; code: number | null } | null {
+): { state: JobState; code: number | null; rawState?: string } | null {
   const c = typeof code === "number" ? code : null;
   switch (state) {
     case "running":
@@ -1502,7 +1496,10 @@ function jobState(
     case "ended":
       return c === null ? null : { state, code: c };
     default:
-      return null;
+      // A state a newer sandbox added: the job is there, so it is listed, with the word it used.
+      return typeof state === "string"
+        ? { state: "unknown", code: c, rawState: state }
+        : null;
   }
 }
 
@@ -1643,6 +1640,13 @@ type Patch = Omit<Schemas["JobPatch"], "notify"> & {
 const statusOf = (e: unknown): number | undefined =>
   e instanceof EndpointError ? e.status : undefined;
 
+/** `409 mark_mismatch`: the id names another job than the one the request meant, and nothing was done. */
+const markMismatch = (e: unknown): boolean =>
+  e instanceof EndpointError && e.code === "mark_mismatch";
+
+const otherJob = (id: string, cause?: unknown): JobGoneError =>
+  new JobGoneError(`job ${id}: the id names another job now`, id, { cause });
+
 class HttpJobs implements JobOps {
   private readonly t: HttpTransport;
 
@@ -1681,6 +1685,7 @@ class HttpJobs implements JobOps {
         ...this.headers(req),
       });
     } catch (e) {
+      if (markMismatch(e)) throw otherJob(id, e);
       throw await jobFailure(e, id, kind);
     }
   }
@@ -1734,6 +1739,7 @@ class HttpJobs implements JobOps {
       request = { method: "GET" };
     }
     request.heartbeatSeconds = hb;
+    if (o.signal !== undefined) request.signal = o.signal;
     const ex = await this.t.call(path, request);
     const status = ex.res.status;
     if (status === 405) {
@@ -1747,7 +1753,7 @@ class HttpJobs implements JobOps {
           status,
           retryAfterS: retryAfterOf(ex.res),
           detail: excerpt(r.body),
-          refusal: refusalOf(status, r.body, this.t.url),
+          refusal: refusalOf(status, r.body, this.t.sandboxId),
           lines: (async function*() {})(),
           close: () => {},
         };
@@ -1799,12 +1805,13 @@ class HttpJobs implements JobOps {
     if (!Array.isArray(answer.jobs)) throw badJob("list", answer);
     const out: JobInfoWire[] = [];
     for (const j of answer.jobs) {
+      // Nothing is skipped: a row that breaks the contract fails the call.
       if (
         !isObject<Schemas["Job"]>(j) || typeof j.id !== "string"
         || !isJobId(j.id)
-      ) continue;
+      ) throw badJob("list", j);
       const st = jobState(j.state, j.code);
-      if (!st) continue;
+      if (!st) throw badJob("list", j);
       // An endpoint that predates marks names none of these: its list is not trusted.
       if (
         typeof j.mark !== "string"
@@ -1815,10 +1822,10 @@ class HttpJobs implements JobOps {
           "the endpoint predates job marks: its list did not name the job's incarnation",
         );
       }
+      if (!j.args.every((a) => typeof a === "string")) throw badJob("list", j);
       out.push({
         id: j.id,
-        state: st.state,
-        code: st.code,
+        ...st,
         ...jobSignal(j, st),
         kept: j.kept === true,
         num: typeof j.num === "number" ? j.num : null,
@@ -1832,7 +1839,7 @@ class HttpJobs implements JobOps {
         ...ptyInfo(j),
         mark: j.mark,
         command: j.command,
-        args: j.args.filter((a): a is string => typeof a === "string"),
+        args: j.args,
         outputStart: count(j.outputStart),
         outputEnd: count(j.outputEnd),
       });
@@ -1894,7 +1901,7 @@ class HttpJobs implements JobOps {
     scope: string,
     id: string,
     fields: KeepFields,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<void> {
     // An absent `notify` would leave the old one; this `keep` removes it.
     const body: Patch = {
@@ -1906,6 +1913,7 @@ class HttpJobs implements JobOps {
     if (fields.num !== undefined) body.num = fields.num;
     if (fields.kind !== undefined) body.kind = fields.kind;
     if (fields.seen !== undefined) body.seen = fields.seen;
+    if (req?.mark !== undefined) body.mark = req.mark;
     try {
       await this.patch(scope, id, body, req);
     } catch (e) {
@@ -1921,24 +1929,28 @@ class HttpJobs implements JobOps {
     scope: string,
     id: string,
     offset: number,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<void> {
-    await this.patch(scope, id, { seen: offset }, req);
+    const body: Patch = { seen: offset };
+    if (req?.mark !== undefined) body.mark = req.mark;
+    await this.patch(scope, id, body, req);
   }
 
   async kill(
     scope: string,
     ids: string[],
     { remove, graceMs }: { remove: boolean; graceMs: number },
-    req?: ReqOptions,
+    req?: MarksOptions,
   ): Promise<Survivor[]> {
     const survivors = await each(ids, async (id): Promise<Survivor[]> => {
+      const mark = req?.marks?.[id];
       try {
         if (remove) {
           const query: Operations["deleteJob"]["parameters"]["query"] = {
             scope,
             grace_ms: graceMs,
           };
+          if (mark !== undefined) query.mark = mark;
           await this.t.json(target("/v1/jobs/{id}", query, id), {
             method: "DELETE",
             ...this.headers(req),
@@ -1947,6 +1959,7 @@ class HttpJobs implements JobOps {
         }
         const query: Operations["stopJob"]["parameters"]["query"] = { scope };
         const body: Schemas["Stop"] = { grace_ms: graceMs };
+        if (mark !== undefined) body.mark = mark;
         const v: Unchecked<Schemas["Survivors"]> = await this.post(
           target("/v1/jobs/{id}/stop", query, id),
           JSON.stringify(body),
@@ -1955,6 +1968,7 @@ class HttpJobs implements JobOps {
         return parseSurvivors(v.survivors);
       } catch (e) {
         if (statusOf(e) === 404) return [];
+        if (markMismatch(e)) throw otherJob(id, e);
         // A `DELETE` that could not stop everything keeps the job and names what is left.
         if (e instanceof EndpointError && e.code === "survivors") {
           const said: Unchecked<Schemas["Error"]["error"]> = errorOf(
@@ -2023,7 +2037,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<StdinWritten> {
     return writeThroughKernel(
       id,
@@ -2041,7 +2055,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<Sent> {
     const query: Operations["writeJobStdin"]["parameters"]["query"] = {
       scope,
@@ -2049,6 +2063,7 @@ class HttpJobs implements JobOps {
       eof,
       timeout_ms: JOB_OP_TIMEOUT_MS,
     };
+    if (req?.mark !== undefined) query.mark = req.mark;
     const headers = this.headers(req);
     let ex: Exchange;
     try {
@@ -2071,6 +2086,7 @@ class HttpJobs implements JobOps {
       const body = text(r.body);
       const said = errorOf(body);
       const code = typeof said.code === "string" ? said.code : "";
+      if (code === "mark_mismatch") throw otherJob(id);
       let v: Unchecked<Schemas["StdinResult"]> = {};
       try {
         const j: unknown = JSON.parse(body);
@@ -2101,12 +2117,14 @@ class HttpJobs implements JobOps {
     id: string,
     cols: number,
     rows: number,
-    req?: ReqOptions,
+    req?: MarkOptions,
   ): Promise<PtySize> {
+    const body: Patch = { pty: { cols, rows } };
+    if (req?.mark !== undefined) body.mark = req.mark;
     const row: Unchecked<Schemas["Job"]> = await this.patch(
       scope,
       id,
-      { pty: { cols, rows } },
+      body,
       req,
       "resize",
     );
@@ -2119,7 +2137,7 @@ class HttpJobs implements JobOps {
     scope: string,
     ids: string[],
     signal: string,
-    req?: ReqOptions,
+    req?: MarksOptions,
   ): Promise<string[]> {
     if (!isSignal(signal)) {
       throw new InvalidRequestError(
@@ -2128,9 +2146,11 @@ class HttpJobs implements JobOps {
         }`,
       );
     }
-    const body: Schemas["Signal"] = { signal };
     const query: Operations["signalJob"]["parameters"]["query"] = { scope };
     const sent = await each(ids, async (id) => {
+      const body: Schemas["Signal"] = { signal };
+      const mark = req?.marks?.[id];
+      if (mark !== undefined) body.mark = mark;
       try {
         await this.post(
           target("/v1/jobs/{id}/signal", query, id),
@@ -2139,6 +2159,7 @@ class HttpJobs implements JobOps {
         );
         return true;
       } catch (e) {
+        if (markMismatch(e)) throw otherJob(id, e);
         // Not there, ended, or not yet started: not signalled.
         const status = statusOf(e);
         if (status === 404 || status === 409) return false;

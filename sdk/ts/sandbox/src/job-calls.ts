@@ -1,5 +1,10 @@
-import { concat } from "./bytes.js";
-import { InvalidRequestError, JobGoneError, ProtocolError } from "./errors.js";
+import { Collector } from "./bytes.js";
+import {
+  InvalidRequestError,
+  JobGoneError,
+  OutputTooLargeError,
+  ProtocolError,
+} from "./errors.js";
 import { held } from "./held.js";
 import { DEFAULT_KILL_GRACE_MS, isJobId } from "./transport.js";
 import type {
@@ -11,6 +16,8 @@ import type {
   JobSpec,
   JobStarted,
   KeepFields,
+  MarkOptions,
+  MarksOptions,
   PtySize,
   RemoveOptions,
   RemoveResult,
@@ -28,7 +35,7 @@ export interface JobReadOptions extends ReqOptions {
   max?: number;
 }
 
-export interface KillOptions extends ReqOptions {
+export interface KillOptions extends MarksOptions {
   /** Also delete each job whose group is empty afterwards. */
   remove?: boolean;
   /** Milliseconds between SIGTERM and SIGKILL (wire `grace_ms`); default 300. */
@@ -38,6 +45,31 @@ export interface KillOptions extends ReqOptions {
 export interface WipeOptions extends ReqOptions {
   /** Milliseconds between SIGTERM and SIGKILL (wire `grace_ms`); default 300. */
   graceMs?: number;
+}
+
+/** The most output `collect` holds, unless `maxBytes` says otherwise: the exec response cap. */
+export const DEFAULT_MAX_COLLECT_BYTES = 16 * 1024 * 1024;
+
+/** The limit `collect` was given, checked. */
+export function collectLimit(maxBytes: number | undefined): number {
+  const max = maxBytes ?? DEFAULT_MAX_COLLECT_BYTES;
+  if (!Number.isSafeInteger(max) || max < 0) {
+    throw new InvalidRequestError("`maxBytes` must be a non-negative integer");
+  }
+  return max;
+}
+
+export function outputTooLarge(
+  id: string,
+  out: Collector,
+  dropped: number,
+): OutputTooLargeError {
+  const read = out.take();
+  return new OutputTooLargeError(
+    `job ${id}: its output passed the ${out.max}-byte limit of collect(); the job is untouched. `
+      + "Raise `maxBytes`, or read it with output()",
+    Object.assign(read, { dropped }),
+  );
 }
 
 /** What following a job to its end collected. */
@@ -260,36 +292,34 @@ export class JobCalls {
     scope: string,
     id: string,
     offset = 0,
-    req: AttachOptions = {},
+    req: AttachOptions & { maxBytes?: number } = {},
   ): Promise<JobOutput> {
-    const chunks: Uint8Array[] = [];
-    const errs: Uint8Array[] = [];
+    const { maxBytes, ...attach } = req;
+    const out = new Collector(collectLimit(maxBytes));
     let gap = 0;
     let attached: { mark: string; from: number } | undefined;
-    for await (const f of this.follow(scope, id, offset, req)) {
+    const done = (exitCode: number, signal?: number): JobOutput => {
+      const read = out.take();
+      return {
+        exitCode,
+        ...(signal === undefined ? {} : { signal }),
+        output: read.output,
+        get stderr() {
+          return read.stderr;
+        },
+        gap,
+        ...(attached ? { attached } : {}),
+      };
+    };
+    for await (const f of this.follow(scope, id, offset, attach)) {
       if (f.type === "attached") attached = { mark: f.mark, from: f.from };
       else if (f.type === "output") {
-        chunks.push(f.data);
-        if (f.stream === "stderr") errs.push(f.data);
+        if (!out.add(f.data, f.stream === "stderr")) {
+          throw outputTooLarge(id, out, gap);
+        }
       } else if (f.type === "gap") gap += f.bytes;
-      else if (f.type === "exit") {
-        return {
-          exitCode: f.code,
-          output: concat(chunks),
-          stderr: concat(errs),
-          gap,
-          ...(attached ? { attached } : {}),
-        };
-      } else if (f.type === "signal") {
-        return {
-          exitCode: 128 + f.signal,
-          signal: f.signal,
-          output: concat(chunks),
-          stderr: concat(errs),
-          gap,
-          ...(attached ? { attached } : {}),
-        };
-      }
+      else if (f.type === "exit") return done(f.code);
+      else if (f.type === "signal") return done(128 + f.signal, f.signal);
     }
     throw new ProtocolError(
       "the job stream ended before the job's final frame",
@@ -305,7 +335,7 @@ export class JobCalls {
     scope: string,
     id: string,
     fields: KeepFields = {},
-    req: ReqOptions = {},
+    req: MarkOptions = {},
   ): Promise<void> {
     validScope(scope);
     validId(id);
@@ -319,7 +349,7 @@ export class JobCalls {
     scope: string,
     id: string,
     offset: number,
-    req: ReqOptions = {},
+    req: MarkOptions = {},
   ): Promise<void> {
     validScope(scope);
     validId(id);
@@ -377,7 +407,7 @@ export class JobCalls {
     at: number,
     data: Uint8Array,
     eof = false,
-    req: ReqOptions = {},
+    req: MarkOptions = {},
   ): Promise<StdinWritten> {
     validScope(scope);
     validId(id);
@@ -396,7 +426,7 @@ export class JobCalls {
     id: string,
     cols: number,
     rows: number,
-    req: ReqOptions = {},
+    req: MarkOptions = {},
   ): Promise<PtySize> {
     validScope(scope);
     validId(id);
@@ -412,7 +442,7 @@ export class JobCalls {
     scope: string,
     ids: string[],
     signal: string,
-    req: ReqOptions = {},
+    req: MarksOptions = {},
   ): Promise<string[]> {
     validScope(scope);
     ids.forEach(validId);

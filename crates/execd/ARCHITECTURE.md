@@ -133,7 +133,7 @@ table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `nul
 512-ended-row bound leaves out. Three routes call the kernel's functions instead of an RPC op: `PATCH` is `jobs::patch_job` (one
 `Ev::Patch`, an absent `notify` is left alone, `null` clears), `signal` is `jobs::signal_job` (`204` when sent, `409 job_ended`
 when the kernel refused as ended, `409 job_starting` with `Retry-After: 1` when the kernel refused it as absent (the row exists, the process is not spawned yet: `Refused::Starting`, not rendered by the RPC, whose `signal` skips the id), `404` when the table has no job) and `DELETE` is `jobs::delete_job` (the
-mark is checked against the very job stopped and taken, under its lock). A stop of a job still spawning (S1) is owed, never lost or refused: the kernel records it (`Ev::Stop` answers `Act::StopOwed`), the spawn that follows answers it with `Kill{marked}` before the job runs on, and `kill`, `wipe`, `DELETE` and `stop_all` wait (`await_owed`: the job has ended or left the table; the grace plus 10 s at most, then `survivors` with no pids; `stop_all` no longer than the stop's deadline allows) so each answers as for a running job. A start whose handler is dropped before its spawn (its client hung up, or the server is stopping) takes its row out (`ClaimGuard`), since nothing would ever spawn it.
+mark is checked against the very job stopped and taken, under its lock). `signal`, `stdin` and a `PATCH` resize take the same `mark` and check it under the job's lock in the step that acts (another incarnation's is `409 mark_mismatch` and nothing happens). A stop of a job still spawning (S1) is owed, never lost or refused: the kernel records it (`Ev::Stop` answers `Act::StopOwed`), the spawn that follows answers it with `Kill{marked}` before the job runs on, and `kill`, `wipe`, `DELETE` and `stop_all` wait (`await_owed`: the job has ended or left the table; the grace plus 10 s at most, then `survivors` with no pids; `stop_all` no longer than the stop's deadline allows) so each answers as for a running job. A start whose handler is dropped before its spawn (its client hung up, or the server is stopping) takes its row out (`ClaimGuard`), since nothing would ever spawn it.
 
 ### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
 
@@ -1188,6 +1188,8 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
   woke for that write, land ahead of it. Only a stream in a burst gathers (two small reads within 400 us). Red without
   the sibling-first read: `a_pipe_left_to_gather_is_read_before_its_sibling`; the promise:
   `stdout_and_stderr_keep_their_order_wherever_the_pipes_can_tell_it`.
+- **A turn of the loop** looks only at the jobs with something to do on the clock (a pipe left to gather, a write the
+  disk refused, a delete to ask again; `Server::timed`), so it costs the same however many other programs write.
 - **Embedding.** The keeper is a process when the binary can be re-exec'd (the host called `helper_main`, or set
   `Options::helper_exe`). A host with neither and no `state_dir` runs the same loop on a thread: its jobs could not be adopted
   after it anyway. With a `state_dir` and neither, a job's start fails (500).
@@ -1227,15 +1229,23 @@ A stream keeps the reader's place, so following lists nothing.
 
 **Publishing.** A running job's `out_base`, `out_end` and the time of its last record are published to its cell by its
 follower, woken by one `inotify` watch on `log/` (`src/watch.rs`). It reads the new records from where it stopped and looks
-for the lowest segment only when that one is gone. A refused look is logged, tried again (20 ms, doubling to 1 s), and
+for the lowest segment only when that one is gone; further behind than the segment before the newest, it goes on from
+that one (`Log::near_end`), for it looks only for where the output ends. A refused look is logged, tried again (20 ms, doubling to 1 s), and
 changes nothing already published.
 
 A look runs on the reader's kept threads (`reads::look`), in its own share of their bound (16), so a look hung on a disk
-never takes a reader's last place. With no stream subscribed the follower looks at most every 5 ms, which keeps a writing
-job cheap. Nobody who asks sees that: `read`, `list`, `attach`, `/output`, `logs` and a job's `GET` look for themselves
-first (`output::fresh`), so what was in the log when the request came is in its answer. What may lag by 5 ms is what
-nobody asked for: the running total the output limit levels on, the lowest offset after the keeper drops segments, and
-the publication of activity.
+never takes a reader's last place.
+
+**Who is looked for.** A reader that waits for a job holds `output::Watched` for it (an attach or a held start from its
+first wait, a followed `logs` for every job it reads), and that job's follower looks at every write. No other job's
+follower runs for it. A job nobody waits for is, after a write, looked at once a second (`UNWATCHED`, knob
+`follow.rest`) with `IN_MODIFY` taken off its watch (`Hub::writes`), so that the writes in between make no event at
+all, in execd or in the keeper; when a second passes with nothing new the watch is put back and the follower waits, so a
+quiet job costs no timer. A reader that starts to wait ends the rest (`mut_log_awaited_rests`). Nobody who asks sees
+any of it: `read`, `list`, `attach`, `/output`, `logs`, a job's `GET` and its `PATCH` look for themselves first
+(`output::fresh`), so what was in the log when the request came is in its answer, and they have at most a second of
+writing, or two segments, to read. What may lag by the second is what nobody asked for: the lowest offset after the
+keeper drops segments, and the disk of a segment held for a reader. (`tests/reads.rs`, `tests/fresh.rs`.)
 
 **A job's end.** The keeper is asked for its verdict, then `output::finish` publishes the end: where the log ends, or, when
 output was lost, where the verdict's name says it ended (`lost.<16 hex>`), or one byte past the log when nothing says (a
@@ -1293,8 +1303,7 @@ seen begin, so that one below them is found without a listing (`mut_log_lists_ea
 its segment and gave no record of, so that the next does not ask the file for it again (`mut_log_carry_dropped`). That
 part, and the older segment, are kept only for an output whose newest segment is held, so the 16 bound them too:
 at most 1 MiB, however many programs one search reads. At most 16 outputs hold segments in the whole process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
-the same way when the log's directory has not changed. A follower that rests after a look nobody waited for ends its
-rest when a reader starts to wait (`output::awaited`), not when one only asks; `mut_log_awaited_rests`.
+the same way when the log's directory has not changed.
 
 **The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that output's files (`Output::files`), no
 output's or cell's lock, on a thread of its own, after its sync turn is taken: every segment, `log/`, the spool and the

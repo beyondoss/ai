@@ -22,7 +22,7 @@ import { decodeJobLine } from "./http.js";
 import type { JobLine } from "./http.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { Fault, KEvent, KState } from "./kernel/kernel.js";
-import { unref } from "./time.js";
+import { pause } from "./time.js";
 import type {
   AttachOptions,
   JobFrame,
@@ -135,19 +135,9 @@ function faultClass(
   }
 }
 
-/** Wait `ms`, or until `abort` settles. */
 /** A final frame's end time, when the endpoint said one: absent stays absent. */
 const endedOf = (l: { ended?: number } | undefined): { ended?: number } =>
   l?.ended === undefined ? {} : { ended: l.ended };
-
-const sleep = (ms: number, abort: Promise<void>): Promise<void> =>
-  Promise.race([
-    new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, ms);
-      unref(t);
-    }),
-    abort,
-  ]);
 
 /** Frames in order, `started` first for a start and the last `exit` or `signal`. Closing detaches. */
 export async function* held(
@@ -192,20 +182,16 @@ export async function* held(
   let conn: JobOpened | undefined;
   // The caller's abort is a `Close` event: the kernel detaches, the stream is released, the iteration ends.
   let aborted = req.signal?.aborted === true;
-  let wake: () => void = () => {};
-  const abortP = new Promise<void>((resolve) => {
-    wake = resolve;
-  });
   const onAbort = (): void => {
     aborted = true;
     conn?.close();
-    wake();
   };
-  if (aborted) wake();
   req.signal?.addEventListener("abort", onAbort, { once: true });
   let lines: AsyncIterator<Uint8Array> | undefined;
   let line: JobLine | undefined;
   let refused = "";
+  /** The incarnation this handle follows, once the kernel named it: what a resize means. */
+  let mark: string | undefined;
   let ev: KEvent | undefined = { t: "go" };
   // The event that follows `ev` when an action asks for two (a wait: the terminal's size, then the tick).
   let then: KEvent | undefined;
@@ -214,7 +200,10 @@ export async function* held(
   /** Send `open` and report its answer as an event. */
   const send = async (open: Parameters<JobOps["open"]>[0]): Promise<KEvent> => {
     try {
-      conn = await ops.open(open);
+      // The abort reaches a request still waiting for its answer, or its socket would hold the process up.
+      conn = await ops.open(
+        req.signal === undefined ? open : { ...open, signal: req.signal },
+      );
     } catch (e) {
       if (e instanceof ConnectError) {
         refused = e.detail;
@@ -325,19 +314,10 @@ export async function* held(
             });
             break;
           case "started": {
+            mark = a.mark;
             const asked = init.flow === "start" ? init.spec.name : undefined;
-            if (asked !== undefined && line?.name === undefined) {
-              // An endpoint that does not echo the name ignored it: the job would be unfindable by it.
-              await ops.kill(init.scope, [init.id], {
-                remove: true,
-                graceMs: DEFAULT_KILL_GRACE_MS,
-              }).catch(() => {});
-              throw new NotOfferedError(
-                "the endpoint ignores job names: the job was stopped",
-              );
-            }
             if (asked !== undefined && line?.name !== asked) {
-              // A replayed start: the job the key names has another name, and is left alone.
+              // A replayed start: the job the key names has another name (or none), and is left alone.
               throw new KeyConflictError(
                 `job ${init.id}: the idempotency key started it as ${
                   JSON.stringify(line?.name)
@@ -357,6 +337,7 @@ export async function* held(
             break;
           }
           case "attached":
+            mark = a.mark;
             yield { type: "attached", mark: a.mark, from: a.from };
             break;
           case "shellExit":
@@ -393,7 +374,7 @@ export async function* held(
             ev = { t: "exitTaken" };
             break;
           case "sleep":
-            await sleep(a.untilMs - Date.now(), abortP);
+            await pause(a.untilMs - Date.now(), req.signal);
             // The wait ends with the handle's latest size, so a size set while the stream was down is the
             // one the reattach sends, and then with the tick.
             if (term === undefined) ev = { t: "tick" };
@@ -405,9 +386,13 @@ export async function* held(
           case "resize":
             // The terminal's size, set where the kernel says (after an attach, or at once). A refusal is not
             // the handle's to act on: a job that ended or a terminal that hung up shows on the stream.
-            await ops.resize(init.scope, init.id, a.cols, a.rows).catch(
-              () => {},
-            );
+            await ops.resize(
+              init.scope,
+              init.id,
+              a.cols,
+              a.rows,
+              mark === undefined ? {} : { mark },
+            ).catch(() => {});
             break;
           case "fail":
             throw faultError(

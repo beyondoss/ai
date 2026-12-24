@@ -752,6 +752,24 @@ impl Log<'_> {
         }
     }
 
+    /// Where to read on from `place` for no more than where the output ends: the start of the segment before
+    /// the newest, when that is past `place`. What is between is at most two segments, whatever was written.
+    pub(crate) fn near_end(&self, place: Place) -> io::Result<Place> {
+        let (Some(&(newest, _)), Some(dir)) = (self.newest.as_ref(), &self.dir) else {
+            return Ok(place);
+        };
+        let Some(before) = newest.checked_sub(1) else {
+            return Ok(place);
+        };
+        if place.at.is_some_and(|h| h.number >= before) {
+            return Ok(place);
+        }
+        Ok(match dir.head(before)? {
+            Some(head) if head.off > place.off => Place::from(head.off),
+            _ => place,
+        })
+    }
+
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.
     pub fn base(&mut self) -> io::Result<Option<u64>> {
         let mut read = self.read(0);

@@ -15,6 +15,8 @@ use crate::http::{self, Resp};
 pub(crate) enum Refused {
     /// The table has no such job (or a `mark` names another incarnation).
     NoJob,
+    /// The request's `mark` names another incarnation of the id (M1): nothing was done.
+    MarkMismatch,
     BadId,
     BadPty,
     BadKey,
@@ -85,6 +87,7 @@ impl Refused {
     pub(crate) fn status(&self) -> u16 {
         match self {
             Self::NoJob => 404,
+            Self::MarkMismatch => 409,
             Self::BadId
             | Self::BadPty
             | Self::BadKey
@@ -119,6 +122,7 @@ impl Refused {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::NoJob => "job_not_found",
+            Self::MarkMismatch => "mark_mismatch",
             Self::BadId => "invalid_job_id",
             Self::BadPty => "invalid_pty",
             Self::BadKey => "invalid_idempotency_key",
@@ -155,6 +159,7 @@ impl Refused {
     pub(crate) fn sentence(&self) -> String {
         match self {
             Self::NoJob => "no such job".into(),
+            Self::MarkMismatch => "the job is not the incarnation named by `mark`".into(),
             Self::BadId => "bad job id: 1 to 64 characters of [0-9a-z_-]".into(),
             Self::BadPty => "pty: cols and rows are integers from 1 to 1024".into(),
             Self::BadKey => "bad idempotency key".into(),
@@ -293,6 +298,11 @@ mod tests {
     fn the_rpc_wire_is_every_variants_sentence_and_members() {
         let table: Vec<(Refused, u16, &str)> = vec![
             (Refused::NoJob, 404, r#"{"error":"no such job"}"#),
+            (
+                Refused::MarkMismatch,
+                409,
+                r#"{"error":"the job is not the incarnation named by `mark`"}"#,
+            ),
             (
                 Refused::BadId,
                 400,

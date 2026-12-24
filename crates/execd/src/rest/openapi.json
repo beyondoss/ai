@@ -985,6 +985,9 @@
               "type": "integer",
               "minimum": 0
             }
+          },
+          {
+            "$ref": "#/components/parameters/mark"
           }
         ],
         "requestBody": {
@@ -1051,7 +1054,7 @@
             ]
           },
           "409": {
-            "description": "The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`.",
+            "description": "The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1063,7 +1066,8 @@
               "no_stdin",
               "stdin_closed",
               "gap",
-              "terminal_hung_up"
+              "terminal_hung_up",
+              "mark_mismatch"
             ]
           },
           "413": {
@@ -1204,7 +1208,7 @@
             ]
           },
           "409": {
-            "description": "Nothing was signalled: the job has ended, or its process is not spawned yet (a start in flight; retry after `Retry-After`). Error codes: `job_ended`, `job_starting`.",
+            "description": "Nothing was signalled: the job has ended, or its process is not spawned yet (a start in flight; retry after `Retry-After`), or `mark` names another incarnation. Error codes: `job_ended`, `job_starting`, `mark_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1224,7 +1228,8 @@
             },
             "x-error-codes": [
               "job_ended",
-              "job_starting"
+              "job_starting",
+              "mark_mismatch"
             ]
           },
           "413": {
@@ -4381,6 +4386,10 @@
               "SIGTERM",
               "SIGKILL"
             ]
+          },
+          "mark": {
+            "type": "string",
+            "description": "The incarnation the request means (the `mark` a start answered). Another incarnation's mark is `409 mark_mismatch`; nothing is signalled."
           }
         },
         "required": [

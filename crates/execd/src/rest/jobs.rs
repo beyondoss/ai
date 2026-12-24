@@ -409,7 +409,7 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
 // POST /v1/jobs/{id}/stdin
 
 async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
-    let t = target(call, &["at", "eof", "timeout_ms"])?;
+    let t = target(call, &["at", "eof", "timeout_ms", "mark"])?;
     let at = t.number("at")?.unwrap_or(0);
     let eof = t.flag("eof")?.unwrap_or(false);
     let timeout = t.number("timeout_ms")?;
@@ -417,10 +417,13 @@ async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
     if data.len() > WRITE_MAX {
         return Err(ApiError::new(413, "too_large", "write too large"));
     }
-    let job = json!({
+    let mut job = json!({
         "op": "write", "scope": t.scope, "id": t.id, "at": at, "eof": eof,
         "data": base64::engine::general_purpose::STANDARD.encode(&data),
     });
+    if let Some(m) = t.query.get("mark") {
+        job["mark"] = json!(m);
+    }
     let req = Request {
         timeout_ms: timeout,
         ..bare()
@@ -482,7 +485,11 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
     t.require(call)?;
     let (scope, id) = (&t.scope, &t.id);
     if let Some((cols, rows)) = size {
-        let job = json!({ "op": "resize", "scope": scope, "id": id, "cols": cols, "rows": rows });
+        let mut job =
+            json!({ "op": "resize", "scope": scope, "id": id, "cols": cols, "rows": rows });
+        if let Some(m) = &b.mark {
+            job["mark"] = json!(m);
+        }
         rpc_doc(call, bare(), job).await?;
     }
     // One change under the job's lock: an absent `notify` is left as it is (K1). Naming `notify`, `num`
@@ -514,6 +521,8 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
 #[serde(deny_unknown_fields)]
 struct SignalBody {
     signal: String,
+    /// The incarnation to signal; another's is `409 mark_mismatch` and nothing is signalled.
+    mark: Option<String>,
 }
 
 async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
@@ -524,12 +533,13 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
         return Err(api(Refused::BadSignal));
     };
     // The kernel says why a job was not signalled, under the job's lock (K3).
-    match jobs::signal_job(&call.ctx, &(t.scope.clone(), t.id.clone()), sig).await {
+    match jobs::signal_job(&call.ctx, &(t.scope.clone(), t.id.clone()), b.mark, sig).await {
         Signalled::Sent => Ok(no_content()),
         Signalled::Ended => Err(api(Refused::Ended)),
         // The row exists, the process is not spawned yet: try again, it is not a missing job.
         Signalled::Absent => Err(api(Refused::Starting)),
         Signalled::NoJob => Err(not_found()),
+        Signalled::Mismatch => Err(mark_mismatch()),
         Signalled::Unseen => Err(ApiError::overloaded(
             "the job's process group was signalled; what left it could not be looked for",
         )),
@@ -545,11 +555,7 @@ struct StopBody {
 }
 
 fn mark_mismatch() -> ApiError {
-    ApiError::new(
-        409,
-        "mark_mismatch",
-        "the job is not the incarnation named by `mark`",
-    )
+    api(Refused::MarkMismatch)
 }
 
 async fn stop(call: &mut Call) -> Result<Resp, ApiError> {

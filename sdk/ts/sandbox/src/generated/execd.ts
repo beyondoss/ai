@@ -719,6 +719,8 @@ export interface components {
         Signal: {
             /** @enum {string} */
             signal: "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGUSR1" | "SIGUSR2" | "SIGTERM" | "SIGKILL";
+            /** @description The incarnation the request means (the `mark` a start answered). Another incarnation's mark is `409 mark_mismatch`; nothing is signalled. */
+            mark?: string;
         };
         Stop: {
             /**
@@ -1683,6 +1685,8 @@ export interface operations {
                 eof?: boolean;
                 /** @description Bounds the wait, in milliseconds. Without it a write ahead of `written` waits 30 s for the earlier bytes (the RPC's default, `GAP_WAIT`), then `409 gap`. */
                 timeout_ms?: number;
+                /** @description The incarnation (`mark`) the caller means; another incarnation under the same id is left alone. */
+                mark?: components["parameters"]["mark"];
             };
             header?: never;
             path: {
@@ -1733,7 +1737,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`. */
+            /** @description The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1828,7 +1832,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Nothing was signalled: the job has ended, or its process is not spawned yet (a start in flight; retry after `Retry-After`). Error codes: `job_ended`, `job_starting`. */
+            /** @description Nothing was signalled: the job has ended, or its process is not spawned yet (a start in flight; retry after `Retry-After`), or `mark` names another incarnation. Error codes: `job_ended`, `job_starting`, `mark_mismatch`. */
             409: {
                 headers: {
                     /** @description With `job_starting` only (the process is about to exist): seconds to wait before retrying. `job_ended` has none: a retry cannot succeed. */
