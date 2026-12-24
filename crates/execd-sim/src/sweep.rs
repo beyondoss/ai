@@ -185,6 +185,16 @@ pub fn plan(combo: &Combo) -> Plan {
         b.client(TESTED, ClientFault::ReadsSlowly);
     }
     let call = b.call(TESTED, Vec::new(), op);
+    if combo.op == OpKind::StartOverflow {
+        // A second command once the first has written past its share: the first's keeper is told a smaller one.
+        let after = vec![After::Reached {
+            point: "log.unlink".into(),
+            step: call,
+        }];
+        let run = b.run();
+        let next = b.start_op(&run, false, false);
+        b.call(BYSTANDER, after, next);
+    }
     match &combo.strike {
         Strike::At { point, fault } => {
             // An attach comes to the end's own points only once its job ends. A plan that ended the job only

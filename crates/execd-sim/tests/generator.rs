@@ -82,7 +82,7 @@ fn a_seed_gives_the_same_plan_everywhere() {
 }
 
 /// Changes when the generator does, and only then.
-const PINNED: u64 = 0x3b0a_d54c_c9f0_0c79;
+const PINNED: u64 = 0x4bda_79e5_f51e_3b55;
 
 /// The seeds needed until each of `want` has been in a plan.
 fn seeds_until(want: usize, mut seen_in: impl FnMut(&Plan) -> Vec<String>) -> u64 {
