@@ -24,7 +24,6 @@ from pathlib import Path
 from types import FrameType
 
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn, Seen, error_body, fake, ok_exec
 
 import beyond_execd
@@ -50,6 +49,7 @@ from beyond_execd._async.front import AsyncDirect
 from beyond_execd._compat import for_sync
 from beyond_execd._sync import exec as sync_exec
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 SPEC = Path(__file__).resolve().parents[4] / "crates" / "execd" / "src" / "rest" / "openapi.json"
 

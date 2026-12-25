@@ -12,7 +12,6 @@ import traceback
 from collections.abc import Awaitable, Callable
 
 import msgspec
-from beyond_execd._sync.front import Direct
 
 from beyond_execd import (
     AsyncSandbox,
@@ -50,6 +49,7 @@ from beyond_execd import (
 )
 from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 from . import bulk_ops, exec_ops, file_ops, job_ops

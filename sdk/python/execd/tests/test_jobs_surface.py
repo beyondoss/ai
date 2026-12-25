@@ -14,7 +14,6 @@ from collections.abc import Callable
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn, Fake, Seen, error_body, fake
 
 from beyond_execd import (
@@ -39,6 +38,7 @@ from beyond_execd import (
 )
 from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 MARK = "00000000000000aa"

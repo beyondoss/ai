@@ -18,7 +18,6 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import pytest
-from beyond_execd._sync.front import Direct
 
 from beyond_execd import (
     AsyncLogStream,
@@ -33,6 +32,7 @@ from beyond_execd import (
     Sandbox,
     _api,
 )
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 _scopes = itertools.count()

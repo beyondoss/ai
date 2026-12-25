@@ -14,7 +14,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn, Seen, fake
 
 from beyond_execd import (
@@ -30,6 +29,7 @@ from beyond_execd import (
 )
 from beyond_execd._local import Download, extract
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 
 def archive(members: list[tuple[str, bytes, bytes, str]]) -> bytes:
