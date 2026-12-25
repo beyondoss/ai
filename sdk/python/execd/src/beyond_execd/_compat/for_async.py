@@ -19,6 +19,7 @@ __all__ = [
     "Lock",
     "Reader",
     "TokenFn",
+    "acquire",
     "background",
     "before",
     "connecting",
@@ -62,6 +63,15 @@ async def before(deadline: float | None, waited: Awaitable[R]) -> R:
         return await waited
     async with asyncio.timeout(deadline - time.monotonic()):
         return await waited
+
+
+async def acquire(lock: asyncio.Lock, deadline: float | None) -> bool:
+    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. The caller releases it."""
+    try:
+        await before(deadline, lock.acquire())
+    except TimeoutError:
+        return False
+    return True
 
 
 class Reader:

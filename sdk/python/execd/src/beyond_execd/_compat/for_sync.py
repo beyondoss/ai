@@ -20,6 +20,7 @@ __all__ = [
     "Lock",
     "Reader",
     "TokenFn",
+    "acquire",
     "background",
     "before",
     "connecting",
@@ -59,6 +60,13 @@ def fetch_token(source: TokenFn) -> object:
 def before(deadline: float | None, waited: R) -> R:
     """``waited``, which has already happened: the socket's own limit ended at the deadline."""
     return waited
+
+
+def acquire(lock: threading.Lock, deadline: float | None) -> bool:
+    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. The caller releases it."""
+    if deadline is None:
+        return lock.acquire()
+    return lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def connecting(opened: C) -> C:
