@@ -48,19 +48,14 @@ from beyond_execd import (
     WaitTimeoutError,
 )
 from beyond_execd._async.transport import AsyncTransport
-from beyond_execd._errors_old import SandboxError
 from beyond_execd._sync.transport import Transport
-from beyond_execd.atransport import AsyncHttpTransport
-from beyond_execd.files import CapsOverride
-from beyond_execd.sandbox import AsyncSandbox as OldAsyncSandbox
-from beyond_execd.sandbox import Sandbox as OldSandbox
-from beyond_execd.transport import HttpTransport
 
 from . import bulk_ops, exec_ops, file_ops, job_ops
 from .answers import Answer
 from .client import AsyncClient, Plan, SyncClient
 from .handle_ops import HANDLE_OPS, AsyncHandles, Handles
 from .requests import Envelope, decode
+from .trees import TreeError
 
 # What a scenario's `requires.features` may name (sdk/conformance/DRIVER.md): this client reads the
 # raw stream, so it has all of them.
@@ -102,10 +97,8 @@ PLANS: dict[str, Callable[[bytes], Plan]] = {
 OPS = ["hello", *HANDLE_OPS, *PLANS]
 
 
-class Unsupported(SandboxError):
+class UnsupportedError(Exception):
     """An op this driver does not implement."""
-
-    kind = "unsupported"
 
 
 def _code(e: ExecdError) -> str | None:
@@ -172,7 +165,9 @@ def _failure(e: Exception, op: str) -> Answer:
             **({} if code is None else {"code": code}),
             **({} if written is None else {"written": written}),
         }
-    if isinstance(e, SandboxError):
+    if isinstance(e, UnsupportedError):
+        return {"kind": "unsupported", "detail": str(e)}
+    if isinstance(e, TreeError):
         return {"kind": e.kind, "detail": e.detail}
     traceback.print_exception(e, file=sys.stderr)
     return {"kind": "io", "detail": f"driver bug: {type(e).__name__}: {e}"}
@@ -180,11 +175,6 @@ def _failure(e: Exception, op: str) -> Answer:
 
 def _line(id_: msgspec.Raw, key: str, value: Answer) -> bytes:
     return msgspec.json.encode({"id": id_, key: value})
-
-
-def _override() -> CapsOverride | None:
-    raw = os.environ.get("CONFORMANCE_CAPS", "").strip()
-    return msgspec.json.decode(raw, type=CapsOverride) if raw else None
 
 
 def _token_of(code: int | None, out: str, err: str) -> str:
@@ -217,52 +207,12 @@ def _async_token(cmd: str) -> Callable[[], Awaitable[str]]:
     return token
 
 
-class _Shared:
-    """One token for the driver's two clients, so the scenarios count one client's mints. A client's
-    first request takes the other's token; a later call is its renewal."""
-
-    def __init__(self, source: Callable[[], str]) -> None:
-        self._source = source
-        self.last: str | None = None
-
-    def one_client(self) -> Callable[[], str]:
-        asked = False
-
-        def token() -> str:
-            nonlocal asked
-            if asked or self.last is None:
-                self.last = self._source()
-            asked = True
-            return self.last
-
-        return token
-
-
-class _AsyncShared:
-    def __init__(self, source: Callable[[], Awaitable[str]]) -> None:
-        self._source = source
-        self.last: str | None = None
-
-    def one_client(self) -> Callable[[], Awaitable[str]]:
-        asked = False
-
-        async def token() -> str:
-            nonlocal asked
-            if asked or self.last is None:
-                self.last = await self._source()
-            asked = True
-            return self.last
-
-        return token
-
-
 class Driver:
-    def __init__(self, use_async: bool) -> None:
+    def __init__(self, *, use_async: bool) -> None:
         self.name = "python-async" if use_async else "python"
         self._url = os.environ.get("CONFORMANCE_URL", "")
         self._bearer = os.environ.get("CONFORMANCE_BEARER") or None
         self._token_cmd = os.environ.get("CONFORMANCE_TOKEN_CMD")
-        self._override = _override()
         self._client: SyncClient | None = None
         self._aclient: AsyncClient | None = None
         self._handles = Handles()
@@ -273,34 +223,21 @@ class Driver:
     # Sandbox.connect still probes.
     def _sync(self) -> SyncClient:
         if self._client is None:
-            token: str | Callable[[], str] | None = self._bearer
-            new_token = token
-            if self._token_cmd:
-                shared = _Shared(_token(self._token_cmd))
-                token, new_token = shared.one_client(), shared.one_client()
-            transport = HttpTransport(self._url, token)
-            sb = OldSandbox(transport, override=self._override)
-            own = Transport(self._url, token=new_token)
-            self._client = SyncClient(Sandbox(own), own, sb)
+            token = _token(self._token_cmd) if self._token_cmd else self._bearer
+            transport = Transport(self._url, token=token)
+            self._client = SyncClient(Sandbox(transport), transport)
         return self._client
 
     def _async(self) -> AsyncClient:
         if self._aclient is None:
-            token: str | Callable[[], Awaitable[str]] | None = self._bearer
-            new_token = token
-            if self._token_cmd:
-                shared = _AsyncShared(_async_token(self._token_cmd))
-                token, new_token = shared.one_client(), shared.one_client()
-            transport = AsyncHttpTransport(self._url, token)
-            sb = OldAsyncSandbox(transport, override=self._override)
-            own = AsyncTransport(self._url, token=new_token)
-            self._aclient = AsyncClient(AsyncSandbox(own), own, sb)
+            token = _async_token(self._token_cmd) if self._token_cmd else self._bearer
+            transport = AsyncTransport(self._url, token=token)
+            self._aclient = AsyncClient(AsyncSandbox(transport), transport)
         return self._aclient
 
     async def aclose(self) -> None:
         if self._aclient is not None:
             await self._aclient.sb.aclose()
-            await self._aclient.new.aclose()
 
     def _hello(self) -> Answer:
         return {"driver": self.name, "protocol": 1, "ops": OPS, "features": FEATURES}
@@ -309,7 +246,7 @@ class Driver:
     def _op(envelope: Envelope) -> str:
         op = envelope.op
         if not isinstance(op, str) or op not in OPS:
-            raise Unsupported(f"no such op {op!r}")
+            raise UnsupportedError(f"no such op {op!r}")
         return op
 
     def handle(self, line: str) -> bytes:
@@ -322,7 +259,7 @@ class Driver:
             if op == "hello":
                 answer = self._hello()
             elif op in HANDLE_OPS:
-                answer = self._handles.run(op, raw, self._sync().new)
+                answer = self._handles.run(op, raw, self._sync().sb)
             else:
                 # Decoded before connecting, so a bad payload is never a transport error.
                 plan = PLANS[op](raw)
@@ -341,7 +278,7 @@ class Driver:
             if op == "hello":
                 answer = self._hello()
             elif op in HANDLE_OPS:
-                answer = await self._ahandles.run(op, raw, self._async().new)
+                answer = await self._ahandles.run(op, raw, self._async().sb)
             else:
                 plan = PLANS[op](raw)
                 answer = await plan.arun(self._async())

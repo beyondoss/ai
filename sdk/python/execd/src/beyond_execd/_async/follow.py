@@ -154,7 +154,7 @@ def _policy(what: Launch | Attach, beat: int) -> K.Policy:
 
 
 def _fault(
-    fault: str, status: int, refused: Refusal | None, note: str, job: str, waiting: bool
+    fault: str, status: int, refused: Refusal | None, note: str, job: str, *, waiting: bool
 ) -> ExecdError:
     """The error of each of the kernel's faults. It carries what the refusing answer said."""
     said = refused.error if refused else None
@@ -218,6 +218,7 @@ async def _open(
     op: _api.Operation[A, _api.Frame],
     silence_ms: int,
     deadline: float | None,
+    *,
     whole: bool,
 ) -> _Answer:
     try:
@@ -550,6 +551,7 @@ async def write_stdin(
     mark: str | None,
     at: int,
     data: bytes,
+    *,
     eof: bool,
     limit: K.Limit,
 ) -> Write:

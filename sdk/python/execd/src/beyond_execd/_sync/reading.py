@@ -15,7 +15,7 @@ class Reading(Generic[T]):
     """What arrives, iterated once. Leave the ``with`` block, call ``close``, or drop it, to
     let the connection go.
 
-    A read that is cancelled closes it too. The next one then raises: it is never taken for the
+    A read that is broken off closes it too. The next one then raises: it is never taken for the
     end."""
 
     def __init__(self, items: Generator[T]) -> None:

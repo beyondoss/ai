@@ -11,7 +11,6 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -52,8 +51,8 @@ def aclient(url: str) -> AsyncSandbox:
     return AsyncSandbox(AsyncTransport(url))
 
 
-def row(**over: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {
+def row(**over: object) -> dict[str, object]:
+    base: dict[str, object] = {
         "id": "j", "command": "sh", "args": [], "label": "", "mark": MARK, "state": "ended",
         "code": 0, "started": 1700000000, "ended": 1700000001, "fenced": True, "kept": True,
         "kind": None, "num": None, "outputStart": 0, "outputEnd": 0, "seen": 0, "notify": None,
@@ -65,7 +64,7 @@ def b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
 
 
-def line(**frame: Any) -> bytes:
+def line(**frame: object) -> bytes:
     return json.dumps(frame).encode() + b"\n"
 
 
@@ -485,7 +484,7 @@ def test_a_cancelled_write_asks_for_the_position_before_the_next() -> None:
 # ---- start ---------------------------------------------------------------------------------------
 
 
-def started(**over: Any) -> bytes:
+def started(**over: object) -> bytes:
     return json.dumps({"started": 42, "mark": MARK, "fenced": True, **over}).encode()
 
 

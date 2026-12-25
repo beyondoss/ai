@@ -229,7 +229,7 @@ class Files:
 
         ``data`` is text (sent as UTF-8), bytes, a binary file, or an iterable of bytes. The last
         two are sent as they are read, never held whole, and never sent again; if reading them
-        fails, that error is raised and the old file is kept. A write that is cancelled waits for
+        fails, that error is raised and the old file is kept. A write that is broken off waits for
         the read of the source it is in.
 
         ``if_match``: write only if the file's ETag is still this one. ``create_only``: write only

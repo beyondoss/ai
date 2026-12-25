@@ -14,8 +14,8 @@ def exec_(line: bytes) -> Plan:
     argv, env = [r.command, *(r.args or [])], r.env or None
     timeout = None if r.timeout_ms is None else r.timeout_ms / 1000
     return plan(
-        lambda c: c.new.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
-        lambda c: c.new.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
+        lambda c: c.sb.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
+        lambda c: c.sb.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
         _result,
     )
 
@@ -53,14 +53,14 @@ def exec_stream(line: bytes) -> Plan:
 
     def sync(c: SyncClient) -> Answer:
         got = _Collected()
-        with c.new.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
+        with c.sb.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
             for f in frames:
                 got.take(f)
         return got.answer()
 
     async def asynchronous(c: AsyncClient) -> Answer:
         got = _Collected()
-        async with c.new.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
+        async with c.sb.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
             async for f in frames:
                 got.take(f)
         return got.answer()

@@ -20,8 +20,9 @@ class Held:
 def step(held: Held, data: bytes, at: int) -> tuple[str, Held]:
     """The text of ``held`` and of ``data``, which starts at offset ``at``, and what is held after it.
     What is not UTF-8 is U+FFFD."""
+    final = False
     whole = held.data + data if held.data else data
-    text, used = codecs.utf_8_decode(whole, "replace", False)
+    text, used = codecs.utf_8_decode(whole, "replace", final)
     begun = held.begun or used > 0
     if not held.begun:
         text = text.removeprefix("\ufeff")

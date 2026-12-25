@@ -194,7 +194,7 @@ class JobStdin:
     ``timeout`` covers the wait for the writes before. Past it: ``StdinTimeoutError``, whose
     ``written`` is how many bytes of this write the job took. One write is at most 128 KiB."""
 
-    def __init__(self, job: Job, fresh: bool) -> None:
+    def __init__(self, job: Job, *, fresh: bool) -> None:
         self._job = job
         #: The job's stdin position; ``None``: not known, so it is asked before it is used.
         self._written: int | None = 0 if fresh else None
@@ -205,13 +205,13 @@ class JobStdin:
         """Append ``data`` at the position this handle has reached."""
         try:
             raw = _input(data)
-            self._queued(raw, False, timeout)
+            self._queued(raw, eof=False, timeout=timeout)
         finally:
             data = raw = b""
 
     def close(self, *, timeout: Duration | None = None) -> None:
         """Close the job's stdin."""
-        self._queued(b"", True, timeout)
+        self._queued(b"", eof=True, timeout=timeout)
 
     def write_at(
         self, at: int, data: bytes | str, *, eof: bool = False, timeout: Duration | None = None
@@ -223,7 +223,7 @@ class JobStdin:
             limit = K.Limit(seconds(timeout, "timeout"))
             self._take(limit)
             try:
-                return self._send(at, raw, eof, limit)
+                return self._send(at, raw, eof=eof, limit=limit)
             finally:
                 self._lock.release()
         finally:
@@ -245,7 +245,7 @@ class JobStdin:
                 written=0,
             )
 
-    def _queued(self, data: bytes, eof: bool, timeout: Duration | None) -> None:
+    def _queued(self, data: bytes, *, eof: bool, timeout: Duration | None) -> None:
         line = self._line
         try:
             limit = K.Limit(seconds(timeout, "timeout"))
@@ -256,7 +256,7 @@ class JobStdin:
                         f"job {self._job.id} stdin: not sent, because a write before it failed "
                         "and these bytes would follow a hole"
                     ) from line.failed
-                self._send(self._position(limit), data, eof, limit)
+                self._send(self._position(limit), data, eof=eof, limit=limit)
             finally:
                 self._lock.release()
         except BaseException as e:
@@ -270,15 +270,17 @@ class JobStdin:
     def _position(self, limit: K.Limit) -> int:
         if self._written is not None:
             return self._written
-        return (self._send(0, b"", False, limit)).written
+        return (self._send(0, b"", eof=False, limit=limit)).written
 
-    def _send(self, at: int, data: bytes, eof: bool, limit: K.Limit) -> StdinWritten:
+    def _send(self, at: int, data: bytes, *, eof: bool, limit: K.Limit) -> StdinWritten:
         job = self._job
         length = len(data)
         try:
             # A cancel or Ctrl-C leaves it unknown: the next write asks, and never guesses.
             self._written = None
-            out = write_stdin(job.transport, job.scope, job.id, job.mark, at, data, eof, limit)
+            out = write_stdin(
+                job.transport, job.scope, job.id, job.mark, at, data, eof=eof, limit=limit
+            )
         finally:
             data = b""
         if not out.unknown:
@@ -307,7 +309,14 @@ class JobStdin:
         job = self._job
         try:
             out = write_stdin(
-                job.transport, job.scope, job.id, job.mark, 0, b"", False, K.Limit(_ASK_LIMIT)
+                job.transport,
+                job.scope,
+                job.id,
+                job.mark,
+                0,
+                b"",
+                eof=False,
+                limit=K.Limit(_ASK_LIMIT),
             )
         except ExecdError:
             return None
@@ -334,7 +343,7 @@ class Holding:
 
     def __init__(self, frames: Generator[list[Event]]) -> None:
         #: The process that owns the job: a forked child's exit must not kill it.
-        self.owner = os.getpid()
+        self.owner: int = os.getpid()
         self._frames = frames
         self._released = False
         self._task = compat.background(self._drain)
@@ -393,22 +402,35 @@ class Job:
         term: Term | None = None,
         holding: Holding | None = None,
     ) -> None:
-        self.transport = transport
-        self.scope = scope
-        self.id = job
-        #: Which incarnation of the id this handle names.
-        self.mark = mark
-        #: The job's process group; 0 for a handle from ``get`` or ``resume``.
-        self.pid = pid
+        self.transport: Transport = transport
+        self.scope: str = scope
+        self._id = job
+        self._mark = mark
+        self._pid = pid
         self._position = position
         self._term = term
         self._end: JobEnd | None = None
         self._text: _Text | None = None
         self._holding = holding
-        self.stdin = JobStdin(self, fresh_stdin)
+        self.stdin: JobStdin = JobStdin(self, fresh=fresh_stdin)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, scope={self.scope!r})"
+
+    @property
+    def id(self) -> str:
+        """The job's id."""
+        return self._id
+
+    @property
+    def mark(self) -> str:
+        """Which incarnation of the id this handle names."""
+        return self._mark
+
+    @property
+    def pid(self) -> int:
+        """The job's process group; 0 for a handle from ``get`` or ``resume``."""
+        return self._pid
 
     def __enter__(self) -> Self:
         return self
@@ -450,7 +472,7 @@ class Job:
             # What is held for a character belongs to the position it was decoded up to.
             self._text = None
 
-    def _stream(self, stderr: bool) -> Literal["stdout", "stderr", "pty"]:
+    def _stream(self, *, stderr: bool) -> Literal["stdout", "stderr", "pty"]:
         if self._term is not None:
             return "pty"
         return "stderr" if stderr else "stdout"
@@ -549,7 +571,9 @@ class Job:
                     if isinstance(event, Output):
                         end = event.at + len(event.data)
                         self._advance(end)
-                        yield Chunk(self._stream(event.stderr), event.data, event.at, end, dropped)
+                        yield Chunk(
+                            self._stream(stderr=event.stderr), event.data, event.at, end, dropped
+                        )
                         dropped = 0
                     elif isinstance(event, Gap):
                         if gaps == "error":
@@ -566,7 +590,7 @@ class Job:
         if dropped:
             # A gap closed the output with no byte after it: a chunk with no data says so.
             at = self._position
-            yield Chunk(self._stream(False), b"", at, at, dropped)
+            yield Chunk(self._stream(stderr=False), b"", at, at, dropped)
 
     def _decoded(
         self,
@@ -616,7 +640,7 @@ class Job:
                 if state.upto == self._position:
                     self._text = state
                 at = self._position
-                yield Chunk(self._stream(stderr), rest, at, at, 0)
+                yield Chunk(self._stream(stderr=stderr), rest, at, at, 0)
 
     # ---- the end ----
 
@@ -968,7 +992,7 @@ class _Gathered:
         ranges: list[tuple[int, int]] = []
         at = 0
 
-        def put(text: str, stderr: bool) -> None:
+        def put(text: str, *, stderr: bool) -> None:
             nonlocal at
             if stderr and text:
                 ranges.append((at, len(text)))
@@ -979,9 +1003,9 @@ class _Gathered:
             if gapped:
                 held = [_text.Held(begun=h.begun) for h in held]
             text, held[stderr] = _text.step(held[stderr], data, offset)
-            put(text, stderr)
+            put(text, stderr=stderr)
         for stderr in (False, True):
-            put(_text.end(held[stderr]), stderr)
+            put(_text.end(held[stderr]), stderr=stderr)
         return Collected(end, "".join(texts), tuple(ranges), self.dropped)
 
     def too_large(self, job: str, most: int) -> OutputTooLargeError:

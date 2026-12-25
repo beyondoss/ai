@@ -22,7 +22,8 @@ def _kernel_under_test() -> None:
     if path := os.environ.get("KERNEL_LIB_UNDER_TEST"):
         from beyond_execd import _kernel
 
-        _kernel._loaded = _kernel.load(path)
+        library = _kernel.load(path)
+        pytest.MonkeyPatch().setattr(_kernel, "_loaded", library)
 
 
 def execd_binary() -> Path | None:

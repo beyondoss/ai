@@ -23,8 +23,8 @@ class AsyncSandbox(AsyncExecMethods, AsyncLogMethods, AsyncTransferMethods):
     def __init__(self, transport: AsyncTransport, *, scope: str = "default") -> None:
         self._transport = transport
         self._scope = scope
-        self.files = AsyncFiles(transport)
-        self.jobs = AsyncJobs(transport, scope)
+        self.files: AsyncFiles = AsyncFiles(transport)
+        self.jobs: AsyncJobs = AsyncJobs(transport, scope)
 
     @classmethod
     def connect(

@@ -2,7 +2,7 @@
 
 The job client's kernel (`crates/job-client`) behind a C ABI, for the SDKs that cannot link Rust: one WASM module for
 TypeScript (`sdk/ts/sandbox/src/kernel/wasm.ts`, inlined as base64) and one native library for Python's `ctypes`
-(`sdk/python/execd/src/beyond_execd/_kernel.py`; the shell is `_held.py`).
+(`sdk/python/execd/src/beyond_execd/_kernel.py`; the shell is `_async/follow.py`).
 
 It holds **no logic**. Each export decodes its bytes, makes one call into the proven function, and encodes the answer.
 `tests/no_decision.rs` fails if a source here grows a branch, a loop, a comparison, arithmetic, a three-digit number or a

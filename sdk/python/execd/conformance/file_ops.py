@@ -145,10 +145,10 @@ def _now(running: Coroutine[object, object, T]) -> T:
 
 def both(call: Callable[[Api], Coroutine[object, object, Answer]]) -> Plan:
     def run(c: SyncClient) -> Answer:
-        return _now(call(_Sync(c.new)))
+        return _now(call(_Sync(c.sb)))
 
     async def arun(c: AsyncClient) -> Answer:
-        return await call(_Async(c.new))
+        return await call(_Async(c.sb))
 
     return Plan(run, arun)
 
@@ -205,7 +205,7 @@ async def _has_find_printf(api: Api) -> bool:
     return _find_printf[0]
 
 
-def capabilities(line: bytes) -> Plan:
+def capabilities(_: bytes) -> Plan:
     return both(_probe)
 
 
@@ -358,7 +358,7 @@ def _base_names(printed: str) -> list[str]:
     return [p.rpartition("/")[2] for p in printed.split("\0") if p]
 
 
-async def _entries(api: Api, path: str, find_printf: bool) -> list[_Entry]:
+async def _entries(api: Api, path: str, *, find_printf: bool) -> list[_Entry]:
     try:
         listed = (await api.listing(path)).entries
     except RemoteNotADirectoryError:
@@ -392,7 +392,7 @@ def list_(line: bytes) -> Plan:
     limit = 10_000 if r.limit is None else r.limit
 
     async def call(api: Api) -> Answer:
-        entries = await _entries(api, r.path, await _has_find_printf(api))
+        entries = await _entries(api, r.path, find_printf=await _has_find_printf(api))
         kept = [e for e in entries if r.include_hidden or not e.name.startswith(".")]
         if len(kept) > limit:  # difference 9
             printed = (await api.run(["sh", "-c", _NAMES, "sh", r.path])).stdout_text

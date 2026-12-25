@@ -17,7 +17,7 @@ def _emit(answer: bytes) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     use_async = "--async" in args or os.environ.get("BEYOND_EXECD_DRIVER") == "async"
-    driver = Driver(use_async)
+    driver = Driver(use_async=use_async)
     if use_async:
         asyncio.run(_serve_async(driver))
     else:

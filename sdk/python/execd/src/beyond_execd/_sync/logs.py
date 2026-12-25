@@ -223,7 +223,7 @@ def _no_progress() -> ProtocolError:
     )
 
 
-def _refused(refusal: Refusal, connected: bool) -> ExecdError:
+def _refused(refusal: Refusal, *, connected: bool) -> ExecdError:
     if refusal.status in (404, 405) and not connected:
         return NotOfferedError(refusal.error.message, status=refusal.status)
     return refusal.error
@@ -268,7 +268,7 @@ def _ask(transport: Transport, op: _api.Operation[T, F], busy: _Busy) -> bytes:
         got = transport.try_open(op)
         if isinstance(got, Refusal):
             if got.code != "search_busy":
-                raise _refused(got, False)
+                raise _refused(got, connected=False)
             busy.wait(got.retry_after, got.error.message)
             continue
         try:
@@ -497,7 +497,7 @@ class _Reader:
                     elif not connected or kernel.classify("other", got.status) != _kernel.Class(
                         "retry"
                     ):
-                        raise _refused(got, connected)
+                        raise _refused(got, connected=connected)
                     else:
                         retry_after = got.retry_after
                 else:
@@ -641,11 +641,18 @@ def _counts(op: _api.Operation[_api.LogAggregation, Never], body: bytes) -> LogC
         raise _unreadable(e) from None
 
 
+def _busy_limit(busy_timeout: Duration | None) -> float | None:
+    """Left out is 30 s; ``math.inf`` is no limit."""
+    return seconds(30.0 if busy_timeout is None else busy_timeout, "busy_timeout")
+
+
 def _calculations(
     calculations: list[LogCalculation] | tuple[LogCalculation, ...] | None,
 ) -> list[_api.LogCalculationInput] | None:
     if calculations is None:
         return None
+    if not calculations:
+        raise InvalidRequestError("calculations is an empty list: leave it out to count lines")
     return [_api.LogCalculationInput(op=c.op, field=c.field) for c in calculations]
 
 
@@ -688,7 +695,7 @@ class LogMethods:
         ends at ``limit``, once ``until`` has passed, or when you leave.
 
         ``before`` reads the entries older than an earlier read's. ``busy_timeout`` is how long to
-        wait while other searches hold the sandbox's search turn."""
+        wait while other searches hold the sandbox's search turn (30 s; ``math.inf``: no limit)."""
         _positive(tail, "tail")
         _positive(limit, "limit")
         read = _Read(
@@ -708,7 +715,7 @@ class LogMethods:
             follow=follow,
             cursor=cursor,
             before=before,
-            busy_timeout=seconds(busy_timeout, "busy_timeout"),
+            busy_timeout=_busy_limit(busy_timeout),
             on_reconnecting=on_reconnecting,
         )
         return LogStream(self._transport, read)
@@ -740,7 +747,7 @@ class LogMethods:
             until=_bound(until, "until"),
             cursor=cursor,
         )
-        busy = _Busy(seconds(busy_timeout, "busy_timeout"))
+        busy = _Busy(_busy_limit(busy_timeout))
         op = _operation(lambda: _api.read_log_fields_by_body(request))
         return _fields(op, _ask(self._transport, op, busy))
 
@@ -766,6 +773,8 @@ class LogMethods:
         width = seconds(granularity, "granularity")
         if isinstance(breakdowns, str):
             raise InvalidRequestError("breakdowns is a list of field names")
+        if breakdowns is not None and not breakdowns:
+            raise InvalidRequestError("breakdowns is an empty list: leave it out to have no groups")
         request = _api.LogAggregationRequest(
             start=_instant(since, now, "since"),
             end=_instant(timedelta(0) if until is None else until, now, "until"),
@@ -776,7 +785,7 @@ class LogMethods:
             cursor=cursor,
         )
         scope = None if all_scopes else self._scope
-        busy = _Busy(seconds(busy_timeout, "busy_timeout"))
+        busy = _Busy(_busy_limit(busy_timeout))
         op = _operation(
             lambda: _api.aggregate_logs(
                 request, scope=scope, all_scopes=True if all_scopes else None

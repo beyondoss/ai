@@ -9,15 +9,33 @@ import shutil
 import stat
 import tempfile
 
-from beyond_execd import _bulk
-from beyond_execd._errors_old import InvalidRequestError, IoError, SandboxError
+from beyond_execd import InvalidRequestError
 
 from .answers import Answer
 from .requests import TreeEntry
 
 
-def os_error(e: OSError, path: object = "") -> SandboxError:
-    return _bulk.local_error(path, e)
+class TreeError(Exception):
+    """A local tree could not be built or read, in the scenarios' words."""
+
+    def __init__(self, kind: str, detail: str) -> None:
+        super().__init__(detail)
+        self.kind = kind
+        self.detail = detail
+
+
+#: The scenarios' word for a local failure, by Python's class of it; any other is ``io``.
+_LOCAL: tuple[tuple[type[OSError], str], ...] = (
+    (FileNotFoundError, "not_found"),
+    (IsADirectoryError, "is_directory"),
+    (NotADirectoryError, "not_a_directory"),
+    (PermissionError, "permission_denied"),
+)
+
+
+def os_error(e: OSError) -> TreeError:
+    kind = next((k for cls, k in _LOCAL if isinstance(e, cls)), "io")
+    return TreeError(kind, str(e))
 
 
 def lossy(name: str) -> str:
@@ -135,9 +153,9 @@ class Scratch:
     def check(self) -> None:
         extra = [n for n in os.listdir(self.tmp) if n not in ("local", "outside")]
         if extra:
-            raise IoError(f"the extraction wrote outside its directory: {extra[0]}")
+            raise TreeError("io", f"the extraction wrote outside its directory: {extra[0]}")
         if os.listdir(self.outside):
-            raise IoError("the extraction wrote through a link into `outside`")
+            raise TreeError("io", "the extraction wrote through a link into `outside`")
 
     def describe(self) -> list[Answer]:
         try:

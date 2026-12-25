@@ -24,8 +24,8 @@ class Sandbox(ExecMethods, LogMethods, TransferMethods):
     def __init__(self, transport: Transport, *, scope: str = "default") -> None:
         self._transport = transport
         self._scope = scope
-        self.files = Files(transport)
-        self.jobs = Jobs(transport, scope)
+        self.files: Files = Files(transport)
+        self.jobs: Jobs = Jobs(transport, scope)
 
     @classmethod
     def connect(

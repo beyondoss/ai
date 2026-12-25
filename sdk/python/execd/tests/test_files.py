@@ -106,7 +106,7 @@ def test_conditions(execd_url: str, tmp_path: Path) -> None:
             sb.files.write(path, "x", if_match="e", create_only=True)
 
 
-class Broke(Exception):
+class BrokeError(Exception):
     pass
 
 
@@ -116,10 +116,10 @@ def test_a_source_that_fails_keeps_the_old_file(execd_url: str, tmp_path: Path) 
 
     def pieces() -> Iterator[bytes]:
         yield b"new" * 100_000
-        raise Broke
+        raise BrokeError
 
     with Sandbox.connect(execd_url) as sb:
-        with pytest.raises(Broke):
+        with pytest.raises(BrokeError):
             sb.files.write(str(path), pieces())
         # execd drops what it staged once it sees the request cut, which may be after this.
         end = time.monotonic() + 10

@@ -248,7 +248,7 @@ def seen(line: bytes) -> Plan:
     return _patched(r.job, r.scope, _api.JobPatch(seen=r.offset or 0), {})
 
 
-def _wrote(written: int | None, closed: bool, error: Exception | None) -> Answer:
+def _wrote(written: int | None, *, closed: bool, error: Exception | None) -> Answer:
     if error is not None:
         raise error
     return {"written": written, **({"closed": True} if closed else {})}
@@ -261,15 +261,15 @@ def write(line: bytes) -> Plan:
 
     def sync(c: SyncClient) -> Answer:
         w = sync_follow.write_stdin(
-            c.transport, r.scope, r.job, None, r.at, r.data_b64, eof, K.Limit(None)
+            c.transport, r.scope, r.job, None, r.at, r.data_b64, eof=eof, limit=K.Limit(None)
         )
-        return _wrote(w.written, w.closed, w.error)
+        return _wrote(w.written, closed=w.closed, error=w.error)
 
     async def asynchronous(c: AsyncClient) -> Answer:
         w = await async_follow.write_stdin(
-            c.transport, r.scope, r.job, None, r.at, r.data_b64, eof, K.Limit(None)
+            c.transport, r.scope, r.job, None, r.at, r.data_b64, eof=eof, limit=K.Limit(None)
         )
-        return _wrote(w.written, w.closed, w.error)
+        return _wrote(w.written, closed=w.closed, error=w.error)
 
     return Plan(sync, asynchronous)
 
@@ -282,14 +282,14 @@ def start(line: bytes) -> Plan:
     echo: Answer = {} if pty is None else {"pty": {"cols": pty.cols, "rows": pty.rows}}
 
     def sync(c: SyncClient) -> Answer:
-        job = c.new.jobs.scope(r.scope).start(
+        job = c.sb.jobs.scope(r.scope).start(
             argv, id=r.job, cwd=r.cwd, label=r.label, env=r.env, stdin=stdin, pty=pty,
             idempotency_key=r.idempotency_key,
         )  # fmt: skip
         return {"pgid": job.pid, "mark": job.mark, **echo}
 
     async def asynchronous(c: AsyncClient) -> Answer:
-        job = await c.new.jobs.scope(r.scope).start(
+        job = await c.sb.jobs.scope(r.scope).start(
             argv, id=r.job, cwd=r.cwd, label=r.label, env=r.env, stdin=stdin, pty=pty,
             idempotency_key=r.idempotency_key,
         )  # fmt: skip
@@ -323,7 +323,7 @@ def start_held(line: bytes) -> Plan:
     cols, rows = (0, 0) if r.pty is None else (r.pty.cols, r.pty.rows)
 
     def sync(c: SyncClient) -> Answer:
-        launch = sync_follow.Launch(op, key, None, True, stdin, cols, rows)
+        launch = sync_follow.Launch(op, key, None, hold=True, stdin=stdin, cols=cols, rows=rows)
         frames = sync_follow.follow(
             c.transport, r.scope, r.job, launch, limit=K.Limit(None), heartbeat=every
         )
@@ -339,7 +339,7 @@ def start_held(line: bytes) -> Plan:
         raise InvalidRequestError("the held start ended before `started`")
 
     async def asynchronous(c: AsyncClient) -> Answer:
-        launch = async_follow.Launch(op, key, None, True, stdin, cols, rows)
+        launch = async_follow.Launch(op, key, None, hold=True, stdin=stdin, cols=cols, rows=rows)
         frames = async_follow.follow(
             c.transport, r.scope, r.job, launch, limit=K.Limit(None), heartbeat=every
         )
@@ -442,7 +442,7 @@ def attach(line: bytes) -> Plan:
 
     def sync(c: SyncClient) -> Answer:
         got = _Attach()
-        what = sync_follow.Attach(r.mark or "", offset, output)
+        what = sync_follow.Attach(r.mark or "", offset, output=output)
         for batch in sync_follow.follow(
             c.transport, r.scope, r.job, what, limit=K.Limit(None), heartbeat=every
         ):
@@ -451,7 +451,7 @@ def attach(line: bytes) -> Plan:
 
     async def asynchronous(c: AsyncClient) -> Answer:
         got = _Attach()
-        what = async_follow.Attach(r.mark or "", offset, output)
+        what = async_follow.Attach(r.mark or "", offset, output=output)
         async for batch in async_follow.follow(
             c.transport, r.scope, r.job, what, limit=K.Limit(None), heartbeat=every
         ):

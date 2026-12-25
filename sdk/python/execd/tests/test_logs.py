@@ -143,15 +143,18 @@ class Server:
             send(status, "application/json", json.dumps(error))
 
         if url.path != "/v1/logs":
-            return fail(404, "not_found")
+            fail(404, "not_found")
+            return
         if conn.status is not None:
-            return fail(conn.status, conn.code or ("conflict" if conn.status == 409 else "busy"))
+            fail(conn.status, conn.code or ("conflict" if conn.status == 409 else "busy"))
+            return
         query = f"{one('query') or ''}.{'+'.join(q.get('job', []))}"
         at = 0
         if (cursor := one("cursor")) is not None:
             _, n, rest = cursor.split(".", 2)
             if rest != query:
-                return fail(400, "cursor_query_mismatch")
+                fail(400, "cursor_query_mismatch")
+                return
             at = int(n)
         tail, before, size = one("tail"), one("before"), len(self.entries)
         if one("follow") == "true":
@@ -266,7 +269,7 @@ def test_all_scopes_takes_no_scope_and_a_datetime_needs_a_zone(serve: Serve) -> 
     assert s.seen[0]["all_scopes"] == ["true"] and "scope" not in s.seen[0]
     assert s.seen[0]["since"] == ["2026-12-22T00:00:00+00:00"]
     with pytest.raises(InvalidRequestError):
-        list(sb.logs(since=datetime(2026, 12, 22)))
+        list(sb.logs(since=datetime(2026, 12, 22, tzinfo=UTC).replace(tzinfo=None)))
 
 
 def test_refusals_are_raised(serve: Serve) -> None:
@@ -634,6 +637,17 @@ def test_fields_and_counts_are_frozen_values_with_datetimes() -> None:
     sent = json.loads(server.requests[0].body)
     assert sent["start"] == "2026-12-22T17:00:00+00:00" and sent["granularity"] == 60
     assert server.requests[0].target.endswith("/v1/logs/aggregations?scope=a")
+    server.close()
+
+
+def test_an_empty_list_of_calculations_or_breakdowns_is_refused_before_anything_is_sent() -> None:
+    server = answering({}, 500)
+    with Sandbox(Transport(server.url)) as sb:
+        with pytest.raises(InvalidRequestError, match="calculations"):
+            sb.count_logs(since=timedelta(hours=1), calculations=[])
+        with pytest.raises(InvalidRequestError, match="breakdowns"):
+            sb.count_logs(since=timedelta(hours=1), breakdowns=[])
+    assert not server.requests
     server.close()
 
 

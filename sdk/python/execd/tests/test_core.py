@@ -770,7 +770,7 @@ def shown(error: BaseException) -> str:
     while seen is not None:
         parts.append("".join(traceback.format_exception_only(seen)))
         for at, _ in traceback.walk_tb(seen.__traceback__):
-            if at.f_code.co_filename not in (__file__,) and "fake.py" not in at.f_code.co_filename:
+            if at.f_code.co_filename != __file__ and "fake.py" not in at.f_code.co_filename:
                 parts.extend(f"{k}={v!r}" for k, v in at.f_locals.items())
         seen = seen.__cause__ or (None if seen.__suppress_context__ else seen.__context__)
     return "\n".join(parts)

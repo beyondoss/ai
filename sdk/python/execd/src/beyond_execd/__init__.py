@@ -5,6 +5,8 @@
 
 ``AsyncSandbox`` is the same with ``await``. Every failure is an ``ExecdError``."""
 
+from importlib.metadata import version as _version
+
 from ._async.job import AsyncPipedJob, AsyncPtyJob
 from ._async.logs import AsyncLogStream
 from ._async.reading import AsyncReading
@@ -105,7 +107,7 @@ from .models import (
     Transfer,
 )
 
-__version__ = "0.1.0.dev0"
+__version__ = _version("beyond-execd")
 
 __all__ = [
     "ArchiveConflictError",

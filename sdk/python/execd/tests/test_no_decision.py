@@ -18,12 +18,8 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "beyond_execd"
 
-#: The shell's files: the new one (``follow``, and its generated twin), and until they are deleted the
-#: old handle (``_held``) and the drivers that perform its effects (``_drive``).
-SHELL = ("_async/follow.py", "_sync/follow.py", "_held.py", "_drive.py")
-
-#: Those that are a handle, which also have no number at all.
-HANDLE = {"_async/follow.py", "_sync/follow.py", "_held.py"}
+#: The shell's files: ``follow``, and its generated twin. Both are a handle, which has no number at all.
+SHELL = ("_async/follow.py", "_sync/follow.py")
 
 #: Identifier parts of what the kernel owns: a status, a count of tries, an offset, a time.
 OWNED = {
@@ -79,7 +75,7 @@ def violations(source: str, handle: bool) -> list[str]:
             owned(node) or isinstance(node.op, (ast.Add, ast.Sub, ast.Mult))
         ):
             out.append(f"{line}: a counter or a sum")
-        elif isinstance(node, (ast.While, ast.If)) and node is not None and owned(node.test):
+        elif isinstance(node, (ast.While, ast.If)) and owned(node.test):
             out.append(f"{line}: a branch on `{owned(node.test)}`")
         elif isinstance(node, ast.Call) and _call_name(node) in {
             "range",
@@ -114,7 +110,7 @@ def _has_number(call: ast.Call) -> bool:
 
 @pytest.mark.parametrize("name", SHELL)
 def test_the_shell_makes_no_decision(name: str) -> None:
-    found = violations((SRC / name).read_text(), handle=name in HANDLE)
+    found = violations((SRC / name).read_text(), handle=True)
     assert found == [], f"{name} decides what the kernel must:\n" + "\n".join(found)
 
 
@@ -157,5 +153,5 @@ def test_the_scan_catches_a_decision(snippet: str) -> None:
     ],
 )
 def test_the_scan_leaves_plumbing_alone(snippet: str) -> None:
-    src = re.sub(r"^except", "try:\n    pass\nexcept", snippet, flags=re.M)
+    src = re.sub(r"^except", "try:\n    pass\nexcept", snippet, flags=re.MULTILINE)
     assert violations(src, handle=True) == [], snippet

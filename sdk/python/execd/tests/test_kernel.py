@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import resource
 import struct
@@ -43,7 +44,8 @@ def test_the_typescript_module_and_this_library_are_built_from_the_same_sources(
 
 
 def test_the_abi_is_the_one_this_codec_speaks() -> None:
-    assert K.load()._lib.jc_abi_version() == K.ABI_VERSION
+    K.load()  # refuses another ABI
+    assert ctypes.CDLL(str(K.library_path())).jc_abi_version() == K.ABI_VERSION
 
 
 def test_it_classifies_one_table_for_every_status() -> None:
