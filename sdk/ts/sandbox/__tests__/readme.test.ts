@@ -20,7 +20,7 @@ const blocks: { name: string; code: string }[] = [];
 for (const file of ["README.md", "ADVANCED.md"]) {
   const markdown = await readFile(join(root, file), "utf8");
   let heading = "";
-  for (const m of markdown.matchAll(/^## (.+)$|^```ts\n(.*?)^```$/gms)) {
+  for (const m of markdown.matchAll(/^## ([^\n]+)$|^```ts\n(.*?)^```$/gms)) {
     if (m[1] !== undefined) heading = m[1];
     else blocks.push({ name: `${file}: ${heading}`, code: m[2]! });
   }
@@ -58,7 +58,7 @@ describe("the documentation's blocks", () => {
           rootDir: ".",
           outDir: "out",
         },
-        include: ["*.mts"],
+        files: blocks.map((_, i) => `block${i}.mts`),
       }),
     );
     await run(process.execPath, [tsc, "-p", made]).catch(

@@ -134,7 +134,8 @@ print(sb.download("/tmp/demo/project", to="copy").files)
 ```
 
 An upload overwrites files of the same name and keeps the rest. Nothing changes until all of it
-has arrived; if applying it then fails, `PartialUploadError` lists what is in place. A download skips links that lead outside `to` and lists them in `skipped_links`.
+has arrived; if applying it then fails, `PartialUploadError` lists what is in place. A download
+skips links that lead outside `to` and lists them in `skipped_links`.
 
 ## Talk to a program
 
