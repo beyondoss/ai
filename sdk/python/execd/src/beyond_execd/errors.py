@@ -103,6 +103,17 @@ ErrorCode = Literal[
 _ERROR_CODES: Final = tuple[ErrorCode, ...](get_args(ErrorCode))
 
 
+#: What a terminal obeys: every control character but the tab and the newline.
+_CONTROLS: Final = {
+    c: f"\\x{c:02x}" for c in (*range(32), *range(127, 160)) if chr(c) not in "\t\n"
+}
+
+
+def _printable(said: str) -> str:
+    """``said``, which a sandbox may have worded, with its control characters shown."""
+    return said.translate(_CONTROLS)
+
+
 def _code(api_code: str) -> ErrorCode:
     for code in _ERROR_CODES:
         if code == api_code:
@@ -117,7 +128,7 @@ class ExecdError(Exception):
     sandbox asked to wait, the exit code and the end of stderr.
 
     Attributes:
-        message: What happened.
+        message: What happened. Control characters in it are escaped.
         code: A stable name of what went wrong, to branch on. ``unknown`` for one newer than this
             version.
         api_code: The code as it was given, also when ``code`` is ``unknown``.
@@ -140,6 +151,7 @@ class ExecdError(Exception):
         retry_after: float | None = None,
         nothing_written: bool = False,
     ) -> None:
+        message = _printable(message)
         super().__init__(message)
         api_code = self.default_code if code is None else code
         self.message: Final = message
@@ -154,7 +166,7 @@ class ExecdError(Exception):
         if retry_after is not None:
             lines.append(f"retry after: {retry_after:g} s")
         lines += self._details()
-        self.add_note("\n".join(lines))
+        self.add_note(_printable("\n".join(lines)))
 
     def _details(self) -> list[str]:
         """More lines for the note. What it reads is set before ``ExecdError.__init__`` runs."""
@@ -170,7 +182,7 @@ class ExecdError(Exception):
         return self.status in (429, 503)
 
     def __str__(self) -> str:
-        return f"{self.api_code}: {self.message}"
+        return f"{_printable(self.api_code)}: {self.message}"
 
     def unwritten(self) -> Self:
         """A copy that says ``nothing_written``.

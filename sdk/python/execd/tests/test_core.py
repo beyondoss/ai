@@ -900,6 +900,18 @@ def test_every_code_of_the_spec_has_a_class() -> None:
     assert codes - set(errors.CODES) == set()
 
 
+def test_an_error_shows_the_controls_a_terminal_would_obey() -> None:
+    body = json.dumps({"error": {"code": "a\x1bb", "message": "c\x1b[2J\x9b\r\td\ne"}}).encode()
+    error = errors.refusal(500, body, what="x")
+    assert error.message == "x returned 500: c\\x1b[2J\\x9b\\x0d\td\ne"
+    assert error.api_code == "a\x1bb"
+    result = beyond_execd.ExecResult(
+        argv=("x",), exit_code=1, timed_out=False, stdout=b"", stderr=b"\x1b]0;t\x07"
+    )
+    for e in (error, beyond_execd.CommandFailedError(result)):
+        assert not set("".join(traceback.format_exception(e))) & set("\x1b\x9b\x07\r")
+
+
 def test_every_error_pickles() -> None:
     for code in errors.CODES:
         error = errors.refusal(409, error_body(code, written=3), what="x")

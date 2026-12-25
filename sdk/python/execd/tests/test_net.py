@@ -26,6 +26,7 @@ from beyond_execd import (
     Sandbox,
     StdinTimeoutError,
     Stdout,
+    TooLargeError,
     TransportError,
     _api,
 )
@@ -112,6 +113,35 @@ def test_retry_after_is_ascii_digits_capped_at_a_day(said: str, taken: float | N
 
 
 # ---- 2: hostile bodies ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [b"<html>", b"", b"null", b"{}"])
+def test_only_a_204_says_that_a_change_with_no_answer_was_made(body: bytes) -> None:
+    both(answers(body), lambda sb: sb.files.delete("/f"), ProtocolError)
+    both(answers(body), lambda sb: sb.jobs.get("j").send_signal("SIGHUP"), ProtocolError)
+
+    async def run(url: str) -> None:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(url))) as sb:
+            await sb.files.delete("/f")
+
+    with fake(answers(body)) as server, pytest.raises(ProtocolError):
+        asyncio.run(run(server.url))
+
+
+def test_an_answer_past_its_limit_is_refused_and_not_held() -> None:
+    def declares(mib: int) -> Handler:
+        def handler(conn: Conn, seen: Seen) -> bool:
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n{" % (mib << 20))
+            assert conn.wait_closed()
+            return False
+
+        return handler
+
+    both(declares(17), lambda sb: sb.jobs.list(), TooLargeError)
+    both(declares(65), lambda sb: sb.files.list("/d"), TooLargeError)
+    both(declares(65), lambda sb: sb.files.search("x", path="/d"), TooLargeError)
+    # A long listing is a real one: cut short, and not refused for its size.
+    both(declares(63), lambda sb: sb.files.list("/d"), TransportError)
 
 
 def test_a_deeply_nested_refusal_of_a_job_is_still_the_refusal() -> None:

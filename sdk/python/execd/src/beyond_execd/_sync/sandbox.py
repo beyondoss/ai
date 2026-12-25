@@ -7,13 +7,14 @@ Each method here checks what it was given and documents it; the work is in the m
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Final, Literal, Self
 
 from .. import _api
 from .._args import Duration, bounded, count, text
 from .._compat import for_sync as compat
+from .._front import Attempt, Watch
 from .._local import LocalPath
 from ..models import (
     ExecResult,
@@ -99,7 +100,13 @@ class Sandbox:
 
     @classmethod
     def behind(
-        cls, front: Front, *, sandbox_id: str | None = None, scope: str = "default"
+        cls,
+        front: Front,
+        *,
+        sandbox_id: str | None = None,
+        scope: str = "default",
+        on_request: Callable[[Attempt], None] | None = None,
+        on_response: Callable[[Attempt, int], None] | None = None,
     ) -> Sandbox:
         """Make a client whose address and tokens come from ``front``. Nothing is sent.
 
@@ -110,11 +117,17 @@ class Sandbox:
             sandbox_id: The id of the sandbox, for an answer that names it when it is gone.
                 Left out, such an answer is not ``SandboxGoneError``.
             scope: Keeps one caller's jobs and logs from another's. Left out, ``default``.
+            on_request: Called before each attempt at a request, with no secret in it. What it
+                raises ends the call. Left out, nothing.
+            on_response: Called with the attempt and its HTTP status when an answer begins, and
+                not when none came. What it raises ends the call, which the sandbox may have done.
+                Left out, nothing.
 
         Returns:
             The client, to be closed.
         """
-        return cls(Transport(front, sandbox_id=sandbox_id), scope=scope)
+        watch = Watch(on_request, on_response)
+        return cls(Transport(front, sandbox_id=sandbox_id, watch=watch), scope=scope)
 
     @classmethod
     def _open(cls, transport: Transport, scope: str) -> Sandbox:

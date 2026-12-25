@@ -28,7 +28,8 @@ headers, and is asked about every `401`, `403`, `409` and `503` before the clien
 has one of its own, `AsyncDirect`: one URL, and one retry of a `401` with a fresh token. Every request
 goes through `AsyncTransport._opened`, reopened follows included, so nothing else knows of fronts. A
 front's errors are not `ExecdError`, which is why no follow takes one for a cut connection. A client
-made with `behind` sends no `/v1` proof: whoever wrote the front knows what the sandbox runs.
+made with `behind` sends no `/v1` proof: whoever wrote the front knows what the sandbox runs. Its
+`on_request` and `on_response` hear of every attempt, retries included, by method, path and status.
 
 Clients: blocking code has one for the main thread and one for the others; async code has one for
 each event loop, closed by the loop's `shutdown_asyncgens` (which `asyncio.run` calls). A client that
@@ -39,7 +40,10 @@ proof and the wait for a lock. One thing it cannot cover: blocking code, while a
 arrives, has `httpx2`'s limit for each read, and neither its `trace` extension nor its network stream
 gives the socket of a reused connection. A server that drips its head outlasts the deadline.
 
-Hostile answers: what reading one can raise (`errors.UNREADABLE`) becomes `ProtocolError`. Generated
+Hostile answers: what reading one can raise (`errors.UNREADABLE`) becomes `ProtocolError`, and so
+does any success but `204` for a change that answers nothing. An answer is held up to 16 MiB, a page
+of logs 32 MiB, a listing or search 64 MiB. `ExecdError` shows control characters as `\x1b`, since a
+terminal obeys them. Generated
 types hide secrets from `repr`; `tools/wiregen/hidden.py` names them.
 
 No stream has a queue or a task: the caller's own `next` reads the connection, so leaving a loop is

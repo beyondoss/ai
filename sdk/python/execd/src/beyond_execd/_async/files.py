@@ -41,6 +41,8 @@ from .transport import LARGE, AsyncStream, AsyncTransport
 
 #: The most ``read`` and ``read_bytes`` hold, unless the caller says otherwise.
 MAX_READ: Final = 64 * 1024 * 1024
+#: The most a listing or a search may be: 10000 entries fit.
+_MAX_ENTRIES: Final = 64 * 1024 * 1024
 #: How long a file call's answer may say nothing: a large file is hashed before it is answered.
 _SILENCE: Final = 120.0
 #: The most one frame of a framed body holds: its length is a ``u32``.
@@ -428,7 +430,7 @@ class AsyncFiles:
             limit=_optional(limit, "limit"),
             ignore=None if ignore else False,
         )
-        answer = await self._transport.send(op, silence=_SILENCE)
+        answer = await self._transport.send(op, silence=_SILENCE, cap=_MAX_ENTRIES)
         return Listing(
             entries=tuple(
                 DirEntry(
@@ -497,7 +499,7 @@ class AsyncFiles:
             limit=_optional(limit, "limit"),
             ignore=None if ignore else False,
         )
-        answer = await self._transport.send(op, silence=_SILENCE)
+        answer = await self._transport.send(op, silence=_SILENCE, cap=_MAX_ENTRIES)
         return SearchResult(
             matches=tuple(
                 SearchMatch(path=m.path, line=m.line, text=m.text, is_match=m.is_match)

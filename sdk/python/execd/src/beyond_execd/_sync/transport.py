@@ -31,7 +31,7 @@ import httpx2
 from .. import _api
 from .._compat import for_sync as compat
 from .._endpoint import LOOPBACKS, Secret
-from .._front import Outgoing, OwnAddress, Reach, Refused
+from .._front import Attempt, Outgoing, OwnAddress, Reach, Refused, Watch
 from .._weakly import Weakly
 from ..errors import (
     UNREADABLE,
@@ -50,8 +50,8 @@ from .front import Direct, Front
 A = TypeVar("A")
 F = TypeVar("F")
 
-#: The most an answer held in memory may be, unless the caller says otherwise.
-MAX_ANSWER: Final = 64 * 1024 * 1024
+#: The most an answer held in memory may be, unless the call says otherwise.
+MAX_ANSWER: Final = 16 * 1024 * 1024
 #: The most a refusal's body may be.
 _MAX_REFUSAL: Final = 4 * 1024 * 1024
 #: The most a line of a stream may be.
@@ -82,6 +82,12 @@ def _retry_after(value: str) -> float | None:
     digits = value.lstrip("0")
     # ``int`` refuses a few thousand digits.
     return float(min(int(digits or "0"), _DAY) if len(digits) <= 5 else _DAY)
+
+
+def _named(label: str, op: _api.Request) -> str:
+    """The request as errors name it, with the sandbox's path when it is about one."""
+    path = next((value for name, value in op.query if name == "path"), None)
+    return f"{label}: {op.method} {op.path}" + ("" if path is None else f" of {path!r}")
 
 
 def _passed(deadline: float | None) -> bool:
@@ -357,8 +363,11 @@ class Transport:
     front says that it did not.
     """
 
-    def __init__(self, front: Front, *, sandbox_id: str | None = None) -> None:
+    def __init__(
+        self, front: Front, *, sandbox_id: str | None = None, watch: Watch | None = None
+    ) -> None:
         self._front = front
+        self._watch = Watch() if watch is None else watch
         own = front.endpoint if isinstance(front, Direct) else None
         #: The URL last sent to, as errors name it: no query.
         self.label: str = "the sandbox" if own is None else own.label
@@ -451,6 +460,7 @@ class Transport:
         content: Iterable[bytes] | None,
         silence: float,
         deadline: float | None,
+        attempt: Attempt,
     ) -> httpx2.Response:
         limit = HEAD_LIMIT
         if content is not None or len(op.body or b"") > LARGE:
@@ -469,6 +479,8 @@ class Transport:
             "write": _WRITE_LIMIT,
             "pool": limit,
         }
+        if self._watch.on_request is not None:
+            self._watch.on_request(attempt)
         try:
             with lease.call():
                 response = compat.before(
@@ -534,7 +546,8 @@ class Transport:
                 address = compat.before(deadline, self._front.address(asked, deadline))
             reach = OwnAddress.reach(address)
             self.label = reach.endpoint.label
-            got = self._sent(lease, reach, op, content, silence, deadline)
+            sending = Attempt(op.method, op.path, attempt)
+            got = self._sent(lease, reach, op, content, silence, deadline, sending)
             if isinstance(got, Stream) or asked.once or got.status not in _ASKED:
                 return got
             refused = Refused(got.status, got.error.api_code, got.retry_after, attempt)
@@ -553,10 +566,13 @@ class Transport:
         content: Iterable[bytes] | None,
         silence: float,
         deadline: float | None,
+        attempt: Attempt,
     ) -> Stream[F] | Refusal:
         """One attempt."""
-        response = self._exchange(lease, reach, op, content, silence, deadline)
+        response = self._exchange(lease, reach, op, content, silence, deadline, attempt)
         try:
+            if self._watch.on_response is not None:
+                self._watch.on_response(attempt, response.status_code)
             encoding = response.headers.get("content-encoding", "identity")
             if encoding.lower() != "identity":
                 raise ProtocolError(f"{self.label}: a compressed answer, which was not asked for")
@@ -575,7 +591,7 @@ class Transport:
         error = refusal(
             stream.status,
             said,
-            what=f"{self.label}: {op.method} {op.path}",
+            what=_named(self.label, op),
             retry_after=retry_after,
         )
         return Refusal(stream.status, error.code, retry_after, error, said)
@@ -693,17 +709,19 @@ class Transport:
         return self._decode(op, stream.status, data)
 
     def _decode(self, op: _api.Operation[A, F], status: int, data: bytes) -> A:
+        what = _named(self.label, op)
         try:
-            if len(data) > LARGE:
-                return compat.run_in_thread(op.answer, data)
-            return op.answer(data)
+            large = len(data) > LARGE
+            answer = compat.run_in_thread(op.answer, data) if large else op.answer(data)
         except UNREADABLE as e:
             # A long command's status is sent before its end, so a refusal arrives as the body.
             if data.lstrip().startswith(b'{"error"'):
-                raise refusal(status, data, what=f"{self.label}: {op.method} {op.path}") from None
-            raise ProtocolError(
-                f"{self.label}: {op.method} {op.path} answered something else: {e}"
-            ) from e
+                raise refusal(status, data, what=what) from None
+            raise ProtocolError(f"{what} answered something else: {e}") from e
+        # Only a 204 says that it was done and that there is nothing to tell.
+        if answer is None and status != 204:
+            raise ProtocolError(f"{what} answered {status} where only 204 means that it was done")
+        return answer
 
     def prove(self, deadline: float | None = None) -> None:
         """One request that only an execd with ``/v1`` answers, with this token.

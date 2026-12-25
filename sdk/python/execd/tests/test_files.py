@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -221,6 +222,14 @@ def test_a_path_that_cannot_be_looked_up_is_not_absent(execd_url: str, tmp_path:
             assert listed.skipped_unreadable == 1
     finally:
         locked.chmod(0o755)
+
+
+def test_a_missing_file_is_named(execd_url: str, tmp_path: Path) -> None:
+    path = str(tmp_path / "no\x1bsuch")
+    with Sandbox.connect(execd_url) as sb:
+        for call in (sb.files.read, sb.files.delete, sb.files.list):
+            with pytest.raises(RemoteFileNotFoundError, match=re.escape(repr(path))):
+                call(path)
 
 
 @pytest.mark.parametrize("path", ["", "/", "//", ".", "..", "a/.", "a/..", "a/../"])
