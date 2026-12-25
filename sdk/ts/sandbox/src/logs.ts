@@ -57,7 +57,7 @@ type Query = Schemas["LogsRequest"];
 export interface LogsOptions {
   /** What to match, such as `level:>=warn -path:/health`. */
   query?: string;
-  /** Only this program, or these. */
+  /** Only this program, or these. An empty list is refused: leave it out to read every job. */
   job?: string | string[];
   /** Only this run of the name ({@link LogEntry.run}). */
   run?: number;
@@ -380,6 +380,12 @@ export function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
   if (o.allScopes) put(q, "all_scopes", true);
   else put(q, "scope", scope);
   const job: keyof Query = "job";
+  if (Array.isArray(o.job) && o.job.length === 0) {
+    // Sent as no filter, it would read every job.
+    throw new InvalidRequestError(
+      "`job` is an empty list: leave it out to read every job",
+    );
+  }
   for (const j of typeof o.job === "string" ? [o.job] : o.job ?? []) {
     q.append(job, j);
   }

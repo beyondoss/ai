@@ -51,6 +51,41 @@ d("against a loopback execd", () => {
     expect(nf.exitCode).toBe(127);
   });
 
+  it("sends a held start whose answer never came again, and gets the same job, killed", async () => {
+    let lost = false;
+    const sb = await Sandbox.connect({
+      url: execd!.url,
+      token: execd!.token,
+      deadlineGraceMs: 100,
+      // The first start reaches execd, which runs it; its answer never reaches the client.
+      fetch: async (input, init) => {
+        if (
+          lost || init?.method !== "POST" || !String(input).includes("/jobs")
+        ) {
+          return fetch(input, init);
+        }
+        lost = true;
+        const upstream = new AbortController();
+        await fetch(input, { ...init, signal: upstream.signal });
+        return new Promise((_, reject) => {
+          init.signal!.addEventListener("abort", () => {
+            upstream.abort();
+            reject(new Error("aborted"));
+          });
+        });
+      },
+    });
+    (sb.transport as HttpTransport).headTimeoutMs = 400;
+    const ran = scratch();
+    const job = await sb.jobs.start(
+      "sh",
+      ["-c", `echo run >> ${ran}; exec sleep 30`],
+      { hold: true },
+    );
+    expect(await job.wait()).toMatchObject({ signal: "SIGKILL" });
+    expect((await sb.exec("cat", [ran])).stdoutText).toBe("run\n");
+  });
+
   it("names the programs a command left running and execd killed", async () => {
     const sb = await connect();
     expect((await sb.exec("true")).background).toBeUndefined();

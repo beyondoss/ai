@@ -22,6 +22,7 @@ import type {
   RemoveOptions,
   RemoveResult,
   ReqOptions,
+  StdinOptions,
   StdinWritten,
   Survivor,
   Transport,
@@ -407,7 +408,7 @@ export class JobCalls {
     at: number,
     data: Uint8Array,
     eof = false,
-    req: MarkOptions = {},
+    req: StdinOptions = {},
   ): Promise<StdinWritten> {
     validScope(scope);
     validId(id);

@@ -55,6 +55,7 @@ import {
   type RunResult,
   type SearchRouteQuery,
   silenceMs,
+  type StdinOptions,
   type StdinWritten,
   type StoppedProcess,
   type StreamOptions,
@@ -90,6 +91,8 @@ const JOB_OP_TIMEOUT_MS = 30_000;
 const FILE_TIMEOUT_MS = 120_000;
 /** The most a write or an upload may take, answer included: its body is as large as the file. */
 const TRANSFER_TIMEOUT_MS = 600_000;
+/** A request body past this is an upload: the wait for its answer includes sending it. */
+const LARGE_BODY = 1024 * 1024;
 /** The most a stat, listing or search answer may hold: 10,000 matches of 500 characters fit. */
 const FILE_ANSWER_CAP = 64 * 1024 * 1024;
 /** Room for the JSON around two base64 strings. */
@@ -201,6 +204,11 @@ export class HttpTransport implements Transport {
   private readonly fetchFn: typeof fetch;
   /** This endpoint was seen to serve `/v1`. */
   private v1: Promise<void> | undefined;
+  /**
+   * A request with no deadline of its own is given this plus the grace to be answered ({@link HttpTransport.send}).
+   * A field only so tests can shorten it. @internal
+   */
+  headTimeoutMs: number = JOB_OP_TIMEOUT_MS;
 
   constructor(options: HttpTransportOptions) {
     this.url = options.url;
@@ -363,7 +371,7 @@ export class HttpTransport implements Transport {
       body: JSON.stringify(body),
       signal,
     };
-    if (timeoutMs !== undefined) {
+    if (timeoutMs !== undefined && timeoutMs !== Infinity) {
       request.deadlineMs = timeoutMs + this.grace;
       request.overdue = this.overdue(timeoutMs);
     }
@@ -530,6 +538,23 @@ export class HttpTransport implements Transport {
     return this.request(url.href, r);
   }
 
+  /**
+   * How long a request with no deadline may wait for its answer to begin. The endpoint sends the head of a stream
+   * at once, and of a one-shot exec within one heartbeat, so a longer silence is no answer. Never a limit on the
+   * body: a command may say nothing for hours after its head.
+   */
+  private headLimitMs({ body, heartbeatSeconds }: Request): number {
+    const beat = heartbeatSeconds === undefined
+      ? 0
+      : silenceMs(heartbeatSeconds);
+    // `fetch` does not say when a body has left, so a large one (an exec's stdin) has the time an upload has.
+    const upload =
+      typeof body !== "function" && (body?.length ?? 0) > LARGE_BODY
+        ? TRANSFER_TIMEOUT_MS
+        : 0;
+    return Math.max(this.headTimeoutMs + this.grace, beat, upload);
+  }
+
   private async send(
     url: string,
     r: Request,
@@ -539,8 +564,10 @@ export class HttpTransport implements Transport {
       deadlineMs,
       signal,
       heartbeatSeconds,
-      overdue = `no answer within ${deadlineMs} ms`,
     } = r;
+    // The limit of the whole exchange, else only of the wait for the response's head.
+    const limitMs = deadlineMs ?? this.headLimitMs(r);
+    const overdue = r.overdue ?? `no answer within ${limitMs} ms`;
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
     }
@@ -564,12 +591,10 @@ export class HttpTransport implements Transport {
       res?.body?.cancel().catch(() => {});
     };
     signal?.addEventListener("abort", onCallerAbort, { once: true });
-    const cancel = deadlineMs === undefined
-      ? () => {}
-      : after(deadlineMs, () => {
-        timedOut = true;
-        ctl.abort();
-      });
+    const cancel = after(limitMs, () => {
+      timedOut = true;
+      ctl.abort();
+    });
     const detach = () => {
       cancel();
       signal?.removeEventListener("abort", onCallerAbort);
@@ -582,7 +607,7 @@ export class HttpTransport implements Transport {
           ? {}
           : typeof r.body === "function"
           // A streamed body must say it sends before it reads.
-          ? { body: r.body(), duplex: "half" }
+          ? { body: r.body(), duplex: "half", ...streamed() }
           : { body: asBody(r.body) }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
@@ -608,6 +633,8 @@ export class HttpTransport implements Transport {
         : new TransportError(detail, { cause: e });
     }
     const response = res;
+    // It was answered: with no deadline, the body takes as long as it takes.
+    if (deadlineMs === undefined) cancel();
     return {
       res: response,
       overdue,
@@ -2043,7 +2070,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<StdinWritten> {
     return writeThroughKernel(
       id,
@@ -2051,6 +2078,7 @@ class HttpJobs implements JobOps {
       data.length,
       (from) =>
         this.writeOnce(scope, id, from, data.subarray(from - at), eof, req),
+      req?.signal,
     );
   }
 
@@ -2061,7 +2089,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<Sent> {
     const query: Operations["writeJobStdin"]["parameters"]["query"] = {
       scope,
@@ -2078,6 +2106,7 @@ class HttpJobs implements JobOps {
         method: "POST",
         body: data,
         headers: { "content-type": "application/octet-stream" },
+        signal: req?.signal,
         ...this.t.limits(),
         ...headers,
       });
@@ -2242,36 +2271,77 @@ const wireCount = (v: unknown): v is number =>
 const int32 = (v: unknown): v is number =>
   typeof v === "number" && (v | 0) === v;
 
-/** The codes of a connection that was never made: refused, no route, a name that does not resolve. */
+/**
+ * What a streamed body asks of `fetch` under Node (undici). Without it, undici 7.24 (Node 24.15) fails a `401` to any
+ * streamed body as a network error, to send it again with credentials it does not have: the caller would be told the
+ * outcome is unknown, and a token would not be renewed. This client sends no cookies; its token is a header.
+ */
+function streamed(): { credentials?: "omit" } {
+  return typeof process !== "undefined" && process.versions?.undici
+    ? { credentials: "omit" }
+    : {};
+}
+
+/**
+ * The codes of a connection that was never made, so that no byte of the request left. The list is closed: a `true`
+ * that is wrong would have a caller run something twice, so anything not on it stays an unknown outcome.
+ */
 const NEVER_CONNECTED = new Set([
   "ECONNREFUSED",
+  // The name did not resolve.
   "ENOTFOUND",
   "EAI_AGAIN",
-  "ENETUNREACH",
+  // Node's `fetch`: the connect took too long.
+  "UND_ERR_CONNECT_TIMEOUT",
+  // The server's certificate was not accepted: checked in the TLS handshake, before any request byte.
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  // Alerts a server sends only in a handshake: no version or cipher in common.
+  "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION",
+  "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+  "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE",
+]);
+
+/** Codes a connection that was made can fail with too: they count only from the `connect` call itself. */
+const NEVER_CONNECTED_AT_CONNECT = new Set([
+  "EADDRNOTAVAIL",
   "EHOSTUNREACH",
+  "ENETDOWN",
+  "ENETUNREACH",
+  "ETIMEDOUT",
 ]);
 
 /** What a runtime's `fetch` says about a connection it could not make. */
 interface NetworkError {
   code: string;
+  syscall: string;
   cause: unknown;
   errors: unknown[];
   message: string;
 }
 
+/**
+ * Whether what `fetch` rejected with says that no connection was made. The first error down the `cause` chain that
+ * has a `code` decides; several addresses tried (`errors`) must all say so.
+ */
 function neverConnected(e: unknown, depth = 0): boolean {
   if (typeof e !== "object" || e === null || depth > 4) return false;
-  const { code, cause, errors, message }: Unchecked<NetworkError> = e;
-  if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
-  // A runtime that names the code only in its message; `bad port` is fetch refusing a port it will not
-  // connect to (1, among others): nothing was sent.
-  if (
-    typeof message === "string"
-    && [...NEVER_CONNECTED, "bad port"].some((c) => message.includes(c))
-  ) return true;
-  if (neverConnected(cause, depth + 1)) return true;
-  return Array.isArray(errors)
-    && errors.some((x) => neverConnected(x, depth + 1));
+  const { code, syscall, cause, errors, message }: Unchecked<NetworkError> = e;
+  if (Array.isArray(errors) && errors.length > 0) {
+    return errors.every((x) => neverConnected(x, depth + 1));
+  }
+  if (typeof code === "string") {
+    return NEVER_CONNECTED.has(code)
+      || (syscall === "connect" && NEVER_CONNECTED_AT_CONNECT.has(code));
+  }
+  // `fetch` refusing a port it will not connect to (1, among others) names no code.
+  return message === "bad port" || neverConnected(cause, depth + 1);
 }
 
 /** One line of a job stream, read for the facts the kernel decides on. Never throws. */

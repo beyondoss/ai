@@ -11,6 +11,7 @@ import {
   Sandbox,
   SandboxGoneError,
   SessionEndedError,
+  StdinAbortedError,
   TimeoutError,
 } from "../src/index.js";
 import type { Job, PtyJob } from "../src/job.js";
@@ -371,6 +372,96 @@ d(
       expect(new TextDecoder().decode(all.stderr)).toBe("err\n");
       await job.remove();
     });
+
+    it("removeEnded leaves a job that took the id after it looked, and its output", async () => {
+      const name = scope();
+      const sb = await connect(name);
+      const old = await sb.jobs.start("echo", ["old"], { id: "again" });
+      await old.wait();
+      let swapped = false;
+      const between: typeof fetch = async (input, init) => {
+        const res = await fetch(input, init);
+        const url = new URL(String(input));
+        if (
+          !swapped && url.pathname.endsWith("/v1/jobs")
+          && url.searchParams.get("scope") === name
+        ) {
+          // Between the list and the remove: the job goes, the id is used again, and that job ends.
+          const body = await res.arrayBuffer();
+          swapped = true;
+          await old.remove();
+          const fresh = await sb.jobs.start("echo", ["new"], { id: "again" });
+          await fresh.wait();
+          return new Response(body, res);
+        }
+        return res;
+      };
+      const jobs = new Jobs(
+        new HttpTransport({
+          url: execd!.url,
+          token: execd!.token,
+          fetch: between,
+        }),
+        name,
+      );
+      expect(await jobs.removeEnded()).toEqual([]);
+      expect(swapped).toBe(true);
+      const kept = await (await sb.jobs.get("again")).collect();
+      expect(new TextDecoder().decode(kept.stdout)).toBe("new\n");
+    });
+
+    it(
+      "an aborted write to a job that is not reading leaves a stream the next write continues",
+      async () => {
+        const sb = await connect(scope());
+        const job = await sb.jobs.start("sh", ["-c", "sleep 3; cat"], {
+          stdin: true,
+        });
+        const began = Date.now();
+        const e = await job.stdin.write(new Uint8Array(128 * 1024).fill(0x61), {
+          signal: AbortSignal.timeout(300),
+        }).then(() => "resolved", (e: unknown) => e);
+        expect(Date.now() - began).toBeLessThan(2_000);
+        expect(e).toBeInstanceOf(StdinAbortedError);
+        const { written } = e as StdinAbortedError;
+        const applied = await job.stdin.position();
+        expect(applied).toBeGreaterThanOrEqual(written);
+        expect(applied).toBeLessThan(128 * 1024);
+        await job.stdin.write("END");
+        await job.stdin.end();
+        const out = new TextDecoder().decode((await job.collect()).stdout);
+        expect(out.length).toBe(applied + 3);
+        expect(out).toBe("a".repeat(applied) + "END");
+      },
+      20_000,
+    );
+
+    it(
+      "a terminal that is not reading takes a stopped write later, and no other write before that",
+      async () => {
+        const sb = await connect(scope());
+        const size = 32 * 1024;
+        const job = await sb.jobs.start(
+          "sh",
+          ["-c", "stty raw -echo; echo ready; sleep 3; head -c 32769 | wc -c"],
+          { pty: { cols: 80, rows: 24 } },
+        );
+        await job.waitForOutput("ready");
+        const e = await job.stdin.write(new Uint8Array(size).fill(0x61), {
+          signal: AbortSignal.timeout(500),
+        }).then(() => "resolved", (e: unknown) => e);
+        expect(e).toBeInstanceOf(StdinAbortedError);
+        await expect(job.stdin.write("b")).rejects.toMatchObject({
+          kind: "conflict",
+        });
+        await expect.poll(() => job.stdin.position(), { timeout: 10_000 }).toBe(
+          size,
+        );
+        await job.stdin.write("b");
+        await job.waitForOutput("32769", { timeoutMs: 10_000 });
+      },
+      30_000,
+    );
   },
 );
 

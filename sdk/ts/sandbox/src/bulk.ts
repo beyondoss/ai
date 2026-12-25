@@ -324,12 +324,28 @@ function unsafeMember(name: Uint8Array, why: string): SandboxError {
  * A name or link target read the way rule 1 reads it: the components below the root, as the bytes they are (a Linux
  * name need not be UTF-8, and `/` and `.` are the same bytes in any of them).
  */
-function components(name: Uint8Array): Uint8Array[] | string {
+function components(
+  name: Uint8Array,
+  windows: boolean,
+): Uint8Array[] | string {
   if (name.includes(0)) return "it has a NUL";
   if (name[0] === 0x2f) return "it is absolute";
   const out = split(name);
-  return out.some(isParent) ? "it has a \"..\" component" : out;
+  if (out.some(isParent)) return "it has a \"..\" component";
+  return windows && out.some(notWindowsName)
+    ? "Windows has no such name"
+    : out;
 }
+
+/**
+ * What Windows takes for something other than a file of that name: `\` is a separator, `:` a drive or a stream, a
+ * trailing dot or space is dropped, and a device's name is the device.
+ */
+const NOT_WINDOWS_NAME =
+  /[\x00-\x1f<>:"|?*\\]|[. ]$|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9]) *(\.|$)/i;
+
+const notWindowsName = (c: Uint8Array): boolean =>
+  !isParent(c) && NOT_WINDOWS_NAME.test(Buffer.from(c).toString("latin1"));
 
 const isParent = (c: Uint8Array): boolean =>
   c.length === 2 && c[0] === 0x2e && c[1] === 0x2e;
@@ -385,9 +401,11 @@ export class Extractor implements TarSink {
   private skipped = new Set<string>();
 
   private readonly root: string;
+  private readonly windows: boolean;
 
-  constructor(root: string) {
+  constructor(root: string, windows = process.platform === "win32") {
     this.root = root;
+    this.windows = windows;
   }
 
   /** Make every directory above the last of `comps` a real directory; the member's path. */
@@ -446,8 +464,10 @@ export class Extractor implements TarSink {
    */
   private leadsOut(target: Uint8Array, at: Uint8Array[]): boolean {
     if (target[0] === 0x2f) return true;
+    const comps = split(target);
+    if (this.windows && comps.some(notWindowsName)) return true;
     const here = [...at];
-    for (const c of split(target)) {
+    for (const c of comps) {
       if (!isParent(c)) {
         here.push(c);
       } else if (
@@ -482,7 +502,7 @@ export class Extractor implements TarSink {
   }
 
   begin(e: TarEntry): void {
-    const comps = components(e.name);
+    const comps = components(e.name, this.windows);
     if (typeof comps === "string") throw unsafeMember(e.name, comps);
     if (comps.length === 0) {
       // The root: sets nothing on the directory the caller chose.
@@ -545,7 +565,7 @@ export class Extractor implements TarSink {
         let out = this.leadsOut(e.link, []);
         let tkey = "";
         if (!out) {
-          const target = components(e.link);
+          const target = components(e.link, this.windows);
           if (typeof target === "string") {
             throw unsafeMember(e.name, `its link target is unsafe: ${target}`);
           }

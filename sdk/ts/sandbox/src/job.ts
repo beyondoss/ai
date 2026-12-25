@@ -8,6 +8,7 @@ import {
   JobRunningError,
   OutputLostError,
   ProtocolError,
+  StdinAbortedError,
   TimeoutError,
 } from "./errors.js";
 import { held } from "./held.js";
@@ -197,10 +198,16 @@ export interface JobInfo {
  * `writeAt` is at your own position and is not queued.
  */
 export interface JobStdin {
-  /** Appends at the handle's position. */
-  write(data: Uint8Array | string): Promise<void>;
+  /**
+   * Appends at the handle's position. It waits as long as the job takes to read. `signal` stops the wait:
+   * {@link StdinAbortedError}.
+   */
+  write(
+    data: Uint8Array | string,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
   /** Closes stdin (wire `eof`). */
-  end(): Promise<void>;
+  end(options?: { signal?: AbortSignal }): Promise<void>;
   /** The bytes applied so far (asks the sandbox once, for a handle from `get` or `resume`). */
   position(): Promise<number>;
   /**
@@ -210,7 +217,7 @@ export interface JobStdin {
   writeAt(
     at: number,
     data: Uint8Array | string,
-    options?: { eof?: boolean },
+    options?: { eof?: boolean; signal?: AbortSignal },
   ): Promise<{ written: number; closed: boolean }>;
 }
 
@@ -400,10 +407,15 @@ export class Job {
   #written: number | undefined;
   /** The text of the output decoded up to `upto`: the bytes of a character that is not whole yet, per stream. */
   #text: TextState | undefined;
-  /** The stdin calls in order: the last one's end, and what failed those queued on this line. */
-  #line: { tail: Promise<void>; failed?: { error: unknown } } = {
-    tail: Promise.resolve(),
-  };
+  /** The stdin calls not yet over, in the order they were made: each can be failed before its turn. */
+  #queue = new Set<{ drop(error: unknown): void }>();
+  /** The end of the last stdin call's turn. */
+  #turn: Promise<void> = Promise.resolve();
+  /**
+   * A terminal whose write was stopped with its request out: the stream position that write ends at. Until the
+   * terminal holds that much it may still be taking it, and no other bytes have a known place.
+   */
+  #cut: number | undefined;
   /** The connection a `hold: true` start keeps open until {@link Job.keep}. */
   #hold: Hold | undefined;
 
@@ -440,17 +452,23 @@ export class Job {
     this.#term = at.pty === undefined ? undefined : { ...at.pty };
     this.#written = at.stdin === true ? 0 : undefined;
     this.stdin = {
-      write: (d) => {
+      write: (d, o) => {
         // Copied now: the caller's buffer is theirs again while this waits its turn.
         const bytes = typeof d === "string" ? utf8(d) : new Uint8Array(d);
-        return this.#inOrder(() => this.#write(bytes, false));
+        return this.#inOrder(
+          () => this.#write(bytes, false, o?.signal),
+          bytes.length,
+          o?.signal,
+        );
       },
-      end: () => this.#inOrder(() => this.#write(new Uint8Array(), true)),
+      end: (o) =>
+        this.#inOrder(
+          () => this.#write(new Uint8Array(), true, o?.signal),
+          0,
+          o?.signal,
+        ),
       position: () => this.#position0(),
-      writeAt: async (at2, d, o) => {
-        const w = await this.#writeAt(at2, d, o?.eof === true);
-        return w;
-      },
+      writeAt: (at2, d, o) => this.#writeAt(at2, d, o?.eof === true, o?.signal),
     };
   }
 
@@ -849,54 +867,138 @@ export class Job {
     });
   }
 
-  async #position0(): Promise<number> {
+  async #position0(signal?: AbortSignal): Promise<number> {
     if (this.#written !== undefined) return this.#written;
-    const w = await this.#writeAt(0, new Uint8Array(), false);
+    const w = await this.#writeAt(0, new Uint8Array(), false, signal);
     return w.written;
   }
 
-  /** Run `send` after the stdin calls made before it, unless one of those queued with it failed. */
-  #inOrder(send: () => Promise<void>): Promise<void> {
-    const line = this.#line;
-    const sent = line.tail.then(async () => {
-      if (line.failed !== undefined) {
-        const { error } = line.failed;
-        throw new ConflictError(
-          `job ${this.id}: stdin: not sent, because a write before it failed and these bytes would follow a hole (${
-            error instanceof Error ? error.message : String(error)
-          })`,
-          { cause: error },
+  /**
+   * Run `send` after the stdin calls made before it. When a call fails, the ones made before the failure was known
+   * fail with it, unsent. A call whose `signal` aborts before its turn fails there and then.
+   */
+  #inOrder(
+    send: () => Promise<void>,
+    length: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let waiting = true;
+      let over = false;
+      const me = {
+        drop: (error: unknown): void => {
+          over = true;
+          signal?.removeEventListener("abort", stop);
+          this.#queue.delete(me);
+          reject(error);
+        },
+      };
+      const fail = (error: unknown): void => {
+        this.#failBehind(me, error);
+        me.drop(error);
+      };
+      const stop = (): void => {
+        if (!waiting || over) return;
+        fail(
+          new StdinAbortedError(this.id, 0, true, length, {
+            cause: signal?.reason,
+          }),
         );
-      }
-      try {
-        await send();
-      } catch (error) {
-        line.failed = { error };
-        // A call made from now on was made knowing of the failure: it starts a new line.
-        this.#line = { tail: Promise.resolve() };
-        throw error;
-      }
+      };
+      this.#queue.add(me);
+      signal?.addEventListener("abort", stop, { once: true });
+      // Later, so that the calls made right after this one are queued behind it and fail with it.
+      if (signal?.aborted) queueMicrotask(stop);
+      this.#turn = this.#turn.then(async () => {
+        if (over) return;
+        waiting = false;
+        try {
+          await send();
+          this.#queue.delete(me);
+          resolve();
+        } catch (error) {
+          fail(error);
+        }
+      });
     });
-    line.tail = sent.catch(() => {});
-    return sent;
   }
 
-  async #write(data: Uint8Array, eof: boolean): Promise<void> {
-    const start = this.#written ?? await this.#position0();
-    await this.#writeAt(start, data, eof);
+  /** Fail every stdin call queued behind `failed`: its bytes would follow a hole. */
+  #failBehind(failed: { drop(error: unknown): void }, error: unknown): void {
+    let behind = false;
+    for (const call of this.#queue) {
+      if (behind) {
+        call.drop(
+          new ConflictError(
+            `job ${this.id}: stdin: not sent, because a write before it failed and these bytes would follow a hole (${
+              error instanceof Error ? error.message : String(error)
+            })`,
+            { cause: error },
+          ),
+        );
+      }
+      behind ||= call === failed;
+    }
+  }
+
+  async #write(
+    data: Uint8Array,
+    eof: boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    let start: number;
+    try {
+      start = await this.#position0(signal);
+    } catch (e) {
+      // Stopped while asking where the stream is: none of this call's bytes were sent.
+      if (e instanceof StdinAbortedError) {
+        throw new StdinAbortedError(this.id, 0, true, data.length, {
+          cause: e.cause,
+        });
+      }
+      throw e;
+    }
+    if (this.#cut !== undefined) {
+      throw new ConflictError(
+        `job ${this.id}: stdin: not sent, because the terminal may still be taking a write that was stopped, so these bytes have no known place; send them once position() reaches ${this.#cut}`,
+      );
+    }
+    await this.#writeAt(start, data, eof, signal);
   }
 
   async #writeAt(
     at: number,
     data: Uint8Array | string,
     eof: boolean,
+    signal: AbortSignal | undefined,
   ): Promise<{ written: number; closed: boolean }> {
     const bytes = typeof data === "string" ? utf8(data) : data;
-    const w = await this.calls.writeStdin(this.scope, this.id, at, bytes, eof, {
-      mark: this.mark,
-    });
-    this.#written = w.written;
-    return w;
+    try {
+      const w = await this.calls.writeStdin(
+        this.scope,
+        this.id,
+        at,
+        bytes,
+        eof,
+        { mark: this.mark, ...(signal === undefined ? {} : { signal }) },
+      );
+      if (this.#cut !== undefined && w.written >= this.#cut) {
+        this.#cut = undefined;
+      }
+      this.#written = this.#cut === undefined ? w.written : undefined;
+      return w;
+    } catch (e) {
+      // Unless nothing was sent, how much landed is unknown: the next write asks the sandbox first.
+      if (!(e instanceof StdinAbortedError && e.exact)) {
+        this.#written = undefined;
+        // execd stops a pipe's write with its request; a terminal's keeper goes on with what it was handed.
+        if (
+          e instanceof StdinAbortedError && this.#term !== undefined
+          && bytes.length > 0
+        ) this.#cut = Math.max(this.#cut ?? 0, at + bytes.length);
+      }
+      throw e;
+    }
   }
 }
 
