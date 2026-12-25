@@ -55,6 +55,7 @@ import {
   type RunResult,
   type SearchRouteQuery,
   silenceMs,
+  type StdinOptions,
   type StdinWritten,
   type StoppedProcess,
   type StreamOptions,
@@ -606,7 +607,7 @@ export class HttpTransport implements Transport {
           ? {}
           : typeof r.body === "function"
           // A streamed body must say it sends before it reads.
-          ? { body: r.body(), duplex: "half" }
+          ? { body: r.body(), duplex: "half", ...streamed() }
           : { body: asBody(r.body) }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
@@ -2069,7 +2070,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<StdinWritten> {
     return writeThroughKernel(
       id,
@@ -2077,6 +2078,7 @@ class HttpJobs implements JobOps {
       data.length,
       (from) =>
         this.writeOnce(scope, id, from, data.subarray(from - at), eof, req),
+      req?.signal,
     );
   }
 
@@ -2087,7 +2089,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<Sent> {
     const query: Operations["writeJobStdin"]["parameters"]["query"] = {
       scope,
@@ -2104,6 +2106,7 @@ class HttpJobs implements JobOps {
         method: "POST",
         body: data,
         headers: { "content-type": "application/octet-stream" },
+        signal: req?.signal,
         ...this.t.limits(),
         ...headers,
       });
@@ -2268,36 +2271,77 @@ const wireCount = (v: unknown): v is number =>
 const int32 = (v: unknown): v is number =>
   typeof v === "number" && (v | 0) === v;
 
-/** The codes of a connection that was never made: refused, no route, a name that does not resolve. */
+/**
+ * What a streamed body asks of `fetch` under Node (undici). Without it, undici 7.24 (Node 24.15) fails a `401` to any
+ * streamed body as a network error, to send it again with credentials it does not have: the caller would be told the
+ * outcome is unknown, and a token would not be renewed. This client sends no cookies; its token is a header.
+ */
+function streamed(): { credentials?: "omit" } {
+  return typeof process !== "undefined" && process.versions?.undici
+    ? { credentials: "omit" }
+    : {};
+}
+
+/**
+ * The codes of a connection that was never made, so that no byte of the request left. The list is closed: a `true`
+ * that is wrong would have a caller run something twice, so anything not on it stays an unknown outcome.
+ */
 const NEVER_CONNECTED = new Set([
   "ECONNREFUSED",
+  // The name did not resolve.
   "ENOTFOUND",
   "EAI_AGAIN",
-  "ENETUNREACH",
+  // Node's `fetch`: the connect took too long.
+  "UND_ERR_CONNECT_TIMEOUT",
+  // The server's certificate was not accepted: checked in the TLS handshake, before any request byte.
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  // Alerts a server sends only in a handshake: no version or cipher in common.
+  "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION",
+  "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+  "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE",
+]);
+
+/** Codes a connection that was made can fail with too: they count only from the `connect` call itself. */
+const NEVER_CONNECTED_AT_CONNECT = new Set([
+  "EADDRNOTAVAIL",
   "EHOSTUNREACH",
+  "ENETDOWN",
+  "ENETUNREACH",
+  "ETIMEDOUT",
 ]);
 
 /** What a runtime's `fetch` says about a connection it could not make. */
 interface NetworkError {
   code: string;
+  syscall: string;
   cause: unknown;
   errors: unknown[];
   message: string;
 }
 
+/**
+ * Whether what `fetch` rejected with says that no connection was made. The first error down the `cause` chain that
+ * has a `code` decides; several addresses tried (`errors`) must all say so.
+ */
 function neverConnected(e: unknown, depth = 0): boolean {
   if (typeof e !== "object" || e === null || depth > 4) return false;
-  const { code, cause, errors, message }: Unchecked<NetworkError> = e;
-  if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
-  // A runtime that names the code only in its message; `bad port` is fetch refusing a port it will not
-  // connect to (1, among others): nothing was sent.
-  if (
-    typeof message === "string"
-    && [...NEVER_CONNECTED, "bad port"].some((c) => message.includes(c))
-  ) return true;
-  if (neverConnected(cause, depth + 1)) return true;
-  return Array.isArray(errors)
-    && errors.some((x) => neverConnected(x, depth + 1));
+  const { code, syscall, cause, errors, message }: Unchecked<NetworkError> = e;
+  if (Array.isArray(errors) && errors.length > 0) {
+    return errors.every((x) => neverConnected(x, depth + 1));
+  }
+  if (typeof code === "string") {
+    return NEVER_CONNECTED.has(code)
+      || (syscall === "connect" && NEVER_CONNECTED_AT_CONNECT.has(code));
+  }
+  // `fetch` refusing a port it will not connect to (1, among others) names no code.
+  return message === "bad port" || neverConnected(cause, depth + 1);
 }
 
 /** One line of a job stream, read for the facts the kernel decides on. Never throws. */

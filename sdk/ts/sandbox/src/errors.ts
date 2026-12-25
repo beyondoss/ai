@@ -26,8 +26,8 @@ export class SandboxError extends Error {
   /** The HTTP status, for errors that came from a non-2xx answer. */
   status: number | undefined = undefined;
   /**
-   * `true`: a streamed write's body never left whole, so the file cannot have changed. `false` says nothing either
-   * way: the `code` does.
+   * `true`: the request cannot have been applied, because no connection was made ({@link ConnectError}) or a streamed
+   * write's body never left whole. `false` says nothing either way: the `code` does.
    */
   nothingWritten = false;
   /** @internal What the answer said (see {@link withAnswer}). */
@@ -167,16 +167,52 @@ export class TransportError extends SandboxError {
 }
 
 /**
- * The connection was never made: refused, no route, or the name did not resolve. Nothing was sent, so
- * nothing happened. A {@link TransportError}: a catch of that keeps working.
+ * A stdin `write`, `writeAt` or `end` whose `signal` aborted. `written` counts the bytes of this call that the sandbox
+ * said it took. With `exact` that is all there is: nothing of the call was sent. Without it `written` is a lower bound:
+ * a request was cut, and the sandbox may have taken more of it than it had said. `job.stdin.position()` asks.
+ */
+export class StdinAbortedError extends TransportError {
+  readonly written: number;
+  readonly exact: boolean;
+
+  constructor(
+    id: string,
+    written: number,
+    exact: boolean,
+    length: number,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      `job ${id}: stdin: aborted; ${
+        exact ? "nothing was sent" : `at least ${written}`
+      } of ${length} bytes${exact ? "" : " got in"}`,
+      options,
+    );
+    this.written = written;
+    this.exact = exact;
+    this.nothingWritten = exact;
+  }
+
+  override get hint(): string {
+    return this.exact
+      ? "Nothing was sent, so it is safe to send again."
+      : "Ask `position()` how far the stream got before sending any of these bytes again.";
+  }
+}
+
+/**
+ * The connection was never made: refused, no route, the name did not resolve, the connect timed out, or the TLS
+ * handshake failed. Nothing was sent, so nothing happened. A {@link TransportError}: a catch of that keeps working.
  */
 export class ConnectError extends TransportError {
+  override nothingWritten = true;
+
   override get retryable(): boolean {
     return true;
   }
 
   override get hint(): string | undefined {
-    return "Nothing was sent: check the URL, then send it again.";
+    return "Nothing was sent, so it is safe to send again. If it keeps failing, check the URL.";
   }
 }
 

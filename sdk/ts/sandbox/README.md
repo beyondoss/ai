@@ -91,8 +91,8 @@ A read or list gives up after 120 s of silence; a write or upload after 600 s.
 `write` takes a string, bytes or a `ReadableStream<Uint8Array>`. A stream is sent as it is read, never held whole, and
 no length is needed. It can be sent once: the call takes it (it stays locked), closes it however the call ends and never
 retries, not even on a `401`; a token function is asked before each such write. If the stream fails, its own error is
-thrown and nothing is written. Any other error has `nothingWritten: true` when the body never left whole, so the file
-cannot have changed; `false` says nothing either way, and `code` does.
+thrown and nothing is written. Any other error has `nothingWritten: true` when the body never left whole, or no
+connection was made, so the file cannot have changed; `false` says nothing either way, and `code` does.
 
 A stream goes in frames that say where it ends, since over HTTP/2 `fetch` can deliver a body that broke as a whole one.
 An execd too old for that refuses it (`InvalidRequestError`); it is not sent another way.
@@ -153,6 +153,28 @@ that takes a `mark` on `signal` and `stdin`; an older one refuses those calls.
 `stdin.write` and `stdin.end` of one handle go out in the order you call them, one at a time, so you need not await each.
 When one fails, the ones queued behind it fail with `ConflictError` and send nothing. Two handles of one job do not share
 that order, and `writeAt` is at your own position.
+
+A write waits as long as the job takes to read its input. A job that never reads keeps it waiting for as long as it
+lives. To stop waiting, pass `signal` to `write`, `writeAt` or `end`:
+
+```ts
+await job.stdin.write(data, { signal: AbortSignal.timeout(10_000) });
+```
+
+The call ends at once with `StdinAbortedError` (a `TransportError`) and closes its connection. The job runs on.
+
+- `written` counts the bytes of this call that the sandbox said it took.
+- `exact: true` means nothing was sent: `written` is 0.
+- `exact: false` means `written` is a lower bound. The sandbox may have taken more. `position()` asks it.
+
+The next `write` on the handle asks the sandbox where the stream is and goes there. The bytes the stopped call got in
+stay in the stream, ahead of it. This relies on execd seeing the closed connection before the next request, as it does
+over a direct connection.
+
+A terminal keeps taking the bytes it was handed after the call is stopped. Until it has taken all of them, `write` is
+`ConflictError` and sends nothing. The message names the position to wait for.
+If `position()` never gets there, the rest did not arrive. `sb.jobs.get(id)` gives a new handle that writes where the
+terminal is.
 
 | call                                                                                                                                   | what it does                                                                                                                                                                           |
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -280,6 +302,7 @@ Every wire op is one level down, under the wire's names, with nothing hidden: `s
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
 `read` of a job that is not there answers
 `state: "gone"`. The calls are execd's `/v1` routes; a many-ids call is one request per job, 16 at a time.
+`writeStdin` takes a `signal` too; a transport of your own must honour it, or `stdin` calls cannot be stopped.
 
 An execd from before `/v1` is refused (`not_offered`) wherever it would do something it was not asked: a job start, or a
 command with `env`. The transport asks once (`GET /v1/jobs`).
@@ -345,6 +368,12 @@ asks for one, but one that ignores `retainBytes` cannot be told apart.
 Every failure also has a `code` (the sandbox's own, such as `name_taken` or `directory_not_empty`, else the `kind`), a
 `hint` when there is something to say, and `retryable`: true only when the sandbox did nothing (429, 503) or the
 connection was never made. `retryAfterS` is the `Retry-After` it sent.
+
+A connection that was never made is a `ConnectError` (a `TransportError`) with `nothingWritten: true`: nothing was
+sent, so it is safe to send again. That covers a refused connection, a name that does not resolve, a connect timeout,
+and a rejected certificate or TLS handshake. It is decided from the error's `code`, against a fixed list. A reset or a
+cut connection is a plain `TransportError`: the outcome is unknown. So is anything the list does not know, such as
+Bun's `EPROTO` for a failed handshake.
 
 Every failure is a `SandboxError` with `kind` and `detail`, using the spec's vocabulary: `not_found`, `is_directory`,
 `not_a_directory`, `permission_denied`, `io` (a command ran and failed), `invalid_query`, `conflict`, `too_large` (the answer

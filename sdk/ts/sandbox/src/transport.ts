@@ -165,6 +165,15 @@ export interface MarkOptions extends ReqOptions {
   mark?: string;
 }
 
+/** Options of `writeStdin`. */
+export interface StdinOptions extends MarkOptions {
+  /**
+   * Stop waiting. The call then closes its connection and ends at once with {@link StdinAbortedError}, which says how
+   * much of the write got in. It never touches the job.
+   */
+  signal?: AbortSignal;
+}
+
 /** Options of an op on several jobs. */
 export interface MarksOptions extends ReqOptions {
   /** Per id, the mark of the incarnation the request means; a job with another mark is left alone. */
@@ -460,7 +469,7 @@ export interface JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<StdinWritten>;
   /** Set a terminal job's size (wire op `resize`); absolute, so a retry is idempotent. */
   resize(
