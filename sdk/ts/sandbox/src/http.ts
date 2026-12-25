@@ -90,6 +90,8 @@ const JOB_OP_TIMEOUT_MS = 30_000;
 const FILE_TIMEOUT_MS = 120_000;
 /** The most a write or an upload may take, answer included: its body is as large as the file. */
 const TRANSFER_TIMEOUT_MS = 600_000;
+/** A request body past this is an upload: the wait for its answer includes sending it. */
+const LARGE_BODY = 1024 * 1024;
 /** The most a stat, listing or search answer may hold: 10,000 matches of 500 characters fit. */
 const FILE_ANSWER_CAP = 64 * 1024 * 1024;
 /** Room for the JSON around two base64 strings. */
@@ -201,6 +203,11 @@ export class HttpTransport implements Transport {
   private readonly fetchFn: typeof fetch;
   /** This endpoint was seen to serve `/v1`. */
   private v1: Promise<void> | undefined;
+  /**
+   * A request with no deadline of its own is given this plus the grace to be answered ({@link HttpTransport.send}).
+   * A field only so tests can shorten it. @internal
+   */
+  headTimeoutMs: number = JOB_OP_TIMEOUT_MS;
 
   constructor(options: HttpTransportOptions) {
     this.url = options.url;
@@ -363,7 +370,7 @@ export class HttpTransport implements Transport {
       body: JSON.stringify(body),
       signal,
     };
-    if (timeoutMs !== undefined) {
+    if (timeoutMs !== undefined && timeoutMs !== Infinity) {
       request.deadlineMs = timeoutMs + this.grace;
       request.overdue = this.overdue(timeoutMs);
     }
@@ -530,6 +537,23 @@ export class HttpTransport implements Transport {
     return this.request(url.href, r);
   }
 
+  /**
+   * How long a request with no deadline may wait for its answer to begin. The endpoint sends the head of a stream
+   * at once, and of a one-shot exec within one heartbeat, so a longer silence is no answer. Never a limit on the
+   * body: a command may say nothing for hours after its head.
+   */
+  private headLimitMs({ body, heartbeatSeconds }: Request): number {
+    const beat = heartbeatSeconds === undefined
+      ? 0
+      : silenceMs(heartbeatSeconds);
+    // `fetch` does not say when a body has left, so a large one (an exec's stdin) has the time an upload has.
+    const upload =
+      typeof body !== "function" && (body?.length ?? 0) > LARGE_BODY
+        ? TRANSFER_TIMEOUT_MS
+        : 0;
+    return Math.max(this.headTimeoutMs + this.grace, beat, upload);
+  }
+
   private async send(
     url: string,
     r: Request,
@@ -539,8 +563,10 @@ export class HttpTransport implements Transport {
       deadlineMs,
       signal,
       heartbeatSeconds,
-      overdue = `no answer within ${deadlineMs} ms`,
     } = r;
+    // The limit of the whole exchange, else only of the wait for the response's head.
+    const limitMs = deadlineMs ?? this.headLimitMs(r);
+    const overdue = r.overdue ?? `no answer within ${limitMs} ms`;
     if (signal?.aborted) {
       throw new TransportError(`exec endpoint ${this.url}: aborted`);
     }
@@ -564,12 +590,10 @@ export class HttpTransport implements Transport {
       res?.body?.cancel().catch(() => {});
     };
     signal?.addEventListener("abort", onCallerAbort, { once: true });
-    const cancel = deadlineMs === undefined
-      ? () => {}
-      : after(deadlineMs, () => {
-        timedOut = true;
-        ctl.abort();
-      });
+    const cancel = after(limitMs, () => {
+      timedOut = true;
+      ctl.abort();
+    });
     const detach = () => {
       cancel();
       signal?.removeEventListener("abort", onCallerAbort);
@@ -608,6 +632,8 @@ export class HttpTransport implements Transport {
         : new TransportError(detail, { cause: e });
     }
     const response = res;
+    // It was answered: with no deadline, the body takes as long as it takes.
+    if (deadlineMs === undefined) cancel();
     return {
       res: response,
       overdue,
