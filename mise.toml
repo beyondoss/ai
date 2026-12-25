@@ -113,6 +113,14 @@ description = "execd's memory limit: its Pss idle, after a burst of programs and
 depends = ["build:execd-memory"]
 run = "python3 -I crates/execd/benches/memory.py --bin target/$(uname -m)-unknown-linux-musl/release/execd --scenarios gate --n 1 --no-thp"
 
+[tasks."execd:start-layout"]
+description = "Rewrite crates/execd/start.ld, the functions execd runs from its start to idle (x86_64). When the `execd memory` check says idle grew and start-up code changed."
+run = """
+t="$(uname -m)-unknown-linux-musl"
+CARGO_PROFILE_RELEASE_STRIP=false mise run build:execd-memory
+python3 -I crates/execd/scripts/start-layout.py "target/$t/release/execd"
+"""
+
 [tasks."test:execd-answer-mutants"]
 description = "Red runs for the list/read answer differential (crates/execd/src/jobs.rs, `answer_tests`): eight mutants of the wire — a field dropped, a key renamed, keys reordered, a value retyped, a number reformatted, a null lost, the `more` count dropped, empty `stderr_ranges` sent — must each turn it red. Green only when every one does."
 run = "python3 crates/execd/scripts/answer-mutants.py"
