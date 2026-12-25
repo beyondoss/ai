@@ -844,7 +844,11 @@ mod tests {
 
     #[test]
     fn a_write_with_no_position_takes_the_stream_and_goes_on_from_there() {
-        let st = WState::new(None, 4, false, None).unwrap();
+        let st = WState {
+            take: true,
+            placed: false,
+            ..s(0, 4)
+        };
         let (st, out) = wstep(st, WEvent::Go, 0, 0);
         assert_eq!(out, vec![WAction::Take]);
         let mut given = ok(10);
