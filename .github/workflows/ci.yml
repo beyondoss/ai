@@ -932,7 +932,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   # The TypeScript SDK (sdk/ts) on Node 22, 24 and 26 (readline splits lines on U+2028 from Node 24 on;
-  # the driver must not, driver-serve.ts) and the Python SDK (sdk/python/sandbox), on one runner.
+  # the driver must not, driver-serve.ts) and the Python SDK (sdk/python/execd), on one runner.
   # Both run their loopback tests against a real execd built here. Each half runs whatever the others
   # did (`!cancelled()`), so one failure does not hide another's result.
   sdks:

@@ -518,9 +518,15 @@ export interface components {
         };
         /** @description One NDJSON line. A frame with no known member is a heartbeat (`{}`); ignore unknown members. Exactly one final frame (`exit_code`, `signal` or `timed_out` for exec; `exit_code` or `signal` with `ended`, or `error`, for a job), then the body ends. Closing an exec or held-start connection kills the group; closing a follow never does. */
         Frame: {
-            /** @description Output bytes, base64. Never empty. */
+            /**
+             * Format: byte
+             * @description Output bytes, base64. Never empty.
+             */
             stdout?: string;
-            /** @description Output bytes, base64. Never empty. */
+            /**
+             * Format: byte
+             * @description Output bytes, base64. Never empty.
+             */
             stderr?: string;
             /** @description The shell exited but its process group still has a live member. */
             shell_exit?: number;

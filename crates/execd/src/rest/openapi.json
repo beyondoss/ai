@@ -4142,11 +4142,13 @@
         "properties": {
           "stdout": {
             "type": "string",
-            "description": "Output bytes, base64. Never empty."
+            "description": "Output bytes, base64. Never empty.",
+            "format": "byte"
           },
           "stderr": {
             "type": "string",
-            "description": "Output bytes, base64. Never empty."
+            "description": "Output bytes, base64. Never empty.",
+            "format": "byte"
           },
           "shell_exit": {
             "type": "integer",

@@ -1648,15 +1648,18 @@ fn classify_search_failure(stderr: &str, root: &str) -> SearchFailure {
     };
     // The root's own error is `PROGRAM: ROOT: [IO error for operation on ROOT: ]No such file or
     // directory`; a path under the root carries more path after ROOT, so matching the exact
-    // `: ROOT: ` form tells them apart.
+    // `: ROOT: ` form tells them apart. ripgrep before 14 names no program: its record starts at ROOT.
     let root_prefix = format!(": {root}: ");
+    let bare_prefix = format!("{root}: ");
     let io_prefix = format!("IO error for operation on {root}: ");
+    let missing = |rest: &str| {
+        let rest = rest.strip_prefix(&io_prefix).unwrap_or(rest);
+        rest.starts_with("No such file or directory") || rest.starts_with("Not a directory")
+    };
     if let Some(r) = records.iter().find(|r| {
-        r.match_indices(&root_prefix).any(|(at, _)| {
-            let rest = &r[at + root_prefix.len()..];
-            let rest = rest.strip_prefix(&io_prefix).unwrap_or(rest);
-            rest.starts_with("No such file or directory") || rest.starts_with("Not a directory")
-        })
+        r.strip_prefix(&bare_prefix).is_some_and(missing)
+            || r.match_indices(&root_prefix)
+                .any(|(at, _)| missing(&r[at + root_prefix.len()..]))
     }) {
         return SearchFailure::MissingRoot((*r).to_string());
     }
@@ -2260,6 +2263,9 @@ mod tests {
             "rg: /work/proj: No such file or directory (os error 2)",
             "rg: /work/proj: IO error for operation on /work/proj: No such file or directory (os error 2)",
             "grep: /work/proj: No such file or directory",
+            // ripgrep 13
+            "/work/proj: No such file or directory (os error 2)",
+            "/work/proj: Not a directory (os error 20)",
         ] {
             assert!(
                 matches!(
@@ -2278,6 +2284,10 @@ mod tests {
         assert!(note.starts_with("2 path(s)"), "{note}");
         assert!(matches!(
             classify_search_failure("grep: /work/proj/x: No such file or directory", root),
+            SearchFailure::Skipped(_)
+        ));
+        assert!(matches!(
+            classify_search_failure("/work/proj/x: No such file or directory (os error 2)", root),
             SearchFailure::Skipped(_)
         ));
     }
