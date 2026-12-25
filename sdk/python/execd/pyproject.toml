@@ -75,6 +75,9 @@ ignore = [
 # The old modules, until they are deleted: TimeoutError and NotADirectoryError are their names (and match
 # the TypeScript SDK). They intentionally shadow the stdlib exceptions of the same name.
 [tool.ruff.lint.per-file-ignores]
+# `id` is the job's id in the public surface, as `handle.id`.
+"src/beyond_execd/_async/jobs.py" = ["A002"]
+"src/beyond_execd/_sync/jobs.py" = ["A002"]
 "src/beyond_execd/_errors_old.py" = ["A001"]
 "src/beyond_execd/_fs.py" = ["A004"]
 "src/beyond_execd/_held.py" = ["A004"]

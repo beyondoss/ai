@@ -17,11 +17,19 @@ from beyond_execd import (
     AsyncSandbox,
     AuthError,
     BusyError,
+    ConflictError,
     ConnectError,
+    DiskFullError,
+    EndedBeforeOutputError,
     EndpointError,
     ExecdError,
     InvalidRequestError,
+    JobExistsError,
+    JobGoneError,
+    JobRunningError,
+    KeyConflictError,
     NotOfferedError,
+    OutputLostError,
     PermissionDeniedError,
     ProtocolError,
     RemoteFileNotFoundError,
@@ -30,23 +38,17 @@ from beyond_execd import (
     RemoteNotADirectoryError,
     RequestTimeoutError,
     Sandbox,
-    TooLargeError,
-    TransportError,
-)
-from beyond_execd._async.transport import AsyncTransport
-from beyond_execd._errors_old import (
-    DiskFullError,
-    JobExistsError,
-    JobGoneError,
-    JobRunningError,
-    KeyConflictError,
-    SandboxError,
     SandboxGoneError,
     SessionEndedError,
     StdinClosedError,
     StdinGapError,
+    StdinTimeoutError,
+    TooLargeError,
+    TransportError,
+    WaitTimeoutError,
 )
-from beyond_execd._jobcalls import AsyncJobCalls, JobCalls
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._errors_old import SandboxError
 from beyond_execd._models_old import Capabilities
 from beyond_execd._sync.transport import Transport
 from beyond_execd.atransport import AsyncHttpTransport
@@ -107,31 +109,37 @@ class Unsupported(SandboxError):
     kind = "unsupported"
 
 
-def _code(e: SandboxError) -> str | None:
+def _code(e: ExecdError) -> str | None:
     """The job condition of an error, by its class (DRIVER.md, ``job_errors``)."""
-    if isinstance(e, JobGoneError):
-        return "job_gone"
-    if isinstance(e, SandboxGoneError):
-        return "sandbox_gone"
-    if isinstance(e, SessionEndedError):
-        return "session_ended"
-    if isinstance(e, JobExistsError):
-        return "job_exists"
-    if isinstance(e, KeyConflictError):
-        return "key_conflict"
-    if isinstance(e, DiskFullError):
-        return "disk_full"
-    if isinstance(e, JobRunningError):
-        return "job_running"
     if isinstance(e, StdinClosedError):
-        return "stdin_never_opened" if e.reason == "never_opened" else "stdin_closed"
-    if isinstance(e, StdinGapError):
-        return "stdin_gap"
-    return None
+        return "stdin_never_opened" if e.code == "no_stdin" else "stdin_closed"
+    return next((code for cls, code in _CODES if isinstance(e, cls)), None)
+
+
+_CODES: tuple[tuple[type[ExecdError], str], ...] = (
+    (JobGoneError, "job_gone"),
+    (SandboxGoneError, "sandbox_gone"),
+    (SessionEndedError, "session_ended"),
+    (JobExistsError, "job_exists"),
+    (KeyConflictError, "key_conflict"),
+    (DiskFullError, "disk_full"),
+    (JobRunningError, "job_running"),
+    (StdinGapError, "stdin_gap"),
+    (OutputLostError, "output_lost"),
+)
 
 
 #: The scenarios' word for each error of the new surface, the narrower class first.
 _KINDS: tuple[tuple[type[ExecdError], str], ...] = (
+    (JobGoneError, "not_found"),
+    (SandboxGoneError, "not_found"),
+    (SessionEndedError, "not_found"),
+    (DiskFullError, "io"),
+    (OutputLostError, "output_lost"),
+    (WaitTimeoutError, "timeout"),
+    (StdinTimeoutError, "timeout"),
+    (EndedBeforeOutputError, "conflict"),
+    (ConflictError, "conflict"),
     (ConnectError, "transport"),
     (TransportError, "transport"),
     (RequestTimeoutError, "timeout"),
@@ -153,16 +161,16 @@ _KINDS: tuple[tuple[type[ExecdError], str], ...] = (
 def _failure(e: Exception) -> Answer:
     if isinstance(e, ExecdError):
         kind = next((k for cls, k in _KINDS if isinstance(e, cls)), "endpoint")
-        return {"kind": kind, "detail": e.message}
-    if isinstance(e, SandboxError):
         code = _code(e)
         written = e.written if isinstance(e, (StdinClosedError, StdinGapError)) else None
         return {
-            "kind": e.kind,
-            "detail": e.detail,
+            "kind": kind,
+            "detail": e.message,
             **({} if code is None else {"code": code}),
             **({} if written is None else {"written": written}),
         }
+    if isinstance(e, SandboxError):
+        return {"kind": e.kind, "detail": e.detail}
     traceback.print_exception(e, file=sys.stderr)
     return {"kind": "io", "detail": f"driver bug: {type(e).__name__}: {e}"}
 
@@ -277,8 +285,8 @@ class Driver:
                 token, new_token = shared.one_client(), shared.one_client()
             transport = HttpTransport(self._url, token)
             sb = OldSandbox(transport, override=self._override)
-            new = Sandbox(Transport(self._url, token=new_token))
-            self._client = SyncClient(new, sb, JobCalls(transport))
+            own = Transport(self._url, token=new_token)
+            self._client = SyncClient(Sandbox(own), own, sb)
         return self._client
 
     def _async(self) -> AsyncClient:
@@ -290,8 +298,8 @@ class Driver:
                 token, new_token = shared.one_client(), shared.one_client()
             transport = AsyncHttpTransport(self._url, token)
             sb = OldAsyncSandbox(transport, override=self._override)
-            new = AsyncSandbox(AsyncTransport(self._url, token=new_token))
-            self._aclient = AsyncClient(new, sb, AsyncJobCalls(transport))
+            own = AsyncTransport(self._url, token=new_token)
+            self._aclient = AsyncClient(AsyncSandbox(own), own, sb)
         return self._aclient
 
     async def aclose(self) -> None:
@@ -321,7 +329,7 @@ class Driver:
             elif op == "capabilities":
                 answer = _capabilities(self._sync().sb.capabilities())
             elif op in HANDLE_OPS:
-                answer = self._handles.run(op, raw, self._sync().sb)
+                answer = self._handles.run(op, raw, self._sync().new)
             else:
                 # Decoded before connecting, so a bad payload is never a transport error.
                 plan = PLANS[op](raw)
@@ -342,7 +350,7 @@ class Driver:
             elif op == "capabilities":
                 answer = _capabilities(await self._async().sb.capabilities())
             elif op in HANDLE_OPS:
-                answer = await self._ahandles.run(op, raw, self._async().sb)
+                answer = await self._ahandles.run(op, raw, self._async().new)
             else:
                 plan = PLANS[op](raw)
                 answer = await plan.arun(self._async())

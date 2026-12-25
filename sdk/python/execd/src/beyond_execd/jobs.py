@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import codecs
 import re
 import threading
 import uuid
@@ -35,16 +36,25 @@ from typing import (
 
 from . import _jobs, _wire
 from . import _kernel as K
-from ._errors_old import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
+from ._errors_old import (
+    EndedBeforeOutputError,
+    InvalidRequestError,
+    JobGoneError,
+    JobRunningError,
+    ProtocolError,
+)
 from ._held import Term
-from ._job import Shaper, cursor_of, info_of, split_cursor
+from ._job import Shaper, cursor_of, end_of, info_of, split_cursor
 from ._jobcalls import AsyncJobCalls, JobCalls
-from ._match import Search
+from ._match import Matcher
 from ._models_old import (
     Chunk,
     Collected,
     JobEnd,
+    JobEndFrame,
+    JobGap,
     JobInfo,
+    JobOutput,
     JobStarted,
     Notify,
     Pty,
@@ -58,6 +68,64 @@ from .transport import JobTransport
 Gaps = Literal["report", "error"]
 SignalName = Literal["SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGKILL"]
 OnReconnecting = Callable[[Reconnecting], None]
+
+
+#: How much of the end of the output ``EndedBeforeOutputError`` carries, in characters.
+OUTPUT_TAIL = 4096
+
+
+def _decoder() -> codecs.IncrementalDecoder:
+    return codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+
+class _Search:
+    """One ``wait_for_output``: a job's frames in, stdout and stderr searched each by itself."""
+
+    def __init__(self, pattern: str | re.Pattern[str]) -> None:
+        if isinstance(pattern, re.Pattern):
+            if not isinstance(pattern.pattern, str):
+                raise InvalidRequestError(
+                    "the pattern must be a text one: output is decoded as UTF-8"
+                )
+        elif not isinstance(pattern, str) or not pattern:
+            raise InvalidRequestError(
+                "nothing to wait for: give a non-empty str or a compiled pattern"
+            )
+        self._what = repr(pattern[:200] if isinstance(pattern, str) else pattern.pattern[:200])
+        self._streams = {stderr: (Matcher(pattern), _decoder()) for stderr in (False, True)}
+        self._tail = ""
+        self._dropped = 0
+        #: How the job ended, once its frame came.
+        self.end: JobEnd | None = None
+
+    def take(self, ev: object) -> bool:
+        """Whether this frame completes a match."""
+        if isinstance(ev, JobGap):
+            self._dropped += ev.bytes
+            for stderr, (matcher, _) in self._streams.items():
+                matcher.gap()
+                self._streams[stderr] = (matcher, _decoder())
+        elif isinstance(ev, JobOutput):
+            matcher, decoder = self._streams[ev.stderr]
+            text = decoder.decode(ev.data)
+            if matcher.push(text):
+                return True
+            self._tail = (self._tail + text)[-OUTPUT_TAIL:]
+        elif isinstance(ev, JobEndFrame):
+            self.end = end_of(ev)
+        return False
+
+    def finish(self, job: str) -> None:
+        """The stream is over with no match: return if the last, unfinished character makes one, else raise."""
+        if self.end is None:
+            raise ProtocolError("the job stream ended before the job's end")
+        for matcher, decoder in self._streams.values():
+            rest = decoder.decode(b"", True)
+            if rest and matcher.push(rest):
+                return
+        raise EndedBeforeOutputError(
+            id=job, what=self._what, end=self.end, output=self._tail, dropped=self._dropped
+        )
 
 
 def _count(name: str, v: int) -> int:
@@ -342,7 +410,7 @@ class Job(_Handle):
         If the job ends first: :class:`~beyond_execd.EndedBeforeOutputError`, with how it ended and the end of its
         output; its ``dropped`` says when output was lost, and so the pattern may have been printed. ``timeout``
         seconds raises :class:`~beyond_execd.TimeoutError`."""
-        search = Search(pattern)
+        search = _Search(pattern)
         frames = self._calls.follow(
             self.scope,
             self.id,
@@ -795,7 +863,7 @@ class AsyncJob(_Handle):
         on_reconnecting: OnReconnecting | None = None,
     ) -> None:
         """As :meth:`Job.wait_for_output`. Cancelling the task detaches too."""
-        search = Search(pattern)
+        search = _Search(pattern)
         frames = self._calls.follow(
             self.scope,
             self.id,

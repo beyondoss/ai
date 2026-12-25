@@ -12,17 +12,24 @@ use: there is no fallback to a Python implementation of the decisions.
 
 from __future__ import annotations
 
+import binascii
 import ctypes
 import random
 import secrets
 import struct
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Union
 
-from ._errors_old import ProtocolError
+import msgspec
+
+from . import _api
+from .errors import ProtocolError
+from .models import JobEnd, JobExited, JobKilled, JobLost
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
 ABI_VERSION = 9
@@ -630,6 +637,119 @@ class Limit:
 
     def passed(self) -> bool:
         return self.ends_ms is not None and now_ms() >= self.ends_ms
+
+    @property
+    def at(self) -> float | None:
+        """The end in ``time.monotonic()`` seconds, as the transport takes it."""
+        return None if self.ends_ms is None else self.ends_ms / 1000
+
+    def server_wait_ms(self) -> int:
+        """How long the sandbox may wait on a stdin write: a little less than is left, so that its
+        answer, which says how much was taken, arrives before this side stops listening."""
+        if self.ends_ms is None:
+            return STDIN_WAIT_MS
+        left = max(self.ends_ms - now_ms(), 0)
+        return max(1, min(STDIN_WAIT_MS, left - min(left // 4, 500)))
+
+
+#: The longest the sandbox waits on one stdin request.
+STDIN_WAIT_MS = 30_000
+#: The most one stdin write carries (the kernel's ``WRITE_MAX``), for messages: the kernel refuses.
+WRITE_MAX = 128 * 1024
+#: Between SIGTERM and SIGKILL, unless the caller says otherwise.
+KILL_GRACE_MS = 300
+
+
+def seconds(ms: int) -> float:
+    return ms / 1000
+
+
+# ---- what the sandbox said, as the kernel's bytes ----------------------------------------------
+
+
+def end_of(code: int, signal: int | None, ended: int | None) -> JobEnd:
+    """How a job ended, from the wire's status. execd's status for an end nobody saw is -1."""
+    when = datetime.fromtimestamp(ended, tz=UTC) if ended else None
+    if signal is not None:
+        return JobKilled(signal, when)
+    return JobLost(when) if code < 0 else JobExited(code, when)
+
+
+def authority_of(k: Kernel, status: int, body: bytes, ours: str) -> str:
+    """Whose word a refusal is. A body that is not a JSON object, or a field of another type, is a
+    field that is not there."""
+    try:
+        said = msgspec.json.decode(body, type=dict[str, object])
+    except msgspec.MsgspecError:
+        said = {}
+    message, code, sandbox = said.get("message"), said.get("code"), said.get("sandboxId")
+    return k.authority(
+        status,
+        message if isinstance(message, str) else "",
+        code if isinstance(code, int) and not isinstance(code, bool) and code >= 0 else None,
+        code if isinstance(code, str) else "",
+        sandbox if isinstance(sandbox, str) else "",
+        ours,
+    )
+
+
+@dataclass(slots=True)
+class Line:
+    """One line of a job stream: the frame the kernel is told of, and what the shell keeps of it."""
+
+    frame: bytes
+    #: An output frame's bytes: they stay here, and the kernel is told only their length.
+    data: bytes | None = None
+    stderr: bool = False
+    #: A started frame's process group, job name and run of that name.
+    pid: int = 0
+    name: str | None = None
+    run: int | None = None
+    #: A final frame's end time, in epoch seconds.
+    ended: int | None = None
+    #: Why the frame is bad.
+    note: str = ""
+
+
+def bad_line(note: str) -> Line:
+    return Line(Frame.BAD, note=note[:400])
+
+
+def read_line(line: bytes, decode: Callable[[bytes], _api.Frame], sent_key: str) -> Line:
+    """``line`` for the facts the kernel decides on. Never raises. Which member counts when a line has
+    several is the wire's: an error, the first frames, output, a gap, the shell's exit, the end."""
+    if not line.strip():
+        return Line(Frame.HEARTBEAT)
+    try:
+        return _read_frame(decode(line), sent_key)
+    except (msgspec.MsgspecError, UnicodeError, binascii.Error, struct.error, ProtocolError) as e:
+        return bad_line(f"a line that is not a job frame: {e}")
+
+
+def _read_frame(said: _api.Frame, sent_key: str) -> Line:
+    if said.error is not None:
+        return bad_line(said.error)
+    if said.attached is not None:
+        return Line(Frame.attached(said.attached.mark, said.attached.from_))
+    if said.started is not None:
+        echoed = bool(sent_key) and said.key == sent_key
+        frame = Frame.started(said.mark or "", said.stdin is True, said.pty is not None, echoed)
+        return Line(frame, pid=said.started, name=said.name, run=said.run)
+    encoded = said.stdout if said.stdout is not None else said.stderr
+    if encoded is not None:
+        data = binascii.a2b_base64(encoded, strict_mode=True)
+        return Line(Frame.output(len(data)), data=data, stderr=said.stdout is None)
+    if said.gap is not None:
+        return Line(Frame.gap(said.gap))
+    if said.shell_exit is not None:
+        return Line(Frame.shell_exit(said.shell_exit))
+    if said.exit_code is not None:
+        return Line(Frame.exit(said.exit_code, 0), ended=said.ended)
+    if said.signal is not None:
+        return Line(Frame.exit(0, said.signal), ended=said.ended)
+    if said.timed_out:
+        return bad_line("the sandbox timed the job out")
+    return Line(Frame.HEARTBEAT)
 
 
 def elapsed_ms(since_ms: int) -> int:

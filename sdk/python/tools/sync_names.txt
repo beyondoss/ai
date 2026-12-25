@@ -13,3 +13,7 @@ AsyncTransferMethods TransferMethods
 AsyncTransport Transport
 aiter_raw iter_raw
 for_async for_sync
+AsyncJob Job
+AsyncJobStdin JobStdin
+AsyncPipedJob PipedJob
+AsyncPtyJob PtyJob

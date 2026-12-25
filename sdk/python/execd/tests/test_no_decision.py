@@ -18,8 +18,12 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "beyond_execd"
 
-#: The shell's two files: the handle (``_held``) and the drivers that perform its effects (``_drive``).
-SHELL = ("_held.py", "_drive.py")
+#: The shell's files: the new one (``follow``, and its generated twin), and until they are deleted the
+#: old handle (``_held``) and the drivers that perform its effects (``_drive``).
+SHELL = ("_async/follow.py", "_sync/follow.py", "_held.py", "_drive.py")
+
+#: Those that are a handle, which also have no number at all.
+HANDLE = {"_async/follow.py", "_sync/follow.py", "_held.py"}
 
 #: Identifier parts of what the kernel owns: a status, a count of tries, an offset, a time.
 OWNED = {
@@ -110,7 +114,7 @@ def _has_number(call: ast.Call) -> bool:
 
 @pytest.mark.parametrize("name", SHELL)
 def test_the_shell_makes_no_decision(name: str) -> None:
-    found = violations((SRC / name).read_text(), handle=name == "_held.py")
+    found = violations((SRC / name).read_text(), handle=name in HANDLE)
     assert found == [], f"{name} decides what the kernel must:\n" + "\n".join(found)
 
 

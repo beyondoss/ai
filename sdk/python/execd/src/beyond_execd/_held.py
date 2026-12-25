@@ -48,6 +48,7 @@ from ._models_old import (
     Pty,
     Reconnecting,
 )
+from .errors import ProtocolError as KernelProtocolError
 
 
 @dataclass(slots=True)
@@ -176,7 +177,7 @@ def held(
             if isinstance(what, Start)
             else k.state_for_attach(what.mark, what.offset, policy)
         )
-    except ProtocolError as e:
+    except (ProtocolError, KernelProtocolError) as e:
         # The kernel refuses a mark that is not 1 to 32 hex digits: nothing was sent.
         raise InvalidRequestError("a job mark is 1 to 32 hex digits") from e
 
