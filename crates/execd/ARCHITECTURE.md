@@ -1513,11 +1513,13 @@ process's resident memory.
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
 that is not there is one: its bytes are gone.
 
-**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so code that sits between
-the functions a busy sandbox runs is paid for whether or not it is called. The code only the two counting routes call
-(`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked into one section after the rest
-(`cold.ld`, passed by `build.rs` on Linux). The names are matched by glob: code renamed out of them costs memory, which
-the `execd memory` check measures, and nothing else.
+**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so where the linker puts
+a function decides what an idle sandbox holds. The functions a start runs, about 0.5 MiB of them, are linked together
+at the front (`start.ld`; left where the compiler put them they held 4 MiB of code idle). It is a list of names, written
+from a traced run by `scripts/start-layout.py` (`mise run execd:start-layout`), never by hand. The code only the two
+counting routes call (`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked after the rest
+(`cold.ld`), by glob. `build.rs` passes both on Linux. A name no longer matched costs memory, which the `execd memory`
+check measures, and nothing else.
 
 **Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one read of a log takes the reader's share over its
 runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such
