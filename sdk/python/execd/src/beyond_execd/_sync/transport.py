@@ -22,6 +22,7 @@ from .._compat import for_sync as compat
 from .._decode import decoded
 from .._endpoint import Endpoint, Secret, checked_headers, sendable
 from .._http1 import BadRequest, Cut, Malformed, Reply, request_head
+from .._proxy import environment
 from ..errors import (
     AuthError,
     ConnectError,
@@ -282,6 +283,8 @@ class Transport:
         self._proven = False
         self._closed = False
         self._tls: ssl.SSLContext | None = None
+        #: The environment's proxies, read once, for the first connection.
+        self._proxies: Mapping[str, str] | None = None
         #: Idle connections and since when, newest last. The sockets are ours and belong to no
         #: event loop, so one list serves every loop and thread. Only single ``list`` calls touch
         #: it: there is no lock to be left holding.
@@ -465,7 +468,9 @@ class Transport:
         conn = self._take()
         if conn is None:
             try:
-                conn = connect(self._endpoint, self._context, by(limit), self)
+                if self._proxies is None:
+                    self._proxies = environment()
+                conn = connect(self._endpoint, self._proxies, self._context, by(limit), self)
             except TimeoutError as e:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise failed(RequestTimeoutError(f"{label}: no answer in time"), False) from e

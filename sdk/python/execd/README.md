@@ -241,7 +241,8 @@ Cancelling a task closes its connection.
 
 `token` is a string, or a function that returns one; it is asked again after a `401`. `headers` go
 with every request. `scope` (default `"default"`) separates one caller's jobs and logs from
-another's. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are used (`http://` proxies only).
+another's. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are used (`http://` proxies only), as they
+stand at a client's first connection.
 Redirects are refused.
 
 How the package is built: [ARCHITECTURE.md](ARCHITECTURE.md). MIT.

@@ -15,9 +15,8 @@ import ssl
 import sys
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
-from urllib.request import getproxies
 
 from .._compat import for_sync as compat
 from .._endpoint import Endpoint, Secret
@@ -172,11 +171,15 @@ class Connection:
 
 
 def connect(
-    to: Endpoint, context: Callable[[], ssl.SSLContext], by: float, owner: object
+    to: Endpoint,
+    proxies: Mapping[str, str],
+    context: Callable[[], ssl.SSLContext],
+    by: float,
+    owner: object,
 ) -> Connection:
-    """A new connection to ``to``, through the environment's proxy when it names one. Nothing of
-    a request has been sent when this raises."""
-    proxy = proxy_for(to.scheme, to.host, to.port, getproxies())
+    """A new connection to ``to``, through the one of ``proxies`` that takes it. Nothing of a
+    request has been sent when this raises."""
+    proxy = proxy_for(to.scheme, to.host, to.port, proxies)
     host, port = (to.host, to.port) if proxy is None else (proxy.host, proxy.port)
     made = Connection(compat.Socket.open(host, port, by), owner)
     try:

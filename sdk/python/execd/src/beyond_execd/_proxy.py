@@ -20,6 +20,14 @@ class Proxy:
     auth: Secret | None
 
 
+def environment() -> Mapping[str, str]:
+    """The proxy settings, from the environment and the system."""
+    # Imported here: ``urllib.request`` is a large part of what importing this package would cost.
+    from urllib.request import getproxies
+
+    return getproxies()
+
+
 def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(text)
