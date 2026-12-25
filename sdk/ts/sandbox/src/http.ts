@@ -2271,36 +2271,66 @@ const wireCount = (v: unknown): v is number =>
 const int32 = (v: unknown): v is number =>
   typeof v === "number" && (v | 0) === v;
 
-/** The codes of a connection that was never made: refused, no route, a name that does not resolve. */
+/**
+ * The codes of a connection that was never made, so that no byte of the request left. The list is closed: a `true`
+ * that is wrong would have a caller run something twice, so anything not on it stays an unknown outcome.
+ */
 const NEVER_CONNECTED = new Set([
   "ECONNREFUSED",
+  // The name did not resolve.
   "ENOTFOUND",
   "EAI_AGAIN",
-  "ENETUNREACH",
+  // Node's `fetch`: the connect took too long.
+  "UND_ERR_CONNECT_TIMEOUT",
+  // The server's certificate was not accepted: checked in the TLS handshake, before any request byte.
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  // Alerts a server sends only in a handshake: no version or cipher in common.
+  "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION",
+  "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+  "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE",
+]);
+
+/** Codes a connection that was made can fail with too: they count only from the `connect` call itself. */
+const NEVER_CONNECTED_AT_CONNECT = new Set([
+  "EADDRNOTAVAIL",
   "EHOSTUNREACH",
+  "ENETDOWN",
+  "ENETUNREACH",
+  "ETIMEDOUT",
 ]);
 
 /** What a runtime's `fetch` says about a connection it could not make. */
 interface NetworkError {
   code: string;
+  syscall: string;
   cause: unknown;
   errors: unknown[];
   message: string;
 }
 
+/**
+ * Whether what `fetch` rejected with says that no connection was made. The first error down the `cause` chain that
+ * has a `code` decides; several addresses tried (`errors`) must all say so.
+ */
 function neverConnected(e: unknown, depth = 0): boolean {
   if (typeof e !== "object" || e === null || depth > 4) return false;
-  const { code, cause, errors, message }: Unchecked<NetworkError> = e;
-  if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
-  // A runtime that names the code only in its message; `bad port` is fetch refusing a port it will not
-  // connect to (1, among others): nothing was sent.
-  if (
-    typeof message === "string"
-    && [...NEVER_CONNECTED, "bad port"].some((c) => message.includes(c))
-  ) return true;
-  if (neverConnected(cause, depth + 1)) return true;
-  return Array.isArray(errors)
-    && errors.some((x) => neverConnected(x, depth + 1));
+  const { code, syscall, cause, errors, message }: Unchecked<NetworkError> = e;
+  if (Array.isArray(errors) && errors.length > 0) {
+    return errors.every((x) => neverConnected(x, depth + 1));
+  }
+  if (typeof code === "string") {
+    return NEVER_CONNECTED.has(code)
+      || (syscall === "connect" && NEVER_CONNECTED_AT_CONNECT.has(code));
+  }
+  // `fetch` refusing a port it will not connect to (1, among others) names no code.
+  return message === "bad port" || neverConnected(cause, depth + 1);
 }
 
 /** One line of a job stream, read for the facts the kernel decides on. Never throws. */

@@ -26,8 +26,8 @@ export class SandboxError extends Error {
   /** The HTTP status, for errors that came from a non-2xx answer. */
   status: number | undefined = undefined;
   /**
-   * `true`: a streamed write's body never left whole, so the file cannot have changed. `false` says nothing either
-   * way: the `code` does.
+   * `true`: the request cannot have been applied, because no connection was made ({@link ConnectError}) or a streamed
+   * write's body never left whole. `false` says nothing either way: the `code` does.
    */
   nothingWritten = false;
   /** @internal What the answer said (see {@link withAnswer}). */
@@ -201,16 +201,18 @@ export class StdinAbortedError extends TransportError {
 }
 
 /**
- * The connection was never made: refused, no route, or the name did not resolve. Nothing was sent, so
- * nothing happened. A {@link TransportError}: a catch of that keeps working.
+ * The connection was never made: refused, no route, the name did not resolve, the connect timed out, or the TLS
+ * handshake failed. Nothing was sent, so nothing happened. A {@link TransportError}: a catch of that keeps working.
  */
 export class ConnectError extends TransportError {
+  override nothingWritten = true;
+
   override get retryable(): boolean {
     return true;
   }
 
   override get hint(): string | undefined {
-    return "Nothing was sent: check the URL, then send it again.";
+    return "Nothing was sent, so it is safe to send again. If it keeps failing, check the URL.";
   }
 }
 
