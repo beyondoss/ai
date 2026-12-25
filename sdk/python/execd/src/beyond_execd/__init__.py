@@ -21,7 +21,7 @@ from ._compat.for_async import AsyncConnecting, AsyncTokenFn
 from ._compat.for_sync import Connecting, TokenFn
 from ._compat.transfer_for_async import AsyncWriteData
 from ._compat.transfer_for_sync import WriteData
-from ._front import Address, Outgoing, Refused
+from ._front import Address, Attempt, Outgoing, Refused
 from ._local import LocalPath
 from ._sync.files import Files
 from ._sync.front import Front
@@ -145,6 +145,7 @@ __all__ = [
     "AsyncSandbox",
     "AsyncTokenFn",
     "AsyncWriteData",
+    "Attempt",
     "AuthError",
     "BusyError",
     "CalculationOp",

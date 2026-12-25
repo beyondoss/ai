@@ -57,7 +57,7 @@ from ..models import (
     Reconnecting,
 )
 from .reading import Reading
-from .transport import LARGE, MAX_ANSWER, Refusal, Stream, Transport
+from .transport import LARGE, Refusal, Stream, Transport
 
 #: The most lines one request may ask for.
 _PAGE_MAX: Final = 10_000
@@ -66,6 +66,8 @@ _DEFAULT_TAIL: Final = 100
 #: How much entry text is held before it is handed over: one batch of a followed read, or the pages
 #: of one ``tail``, which are read newest first and given oldest first.
 _HELD_MAX: Final = 4 * 1024 * 1024
+#: The most a page may be: JSON can make 4 MiB of lines several times as long.
+_MAX_PAGE: Final = 32 * 1024 * 1024
 _BACKOFF_FIRST: Final = 0.1
 _BACKOFF_MAX: Final = 5.0
 
@@ -319,7 +321,7 @@ def ask(transport: Transport, op: _api.Operation[T, F], busy: Busy) -> bytes:
             busy.wait(got.retry_after, got.error.message)
             continue
         try:
-            return got.read_all(MAX_ANSWER)
+            return got.read_all(_MAX_PAGE)
         finally:
             got.close()
 

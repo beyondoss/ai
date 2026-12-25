@@ -19,7 +19,18 @@ export type ErrorKind =
   | "invalid_request"
   | "output_lost";
 
-/** Every failure this package reports. `kind` is the spec's error kind; `detail` is free text. */
+/**
+ * `said`, which a sandbox may have worded, with its control characters shown as `\x1b`: a terminal obeys them. The tab
+ * and the newline stay.
+ */
+function printable(said: string): string {
+  return said.replace(
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
+    (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`,
+  );
+}
+
+/** Every failure this package reports. `kind` is the spec's error kind; `detail` is free text, as the sandbox worded it. */
 export class SandboxError extends Error {
   readonly kind: ErrorKind;
   readonly detail: string;
@@ -34,7 +45,7 @@ export class SandboxError extends Error {
   wire: WireFields | undefined = undefined;
 
   constructor(kind: ErrorKind, detail: string, options?: { cause?: unknown }) {
-    super(`${kind}: ${detail}`, options);
+    super(`${kind}: ${printable(detail)}`, options);
     this.name = new.target.name;
     this.kind = kind;
     this.detail = detail;
@@ -113,7 +124,9 @@ export function withAnswer<E extends SandboxError>(
     const inner = "error" in v ? v.error : undefined;
     const holder = typeof inner === "object" && inner !== null ? inner : v;
     if ("code" in holder && typeof holder.code === "string") code = holder.code;
-    if ("hint" in holder && typeof holder.hint === "string") hint = holder.hint;
+    if ("hint" in holder && typeof holder.hint === "string") {
+      hint = printable(holder.hint);
+    }
   }
   if (code === undefined && status === 401) code = "unauthorized";
   error.wire = { status, code, hint, retryAfterS, body };

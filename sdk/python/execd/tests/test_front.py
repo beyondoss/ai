@@ -14,6 +14,7 @@ from fake import Conn, Handler, Seen, error_body, fake, ok_exec
 from beyond_execd import (
     Address,
     AsyncSandbox,
+    Attempt,
     ConflictError,
     ExecdError,
     InvalidRequestError,
@@ -21,6 +22,7 @@ from beyond_execd import (
     Refused,
     RequestTimeoutError,
     Sandbox,
+    TransportError,
 )
 from beyond_execd._async.job import AsyncJob
 from beyond_execd._async.transport import AsyncTransport
@@ -202,6 +204,84 @@ def test_a_slow_front_is_cut_at_the_deadline() -> None:
     with fake(ok_exec) as server:
         assert asyncio.run(run(server.url)) < 2
         assert server.requests == []
+
+
+def test_every_attempt_is_told_and_so_is_its_status() -> None:
+    @dataclass
+    class Heard:
+        sent: list[Attempt] = field(default_factory=list[Attempt])
+        got: list[tuple[Attempt, int]] = field(default_factory=list[tuple[Attempt, int]])
+
+        def request(self, attempt: Attempt) -> None:
+            self.sent.append(attempt)
+
+        def response(self, attempt: Attempt, status: int) -> None:
+            self.got.append((attempt, status))
+
+    async def run(url: str, heard: Heard) -> None:
+        front = AsyncScript(Script([Address(url)]))
+        async with AsyncSandbox.behind(
+            front, on_request=heard.request, on_response=heard.response
+        ) as sb:
+            await sb.exec(["x"])
+
+    def blocking(url: str, heard: Heard) -> None:
+        with Sandbox.behind(
+            Script([Address(url)]), on_request=heard.request, on_response=heard.response
+        ) as sb:
+            sb.exec(["x"])
+
+    def looped(url: str, heard: Heard) -> None:
+        asyncio.run(run(url, heard))
+
+    for call in (blocking, looped):
+        with fake(refuses_once(503, "unavailable")) as server:
+            heard = Heard()
+            call(server.url, heard)
+        told = [(a.method, a.path, a.number) for a in heard.sent]
+        assert told == [("POST", "/v1/exec", 1), ("POST", "/v1/exec", 2)]
+        # The same objects, so that answers that cross can be told apart.
+        assert [a for a, _ in heard.got] == heard.sent
+        assert [status for _, status in heard.got] == [503, 200]
+
+
+def test_a_request_with_no_answer_is_told_alone() -> None:
+    def cuts(conn: Conn, seen: Seen) -> bool:
+        return False
+
+    sent: list[Attempt] = []
+    got: list[int] = []
+    with (
+        fake(cuts) as server,
+        Sandbox.behind(
+            Script([Address(server.url)]),
+            on_request=sent.append,
+            on_response=lambda _, status: got.append(status),
+        ) as sb,
+        pytest.raises(TransportError),
+    ):
+        sb.exec(["x"])
+    assert (len(sent), got) == (1, [])
+
+
+def test_what_a_callback_raises_ends_the_call_and_lets_the_answer_go() -> None:
+    def fails(attempt: Attempt, status: int) -> None:
+        raise MovedError
+
+    closed: list[bool] = []
+
+    def handler(conn: Conn, seen: Seen) -> bool:
+        conn.stream()
+        closed.append(conn.wait_closed())
+        return False
+
+    with (
+        fake(handler) as server,
+        Sandbox.behind(Script([Address(server.url)]), on_response=fails) as sb,
+        pytest.raises(MovedError),
+    ):
+        sb.exec(["x"])
+    assert closed == [True]
 
 
 def test_an_address_shows_no_secret() -> None:

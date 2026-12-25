@@ -232,6 +232,17 @@ describe("HttpTransport.run", () => {
     }
   });
 
+  it("shows the control characters of a refusal, which a terminal would obey", async () => {
+    const f = await endpoint((_, res) => {
+      res.writeHead(400);
+      res.end(JSON.stringify({
+        error: { code: "spawn_failed", message: "a\u001b[2J\u009b\r\tb\nc" },
+      }));
+    });
+    await expect(new HttpTransport({ url: f.url }).run("x", [])).rejects
+      .toThrow("returned 400: a\\x1b[2J\\x9b\\x0d\tb\nc");
+  });
+
   it("answers protocol for a 200 that is not the envelope", async () => {
     for (
       const body of [

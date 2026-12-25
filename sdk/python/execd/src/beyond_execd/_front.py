@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from ._endpoint import LOOPBACKS, Endpoint, Secret, checked_headers
@@ -103,3 +103,26 @@ class Refused:
     code: str
     retry_after: float | None
     attempt: int
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Attempt:
+    """One sending of a request. Its answer is told with the same object.
+
+    Attributes:
+        method: The HTTP method.
+        path: The path of the operation, with no query.
+        number: How many times the request has been sent, this one included.
+    """
+
+    method: str
+    path: str
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
+class Watch:
+    """What a caller hears of the requests to its sandbox."""
+
+    on_request: Callable[[Attempt], None] | None = None
+    on_response: Callable[[Attempt, int], None] | None = None
