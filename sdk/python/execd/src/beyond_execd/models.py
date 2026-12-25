@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal
 
 from .errors import CommandFailedError
 
@@ -111,3 +113,189 @@ class JobLost:
 
 
 JobEnd = JobExited | JobKilled | JobLost
+
+
+# ---- logs --------------------------------------------------------------------------------------
+#
+# An entry's ``t`` is when it happened, ``job`` the job's name (its id when it has none), ``run``
+# which run of that name (0 for an unnamed job) and ``scope`` the job's scope (with ``all_scopes``).
+#
+# The entries have no ``slots``: msgspec then builds a page of 10,000 three times as fast.
+
+
+@dataclass(frozen=True, kw_only=True)
+class LogLine:
+    """A line a job wrote. ``line`` is the text exactly as written."""
+
+    t: datetime
+    job: str
+    run: int
+    stream: Literal["stdout", "stderr"]
+    #: Where its first byte is in the job's output.
+    offset: int
+    line: str
+    #: The level and message of a JSON line.
+    level: str | None = None
+    message: str | None = None
+    #: A part of a line longer than 64 KiB; the next part continues it.
+    partial: bool = False
+    #: With ``context``: ``True`` on the lines that matched.
+    match: bool | None = None
+    #: With ``context``: fewer lines than asked come before this match, for their size.
+    context_cut: bool = False
+    scope: str | None = None
+    type: Literal["line"] = "line"
+
+
+@dataclass(frozen=True, kw_only=True)
+class LogStarted:
+    """A run started."""
+
+    t: datetime
+    job: str
+    run: int
+    scope: str | None = None
+    type: Literal["started"] = "started"
+
+
+@dataclass(frozen=True, kw_only=True)
+class LogExited:
+    """A run ended. ``code`` is -1 when none is known."""
+
+    t: datetime
+    job: str
+    run: int
+    code: int
+    signal: int | None = None
+    scope: str | None = None
+    type: Literal["exited"] = "exited"
+
+
+@dataclass(frozen=True, kw_only=True)
+class LogGap:
+    """Output missing here: ``bytes`` of it, when the sandbox knows."""
+
+    t: datetime
+    job: str
+    run: int
+    bytes: int | None = None
+    scope: str | None = None
+    type: Literal["gap"] = "gap"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogUnknown:
+    """An entry of a type this version does not know: ``kind`` is its type, ``raw`` all of it."""
+
+    kind: str
+    raw: dict[str, object]
+    type: Literal["unknown"] = "unknown"
+
+
+LogEntry = LogLine | LogStarted | LogExited | LogGap | LogUnknown
+
+
+@dataclass(frozen=True, slots=True)
+class LogReconnecting:
+    """A followed read is being opened again: the failed attempts so far, and the seconds since the
+    first."""
+
+    attempts: int
+    elapsed: float
+
+
+CalculationOp = Literal[
+    "count",
+    "count_distinct",
+    "sum",
+    "avg",
+    "max",
+    "min",
+    "p50",
+    "p75",
+    "p90",
+    "p95",
+    "p99",
+    "p999",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LogCalculation:
+    """One calculation over the lines: ``count`` needs no field, the others name one."""
+
+    op: CalculationOp
+    field: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LogValue:
+    value: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogField:
+    name: str
+    #: ``string``, ``number``, ``boolean`` or ``mixed``.
+    type: str
+    count: int
+    values: tuple[LogValue, ...]
+    #: Not every value was counted.
+    capped: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogFields:
+    """Which fields the lines have."""
+
+    fields: tuple[LogField, ...]
+    #: Some field names were left out.
+    capped: bool
+    #: Where the kept output begins, when older output was dropped.
+    reaches_from: datetime | None
+    #: Not every line was counted: pass ``cursor`` back for the rest.
+    more: bool
+    cursor: str | None
+    #: With ``more``: the time of the newest line counted.
+    counted_until: datetime | None
+    #: Lines over 1 MiB a ``query`` left out without searching them.
+    skipped_long_lines: int
+    #: Lines over 64 KiB whose fields were not read.
+    unread_long_lines: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogSeries:
+    op: str
+    field: str | None
+    group: dict[str, str]
+    #: One per timestamp of the answer.
+    values: tuple[float, ...]
+    total: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class LogCapped:
+    lines_dropped: int
+    entries: bool
+    values: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogCounts:
+    """Counts over time. ``timestamps`` are the starts of the buckets."""
+
+    period_start: datetime
+    period_end: datetime
+    granularity: timedelta
+    timestamps: tuple[datetime, ...]
+    series: tuple[LogSeries, ...]
+    #: Set when a cap was reached.
+    capped: LogCapped | None
+    reaches_from: datetime | None
+    more: bool
+    cursor: str | None
+    counted_until: datetime | None
+    skipped_long_lines: int
+    unread_long_lines: int

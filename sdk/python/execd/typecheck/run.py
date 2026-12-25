@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import msgspec
+from readme import PENDING, PREAMBLE, blocks
 
 HERE = Path(__file__).resolve().parent
 
@@ -73,7 +75,26 @@ def main() -> None:
             print(f"{name}: {target.name}:{line} is refused and is right")
         failed |= errors != wrong
         print(f"{name}: {len(wrong & errors)} of {len(wrong)} wrong programs refused")
+    failed |= _readme()
     raise SystemExit(1 if failed else 0)
+
+
+def _readme() -> bool:
+    """Every README block type-checks; a pending one does not yet."""
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="readme_", dir=HERE) as made:
+        for number, (heading, code) in enumerate(blocks()):
+            target = Path(made) / f"block_{number}.py"
+            target.write_text(PREAMBLE + code)
+            for name, check in (("pyright", _pyright), ("mypy", _mypy)):
+                errors = check(target)
+                if bool(errors) != (heading in PENDING):
+                    failed = True
+                    said = "is pending and type-checks" if heading in PENDING else "does not check"
+                    lines = sorted(line - PREAMBLE.count("\n") for line in errors)
+                    print(f"{name}: README, {heading!r} {said} {lines}")
+    print(f"README: {len(blocks())} blocks, {len(PENDING)} pending")
+    return failed
 
 
 main()

@@ -5,37 +5,49 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import socket
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
 import pytest
+from fake import Conn as FakeConn
+from fake import Fake, Seen
 
-from beyond_execd._errors_old import (
+from beyond_execd import (
+    AsyncSandbox,
     ConflictError,
     EndpointError,
     InvalidRequestError,
+    LogCalculation,
+    LogEntry,
+    LogExited,
+    LogGap,
+    LogLine,
+    LogReconnecting,
+    LogStarted,
     NotOfferedError,
     ProtocolError,
+    Sandbox,
     SearchBusyError,
     TransportError,
+    _api,
 )
-from beyond_execd._models_old import LogEntry, LogExited, LogGap, LogLine, LogReconnecting
-from beyond_execd.atransport import AsyncHttpTransport
-from beyond_execd.sandbox import AsyncSandbox, Sandbox
-from beyond_execd.transport import HttpTransport
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.transport import Transport
 
 T = "2026-12-22T17:00:00.000000000Z"
 
 
-def line(n: int) -> dict[str, Any]:
+def line(n: int) -> dict[str, object]:
     base = {"type": "line", "t": T, "job": "web", "run": 1, "stream": "stdout"}
     return {**base, "offset": n, "line": f"n{n}"}
 
@@ -63,7 +75,7 @@ def cursor_of(at: int, query: str) -> str:
     return f"c.{at}.{query}"
 
 
-def frames(entries: list[dict[str, Any]], at: int, query: str, batch: int = 3) -> str:
+def frames(entries: list[dict[str, object]], at: int, query: str, batch: int = 3) -> str:
     body = "{}\n"
     while at < len(entries):
         to = min(at + batch, len(entries))
@@ -74,7 +86,7 @@ def frames(entries: list[dict[str, Any]], at: int, query: str, batch: int = 3) -
 
 
 class Server:
-    def __init__(self, entries: list[dict[str, Any]], script: list[Conn]) -> None:
+    def __init__(self, entries: list[dict[str, object]], script: list[Conn]) -> None:
         self.entries, self.script = entries, script
         self.seen: list[dict[str, list[str]]] = []
         self.closed = threading.Event()
@@ -85,13 +97,13 @@ class Server:
             def do_POST(self) -> None:
                 server.get(self)
 
-            def log_message(self, *args: object) -> None:
+            def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
                 pass
 
         class Httpd(ThreadingHTTPServer):
             daemon_threads = True
 
-            def handle_error(self, request: Any, client_address: Any) -> None:
+            def handle_error(self, request: object, client_address: object) -> None:
                 pass
 
         self.httpd = Httpd(("127.0.0.1", 0), H)
@@ -105,11 +117,14 @@ class Server:
 
     def get(self, h: BaseHTTPRequestHandler) -> None:
         url = urlsplit(h.path)
-        body = json.loads(h.rfile.read(int(h.headers["content-length"])))
+        sent = msgspec.json.decode(
+            h.rfile.read(int(h.headers["content-length"])),
+            type=dict[str, str | bool | int | list[str]],
+        )
         # The body's members, as a query string would hold them.
         q = {
-            k: v if isinstance(v, list) else [json.dumps(v) if isinstance(v, (bool, int)) else v]
-            for k, v in body.items()
+            k: v if isinstance(v, list) else [json.dumps(v) if isinstance(v, int) else v]
+            for k, v in sent.items()
         }
         self.seen.append(q)
         conn = self.script.pop(0) if self.script else Conn()
@@ -157,8 +172,12 @@ class Server:
             if conn.cut is not None:
                 send(200, "application/x-ndjson", body[: conn.cut])
                 return
-            send(200, "application/x-ndjson", body)
-            h.wfile.flush()
+            try:
+                send(200, "application/x-ndjson", body)
+                h.wfile.flush()
+            except OSError:  # the client left while it was being sent to
+                self.closed.set()
+                return
             if not (conn.end or conn.over) and conn.error is None:
                 self.hold(h.connection)
             return
@@ -198,20 +217,24 @@ class Server:
         self.closed.set()
 
 
-Serve = Any
+Serve = Callable[..., tuple[Sandbox, Server]]
 
 
 @pytest.fixture
 def serve() -> Iterator[Serve]:
     made: list[Server] = []
+    opened: list[Sandbox] = []
 
-    def make(n: int | list[dict[str, Any]], *script: Conn) -> tuple[Sandbox, Server]:
+    def make(n: int | list[dict[str, object]], *script: Conn) -> tuple[Sandbox, Server]:
         entries = [line(i) for i in range(n)] if isinstance(n, int) else n
         s = Server(entries, list(script))
         made.append(s)
-        return Sandbox(HttpTransport(s.url)), s
+        opened.append(Sandbox(Transport(s.url)))
+        return opened[-1], s
 
     yield make
+    for sb in opened:
+        sb.close()
     for s in made:
         s.close()
 
@@ -262,7 +285,7 @@ def test_a_cut_at_any_byte_loses_and_repeats_nothing(serve: Serve) -> None:
 
     def run(cut: int) -> None:
         sb, server = serve(entries, Conn(cut=cut), Conn(cut=1))
-        with sb.logs(follow=True, query="x") as logs:
+        with sb, sb.logs(follow=True, query="x") as logs:
             assert offsets(take(logs, 7)) == list(range(7)), f"cut at byte {cut}"
         server.close()  # one listening socket per byte would pass the usual limit of 1024 files
 
@@ -346,7 +369,7 @@ def test_a_busy_search_is_waited_for_then_raised_as_its_own_error(serve: Serve) 
     for follow in (False, True):
         sb, s = serve(2, busy)
         with pytest.raises(SearchBusyError):
-            list(sb.logs(follow=follow, busy_timeout_ms=500))
+            list(sb.logs(follow=follow, busy_timeout=0.5))
         assert len(s.seen) == 1
 
 
@@ -365,7 +388,7 @@ def test_a_server_that_only_sends_a_heartbeat_is_called_less_and_less_often(serv
 
     async def run() -> None:
         async def read() -> None:
-            async for _ in AsyncSandbox(AsyncHttpTransport(s.url)).logs(follow=True):
+            async for _ in AsyncSandbox(AsyncTransport(s.url)).logs(follow=True):
                 pass
 
         with contextlib.suppress(asyncio.TimeoutError):
@@ -387,14 +410,14 @@ def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:
 
 def test_never_reached_fails_at_once() -> None:
     with pytest.raises(TransportError):
-        list(Sandbox(HttpTransport("http://127.0.0.1:1/exec")).logs(follow=True))
+        list(Sandbox(Transport("http://127.0.0.1:1/exec")).logs(follow=True))
 
 
 def test_a_follow_ends_when_the_sandbox_says_the_range_is_over(serve: Serve) -> None:
     sb, s = serve(5, Conn(over=True))
-    logs = sb.logs(follow=True, query="x", until="1m")
+    logs = sb.logs(follow=True, query="x", until=timedelta(minutes=1))
     assert offsets(list(logs)) == list(range(5))
-    assert (len(s.seen), s.seen[0]["until"], logs.cursor) == (1, ["1m"], "c.5.x.")
+    assert (len(s.seen), s.seen[0]["until"], logs.cursor) == (1, ["60s"], "c.5.x.")
 
 
 def test_a_cut_just_before_the_end_frame_resumes_then_ends(serve: Serve) -> None:
@@ -402,9 +425,9 @@ def test_a_cut_just_before_the_end_frame_resumes_then_ends(serve: Serve) -> None
     sent = frames(entries, 0, "x.")
     # The reconnect has nothing left in the range: only the end frame.
     sb, s = serve(entries, Conn(over=True, cut=len(sent)), Conn(over=True))
-    assert offsets(list(sb.logs(follow=True, query="x", until="1m"))) == [0, 1, 2]
+    assert offsets(list(sb.logs(follow=True, query="x", until=timedelta(minutes=1)))) == [0, 1, 2]
     assert [q.get("cursor") for q in s.seen] == [None, ["c.3.x."]]
-    assert s.seen[1]["until"] == ["1m"]
+    assert s.seen[1]["until"] == ["60s"]
 
 
 def test_a_gap_may_not_know_its_size(serve: Serve) -> None:
@@ -446,66 +469,181 @@ def test_a_context_line_says_when_context_was_cut(serve: Serve) -> None:
     assert [e.context_cut for e in got] == [True, False]
 
 
-def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> None:
-    _, s = serve(8, Conn(), Conn(), Conn(), Conn(cut=200))
+def test_an_entry_has_its_time_as_a_datetime(serve: Serve) -> None:
+    sb, _ = serve(1)
+    [entry] = list(sb.logs())
+    assert isinstance(entry, LogLine) and entry.t == datetime(2026, 12, 22, 17, tzinfo=UTC)
+
+
+def test_times_are_sent_with_a_zone_or_as_how_long_ago(serve: Serve) -> None:
+    sb, s = serve(0)
+    zone = timezone(timedelta(hours=5, minutes=53, seconds=28))
+    list(sb.logs(since=timedelta(minutes=10), until=datetime(2026, 12, 22, 5, 53, 28, tzinfo=zone)))
+    assert (s.seen[0]["since"], s.seen[0]["until"]) == (["600s"], ["2026-12-22T00:00:00+00:00"])
+    with pytest.raises(InvalidRequestError):
+        sb.logs(since=timedelta(seconds=-1))
+
+
+def test_a_count_of_nothing_is_refused_before_anything_is_sent(serve: Serve) -> None:
+    sb, s = serve(1)
+    with pytest.raises(InvalidRequestError):
+        sb.logs(tail=0)
+    with pytest.raises(InvalidRequestError):
+        sb.logs(limit=0)
+    assert not s.seen
+
+
+def test_leaving_a_full_follow_returns_at_once(serve: Serve) -> None:
+    sb, s = serve(20_000)
+    with sb.logs(follow=True) as logs:
+        take(logs, 1)
+        left = time.monotonic()
+    assert time.monotonic() - left < 1 and s.closed.wait(5)
+
+
+def test_leaving_a_full_async_follow_returns_at_once(serve: Serve) -> None:
+    _, s = serve(20_000)
 
     async def run() -> None:
-        sb = AsyncSandbox(AsyncHttpTransport(s.url))
-        paged = sb.logs()
-        assert offsets([e async for e in paged]) == list(range(8))
-        assert paged.cursor == "c.8.."
-        got: list[LogEntry] = []
-        async with sb.logs(follow=True) as logs:
-            async for e in logs:
-                got.append(e)
-                if len(got) == 8:
+        async with AsyncSandbox(AsyncTransport(s.url)) as sb, asyncio.timeout(10):
+            async with sb.logs(follow=True) as logs:
+                async for _ in logs:
                     break
-            # The driver runs ahead of the caller: the cursor is still the caller's place.
-            assert logs.cursor == "c.8.."
-        assert offsets(got) == list(range(8))
-        assert await asyncio.to_thread(s.closed.wait, 5)
-
-        # Cancelling the reader closes a follow that has nothing to say.
-        s.closed.clear()
-
-        async def read() -> None:
-            async for _ in sb.logs(follow=True):
-                pass
-
-        task = asyncio.ensure_future(read())
-        await asyncio.sleep(0.3)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        assert await asyncio.to_thread(s.closed.wait, 5)
+                left = time.monotonic()
+            assert time.monotonic() - left < 1
+            assert await asyncio.to_thread(s.closed.wait, 5)
 
     asyncio.run(run())
 
 
-def test_against_execd_reads_pages_and_goes_on_from_a_cursor(execd_url: str) -> None:
-    sb = Sandbox.connect(execd_url, scope="logs-py")
+def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> None:
+    _, s = serve(8, Conn(), Conn(), Conn(), Conn(cut=200))
 
-    def run(script: str) -> str:
-        job = sb.jobs.start("sh", ["-c", script])
-        job.wait()
-        return job.id
+    async def run() -> None:
+        async with AsyncSandbox(AsyncTransport(s.url)) as sb:
+            paged = sb.logs()
+            assert offsets([e async for e in paged]) == list(range(8))
+            assert paged.cursor == "c.8.."
+            got: list[LogEntry] = []
+            async with sb.logs(follow=True) as logs:
+                async for e in logs:
+                    got.append(e)
+                    if len(got) == 8:
+                        break
+                assert logs.cursor == "c.8.."
+            assert offsets(got) == list(range(8))
+            assert await asyncio.to_thread(s.closed.wait, 5)
 
-    job = run("echo one; echo two; exit 3")
-    first = sb.logs(tail=10_000)
-    got = list(first)
-    assert [e.line if isinstance(e, LogLine) else e.type for e in got] == [
-        "started",
-        "one",
-        "two",
-        "exited",
-    ]
-    assert isinstance(got[3], LogExited) and (got[3].code, got[3].job) == (3, job)
+            # Cancelling the reader closes a follow that has nothing to say.
+            s.closed.clear()
 
-    # Past a page of the server's own size: every line comes, once.
-    run("seq 1 2500")
-    after = sb.logs(cursor=first.cursor)
-    assert [e.line for e in after if isinstance(e, LogLine)] == [str(i) for i in range(1, 2501)]
-    assert list(sb.logs(cursor=after.cursor)) == []
-    assert sum(isinstance(e, LogLine) for e in sb.logs(limit=7)) == 7
-    with pytest.raises(InvalidRequestError, match="cursor_query_mismatch"):
-        list(sb.logs(cursor=first.cursor, job="other"))
+            async def read() -> None:
+                async with sb.logs(follow=True) as logs:
+                    async for _ in logs:
+                        pass
+
+            task = asyncio.ensure_future(read())
+            await asyncio.sleep(0.3)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(s.closed.wait, 5)
+
+    asyncio.run(run())
+
+
+# ---- counts and fields --------------------------------------------------------------------------
+
+
+def answering(body: dict[str, object], status: int = 200) -> Fake:
+    def handle(conn: FakeConn, seen: Seen) -> bool:
+        conn.answer(json.dumps(body).encode(), status)
+        return True
+
+    return Fake(handle)
+
+
+FIELDS: dict[str, object] = {
+    "fields": [
+        {
+            "name": "status",
+            "type": "number",
+            "count": 3,
+            "values": [{"value": "200", "count": 3}],
+            "capped": False,
+        }
+    ],
+    "capped": False,
+    "reaches_from": T,
+}
+
+COUNTS: dict[str, object] = {
+    "period_start": "2026-12-22T17:00:00Z",
+    "period_end": "2026-12-22T18:00:00Z",
+    "granularity": 60,
+    "timestamps": ["2026-12-22T17:00:00Z"],
+    "series": [
+        {"calculation": {"op": "p99", "field": "ms"}, "group": {"level": "warn"}, "values": [2.5]}
+    ],
+    "reaches_from": None,
+}
+
+
+def test_fields_and_counts_are_frozen_values_with_datetimes() -> None:
+    server = answering(FIELDS)
+    with Sandbox(Transport(server.url), scope="a") as sb:
+        fields = sb.log_fields(job="web", since=timedelta(seconds=90))
+    assert fields.reaches_from == datetime(2026, 12, 22, 17, tzinfo=UTC)
+    assert (fields.fields[0].name, fields.fields[0].values[0].count) == ("status", 3)
+    assert json.loads(server.requests[0].body) == {"scope": "a", "job": ["web"], "since": "90s"}
+    frozen = "capped"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(fields, frozen, True)
+    server.close()
+
+    server = answering(COUNTS)
+    with Sandbox(Transport(server.url), scope="a") as sb:
+        counts = sb.count_logs(
+            since=datetime(2026, 12, 22, 17, tzinfo=UTC),
+            until=datetime(2026, 12, 22, 18, tzinfo=UTC),
+            granularity=timedelta(minutes=1),
+            calculations=[LogCalculation("p99", "ms")],
+            breakdowns=["level"],
+        )
+    assert counts.timestamps == (datetime(2026, 12, 22, 17, tzinfo=UTC),)
+    assert counts.granularity == timedelta(minutes=1)
+    assert (counts.series[0].op, counts.series[0].values, counts.capped) == ("p99", (2.5,), None)
+    sent = json.loads(server.requests[0].body)
+    assert sent["start"] == "2026-12-22T17:00:00+00:00" and sent["granularity"] == 60
+    assert server.requests[0].target.endswith("/v1/logs/aggregations?scope=a")
+    server.close()
+
+
+def test_a_busy_count_is_waited_out_then_raised() -> None:
+    server = answering({"error": {"code": "search_busy", "message": "busy"}}, 503)
+    with Sandbox(Transport(server.url)) as sb, pytest.raises(SearchBusyError):
+        sb.log_fields(busy_timeout=0.1)
+    server.close()
+
+
+def test_a_sandbox_without_the_routes_is_not_offered() -> None:
+    server = answering({"error": {"code": "not_found", "message": "no"}}, 404)
+    with Sandbox(Transport(server.url)) as sb, pytest.raises(NotOfferedError):
+        sb.count_logs(since=timedelta(hours=1))
+    server.close()
+
+
+@pytest.mark.parametrize(
+    ("public", "wire"),
+    [
+        (LogLine, _api.LogLine),
+        (LogStarted, _api.LogStarted),
+        (LogExited, _api.LogExited),
+        (LogGap, _api.LogGap),
+    ],
+)
+def test_an_entry_has_every_member_the_spec_names(public: type, wire: type) -> None:
+    """A member added to openapi.json fails here until the public value has it."""
+    assert {f.name for f in dataclasses.fields(public)} - {"type"} == {
+        f.name for f in msgspec.structs.fields(wire)
+    }

@@ -6,6 +6,7 @@ AsyncFiles Files
 AsyncGenerator Generator
 AsyncJobs Jobs
 AsyncLogMethods LogMethods
+AsyncLogStream LogStream
 AsyncNetworkStream NetworkStream
 AsyncSandbox Sandbox
 AsyncStream Stream
