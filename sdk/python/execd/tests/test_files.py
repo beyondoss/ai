@@ -27,18 +27,20 @@ from beyond_execd import (
     TransportError,
 )
 from beyond_execd._async import transport as async_transport
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 #: Starts with the spaces a long command's keep-alive is made of: a file's own must be kept.
 DATA = b" \n\t " + bytes(range(256)) * 2000
 
 
 def client(url: str) -> Sandbox:
-    return Sandbox(sync_transport.Transport(url))
+    return Sandbox(sync_transport.Transport(Direct(url)))
 
 
 def aclient(url: str) -> AsyncSandbox:
-    return AsyncSandbox(async_transport.AsyncTransport(url))
+    return AsyncSandbox(async_transport.AsyncTransport(AsyncDirect(url)))
 
 
 def test_read_and_write(execd_url: str, tmp_path: Path) -> None:

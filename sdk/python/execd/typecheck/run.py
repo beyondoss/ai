@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import msgspec
-from readme import PREAMBLE, blocks
+from readme import blocks
 
 HERE = Path(__file__).resolve().parent
 _MARK = re.compile(r"# wrong(?:: (?P<name>\w+))?$")
@@ -100,18 +100,17 @@ def main() -> None:
 
 
 def _readme() -> bool:
-    """Every README block type-checks."""
+    """Every block of the README and ADVANCED.md type-checks."""
     failed = False
     with tempfile.TemporaryDirectory(prefix="readme_", dir=HERE) as made:
         for number, (heading, code) in enumerate(blocks()):
             target = Path(made) / f"block_{number}.py"
-            target.write_text(PREAMBLE + code)
+            target.write_text(code)
             for name, check in (("pyright", _pyright), ("mypy", _mypy)):
                 errors = check(target)
                 if errors:
                     failed = True
-                    lines = sorted(line - PREAMBLE.count("\n") for line in errors)
-                    print(f"{name}: README, {heading!r} does not check: {lines}")
+                    print(f"{name}: {heading!r} does not check: {sorted(errors)}")
     print(f"README: {len(blocks())} blocks")
     return failed
 

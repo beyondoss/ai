@@ -11,6 +11,7 @@ from importlib.metadata import version as _version
 from ._args import Duration
 from ._async.files import AsyncFiles
 from ._async.follow import OnReconnecting
+from ._async.front import AsyncFront
 from ._async.job import AsyncJob, AsyncJobStdin, AsyncPipedJob, AsyncPtyJob, Gaps
 from ._async.jobs import AsyncJobs
 from ._async.logs import AsyncLogStream, When
@@ -20,8 +21,10 @@ from ._compat.for_async import AsyncConnecting, AsyncTokenFn
 from ._compat.for_sync import Connecting, TokenFn
 from ._compat.transfer_for_async import AsyncWriteData
 from ._compat.transfer_for_sync import WriteData
+from ._front import Address, Outgoing, Refused
 from ._local import LocalPath
 from ._sync.files import Files
+from ._sync.front import Front
 from ._sync.job import Job, JobStdin, PipedJob, PtyJob
 from ._sync.jobs import Jobs
 from ._sync.logs import LogStream
@@ -126,9 +129,11 @@ __version__ = _version("beyond-execd")
 """The version of this package."""
 
 __all__ = [
+    "Address",
     "ArchiveConflictError",
     "AsyncConnecting",
     "AsyncFiles",
+    "AsyncFront",
     "AsyncJob",
     "AsyncJobStdin",
     "AsyncJobs",
@@ -162,6 +167,7 @@ __all__ = [
     "FileStat",
     "Files",
     "Frame",
+    "Front",
     "Gaps",
     "InvalidQueryError",
     "InvalidRequestError",
@@ -201,6 +207,7 @@ __all__ = [
     "NotOfferedError",
     "Notify",
     "OnReconnecting",
+    "Outgoing",
     "OutputLostError",
     "OutputTooLargeError",
     "PartialUploadError",
@@ -214,6 +221,7 @@ __all__ = [
     "PtySize",
     "Reading",
     "Reconnecting",
+    "Refused",
     "RemoteFileNotFoundError",
     "RemoteIOError",
     "RemoteIsADirectoryError",

@@ -1,36 +1,27 @@
-"""The Python blocks of README.md, each a program of its own once ``PREAMBLE`` is before it."""
+"""The Python blocks of README.md and ADVANCED.md, each a program of its own, as written."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-README = Path(__file__).resolve().parent.parent / "README.md"
-
-#: What a block may take for granted.
-PREAMBLE = """\
-import os
-
-from beyond_execd import Sandbox
-
-url: str = os.environ["EXECD_URL"]
-token: str = os.environ.get("EXECD_TOKEN", "unused")
-sb: Sandbox = Sandbox.connect(url, token=token)
-"""
+PACKAGE = Path(__file__).resolve().parent.parent
+FILES = ("README.md", "ADVANCED.md")
 
 _PART = re.compile(r"^#{2,3} ([^\n]+)$|^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 
 
 def blocks() -> list[tuple[str, str]]:
-    """``(heading, code)`` of each block, in order. A heading with two is numbered."""
+    """``(file and heading, code)`` of each block, in order. A heading with two is numbered."""
     found: list[tuple[str, str]] = []
-    heading = ""
-    for part in _PART.finditer(README.read_text()):
-        if part[1] is not None:
-            heading = part[1]
-        else:
-            name = heading
-            if any(n == name for n, _ in found):
-                name = f"{heading} (again)"
-            found.append((name, part[2]))
+    for file in FILES:
+        heading = ""
+        for part in _PART.finditer((PACKAGE / file).read_text()):
+            if part[1] is not None:
+                heading = part[1]
+            else:
+                name = f"{file}: {heading}"
+                if any(n == name for n, _ in found):
+                    name += " (again)"
+                found.append((name, part[2]))
     return found
