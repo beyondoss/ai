@@ -260,15 +260,20 @@ export class Jobs {
     return (await this.#calls.list(this.name)).map(infoOf);
   }
 
-  /** Delete every ended job of the scope. The ids removed. */
+  /**
+   * Delete every ended job of the scope. The ids removed. An id that names another job by the time of the remove is
+   * left alone, its output with it, and is not among them.
+   */
   async removeEnded(): Promise<string[]> {
     const ended = (await this.#calls.list(this.name))
-      .filter((j) => j.state === "ended" || j.state === "lost")
-      .map((j) => j.id);
+      .filter((j) => j.state === "ended" || j.state === "lost");
     if (ended.length === 0) return [];
-    const r = await this.#calls.remove(this.name, ended);
+    const ids = ended.map((j) => j.id);
+    const r = await this.#calls.remove(this.name, ids, {
+      marks: Object.fromEntries(ended.map((j) => [j.id, j.mark])),
+    });
     const skipped = new Set([...r.running, ...r.mismatch]);
-    return ended.filter((id) => !skipped.has(id));
+    return ids.filter((id) => !skipped.has(id));
   }
 
   /** Kill every job of the scope and delete it. What survived. */

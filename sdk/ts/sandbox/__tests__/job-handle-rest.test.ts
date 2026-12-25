@@ -371,6 +371,39 @@ d(
       expect(new TextDecoder().decode(all.stderr)).toBe("err\n");
       await job.remove();
     });
+
+    it("removeEnded leaves a job that took the id after it looked, and its output", async () => {
+      const name = scope();
+      const sb = await connect(name);
+      const old = await sb.jobs.start("echo", ["old"], { id: "again" });
+      await old.wait();
+      let swapped = false;
+      const between: typeof fetch = async (input, init) => {
+        const res = await fetch(input, init);
+        const url = new URL(String(input));
+        if (
+          !swapped && url.pathname.endsWith("/v1/jobs")
+          && url.searchParams.get("scope") === name
+        ) {
+          // Between the list and the remove: the job goes, the id is used again, and that job ends.
+          const body = await res.arrayBuffer();
+          swapped = true;
+          await old.remove();
+          const fresh = await sb.jobs.start("echo", ["new"], { id: "again" });
+          await fresh.wait();
+          return new Response(body, res);
+        }
+        return res;
+      };
+      const jobs = new Jobs(
+        new HttpTransport({ url: execd!.url, token: execd!.token, fetch: between }),
+        name,
+      );
+      expect(await jobs.removeEnded()).toEqual([]);
+      expect(swapped).toBe(true);
+      const kept = await (await sb.jobs.get("again")).collect();
+      expect(new TextDecoder().decode(kept.stdout)).toBe("new\n");
+    });
   },
 );
 
