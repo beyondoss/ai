@@ -74,7 +74,8 @@ class Endpoint:
         return f"{url}{'&' if '?' in url else '?'}{self.query}"
 
     def __repr__(self) -> str:
-        return f"Endpoint({self.label!r})"
+        # A crash reporter can see one that refused its URL, and has none.
+        return f"Endpoint({getattr(self, 'label', '')!r})"
 
 
 def checked_headers(headers: Mapping[str, str] | None) -> tuple[tuple[str, Secret], ...]:
