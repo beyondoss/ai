@@ -224,6 +224,11 @@ async def _lookup(api: Api, path: str) -> FileStat | None:
         raise
 
 
+def _seconds(st: FileStat) -> float:
+    """The number every driver gives for a time: its digits read as one."""
+    return float(f"{st.mtime_ns // 1_000_000_000}.{st.mtime_ns % 1_000_000_000:09d}")
+
+
 def stat(line: bytes) -> Plan:
     r = R.decode(line, R.Path)
 
@@ -235,7 +240,7 @@ def stat(line: bytes) -> Plan:
             "exists": True,
             "kind": "dir" if st.kind == "directory" else st.kind,
             "size": st.size,
-            "mtime": st.mtime.timestamp(),
+            "mtime": _seconds(st),
             "writable": st.writable,
         }
 
@@ -326,7 +331,7 @@ def write_if_unchanged(line: bytes) -> Plan:
         if expected is not None and not math.isfinite(expected):
             raise InvalidRequestError("`expected_mtime` must be a non-negative number or null")
         st = await _lookup(api, r.path)
-        if (None if st is None else st.mtime.timestamp()) != expected:
+        if (None if st is None else _seconds(st)) != expected:
             raise ConflictError("the file changed since it was read")
         await _write(api, r.path, r.data_b64)
         return {}

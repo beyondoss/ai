@@ -47,6 +47,7 @@ def test_read_and_write(execd_url: str, tmp_path: Path) -> None:
         written = sb.files.write(path, DATA)
         assert (written.size, written.kind) == (len(DATA), "file") and written.etag
         assert written.mtime.tzinfo is not None
+        assert written.mtime_ns == os.stat(path).st_mtime_ns
         assert sb.files.read_bytes(path) == DATA
         assert sb.files.read_bytes(path, offset=4, length=256) == bytes(range(256))
         assert sb.files.read_bytes(path, offset=len(DATA)) == b""
