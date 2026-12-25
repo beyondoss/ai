@@ -268,20 +268,19 @@ def test_what_a_callback_raises_ends_the_call_and_lets_the_answer_go() -> None:
     def fails(attempt: Attempt, status: int) -> None:
         raise MovedError
 
-    closed: list[bool] = []
-
     def handler(conn: Conn, seen: Seen) -> bool:
         conn.stream()
-        closed.append(conn.wait_closed())
+        conn.wait_closed(30)
         return False
 
     with (
         fake(handler) as server,
         Sandbox.behind(Script([Address(server.url)]), on_response=fails) as sb,
-        pytest.raises(MovedError),
     ):
-        sb.exec(["x"])
-    assert closed == [True]
+        with pytest.raises(MovedError):
+            sb.exec(["x"])
+        # Before the client itself closes, which would let everything go.
+        assert server.conns[0].closed.wait(5)
 
 
 def test_an_address_shows_no_secret() -> None:
