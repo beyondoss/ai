@@ -3,9 +3,19 @@ mypy, and every other line has to be clean: ``run.py`` checks both. Nothing here
 
 import io
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from beyond_execd import AsyncSandbox, Exit, Frame, PermissionDeniedError, Sandbox, Stdout
+from beyond_execd import (
+    AsyncSandbox,
+    Exit,
+    Frame,
+    LogCalculation,
+    LogLine,
+    PermissionDeniedError,
+    Sandbox,
+    Stdout,
+)
 
 URL = "http://sandbox.invalid/"
 
@@ -138,3 +148,44 @@ async def the_sync_client_takes_no_async_source(sb: Sandbox) -> None:
         yield b"x"
 
     sb.files.write("a", pieces())  # wrong
+
+
+def right_logs(sb: Sandbox) -> None:
+    with sb.logs(since=timedelta(hours=1), job=["a", "b"], stream="stderr", follow=True) as log:
+        for entry in log:
+            if isinstance(entry, LogLine):
+                entry.line.upper()
+            elif entry.type == "exited":
+                entry.code.bit_length()
+        print(log.cursor, log.before, log.truncated, log.skipped_long_lines)
+        log.cursor = "c"  # wrong
+    sb.log_fields(since=datetime.now(UTC)).fields[0].name.upper()
+    sb.count_logs(since=timedelta(days=1), calculations=[LogCalculation("max", "ms")])
+
+
+async def right_logs_async(sb: AsyncSandbox) -> None:
+    async with sb.logs(tail=5) as log:
+        async for entry in log:
+            entry.type.upper()
+    bool((await sb.log_fields()).capped)
+    bool((await sb.count_logs(since=timedelta(days=1))).more)
+
+
+def logs_are_typed(sb: Sandbox) -> None:
+    sb.logs("error")  # wrong
+    sb.logs(since="10m")  # wrong
+    sb.logs(stream="out")  # wrong
+    sb.logs(tail="5")  # wrong
+    sb.logs(order="desc")  # wrong
+    sb.count_logs()  # wrong
+    LogCalculation("median")  # wrong
+    for entry in sb.logs():
+        entry.line.upper()  # wrong
+
+
+async def logs_are_awaited(sb: AsyncSandbox) -> None:
+    print(sb.log_fields().fields)  # wrong
+    for _ in sb.logs():  # wrong
+        pass
+    with sb.logs():  # wrong
+        pass

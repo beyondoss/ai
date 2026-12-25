@@ -5,7 +5,9 @@
 
 ``AsyncSandbox`` is the same with ``await``. Every failure is an ``ExecdError``."""
 
+from ._async.logs import AsyncLogStream
 from ._async.sandbox import AsyncSandbox
+from ._sync.logs import LogStream
 from ._sync.sandbox import Sandbox
 from .errors import (
     ArchiveConflictError,
@@ -50,6 +52,7 @@ from .errors import (
     WaitTimeoutError,
 )
 from .models import (
+    CalculationOp,
     DirEntry,
     ExecResult,
     Exit,
@@ -61,6 +64,20 @@ from .models import (
     JobLost,
     Killed,
     Listing,
+    LogCalculation,
+    LogCapped,
+    LogCounts,
+    LogEntry,
+    LogExited,
+    LogField,
+    LogFields,
+    LogGap,
+    LogLine,
+    LogReconnecting,
+    LogSeries,
+    LogStarted,
+    LogUnknown,
+    LogValue,
     Process,
     SearchMatch,
     SearchResult,
@@ -76,9 +93,11 @@ __version__ = "0.1.0.dev0"
 
 __all__ = [
     "ArchiveConflictError",
+    "AsyncLogStream",
     "AsyncSandbox",
     "AuthError",
     "BusyError",
+    "CalculationOp",
     "CommandFailedError",
     "ConflictError",
     "ConnectError",
@@ -103,6 +122,21 @@ __all__ = [
     "KeyConflictError",
     "Killed",
     "Listing",
+    "LogCalculation",
+    "LogCapped",
+    "LogCounts",
+    "LogEntry",
+    "LogExited",
+    "LogField",
+    "LogFields",
+    "LogGap",
+    "LogLine",
+    "LogReconnecting",
+    "LogSeries",
+    "LogStarted",
+    "LogStream",
+    "LogUnknown",
+    "LogValue",
     "NotOfferedError",
     "OutputLostError",
     "OutputTooLargeError",

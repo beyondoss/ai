@@ -1,6 +1,6 @@
 """``sandbox.logs()`` against a real execd, sync and async: what the fake server of ``test_logs.py`` can only claim.
 
-Needs the endpoint binary (``cargo build -p beyond-execd``, or ``EXECD_BIN``); skipped without it.
+Jobs are started with the generated operations, so these tests stand on the logs alone.
 """
 
 from __future__ import annotations
@@ -11,15 +11,28 @@ import itertools
 import os
 import socket
 import threading
+import time
+from collections.abc import Awaitable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Iterator
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 import pytest
 
-from beyond_execd._errors_old import InvalidQueryError
-from beyond_execd._models_old import LogEntry, LogExited, LogGap, LogLine
-from beyond_execd.sandbox import AsyncSandbox, Sandbox
+from beyond_execd import (
+    AsyncLogStream,
+    AsyncSandbox,
+    InvalidQueryError,
+    InvalidRequestError,
+    LogCalculation,
+    LogEntry,
+    LogExited,
+    LogGap,
+    LogLine,
+    Sandbox,
+    _api,
+)
+from beyond_execd._sync.transport import Transport
 
 _scopes = itertools.count()
 
@@ -37,8 +50,40 @@ def rows(count: int, width: int, hit: int = 0) -> str:
     )
 
 
-def run(sb: Sandbox, script: str) -> None:
-    sb.jobs.start("sh", ["-c", script]).wait()
+_jobs = itertools.count()
+
+
+class Jobs:
+    """The jobs of one scope, by the generated operations."""
+
+    def __init__(self, url: str, scope: str) -> None:
+        self.transport = Transport(url)
+        self.scope = scope
+
+    def start(self, script: str) -> str:
+        id_ = f"j{next(_jobs)}"
+        body = _api.JobStartRequest(id=id_, command="sh", args=["-c", script])
+        self.transport.send(_api.start_job(body, scope=self.scope))
+        return id_
+
+    def wait(self, id_: str) -> None:
+        while self.transport.send(_api.get_job(id_, scope=self.scope)).state == "running":
+            time.sleep(0.05)
+
+    def run(self, script: str) -> str:
+        id_ = self.start(script)
+        self.wait(id_)
+        return id_
+
+
+def sandbox(url: str) -> tuple[Sandbox, Jobs]:
+    name = scope()
+    return Sandbox.connect(url, scope=name), Jobs(url, name)
+
+
+async def sandbox_async(url: str) -> tuple[AsyncSandbox, Jobs]:
+    name = scope()
+    return await AsyncSandbox.connect(url, scope=name), Jobs(url, name)
 
 
 def numbers(entries: list[LogEntry]) -> list[int]:
@@ -104,10 +149,10 @@ def relay(execd_url: str) -> Iterator[Relay]:
 
 
 def test_a_follow_over_cut_connections_gives_every_line_once(relay: Relay) -> None:
-    sb = Sandbox.connect(relay.url, scope=scope())
-    sb.jobs.start("sh", ["-c", rows(3_000, 100)])
+    sb, jobs = sandbox(relay.url)
+    jobs.start(rows(3_000, 100))
     got: list[LogEntry] = []
-    with sb.logs(follow=True, since="1h") as logs:
+    with sb.logs(follow=True, since=timedelta(hours=1)) as logs:
         for e in logs:
             got.append(e)
             if isinstance(e, LogExited):
@@ -120,9 +165,9 @@ def test_a_follow_over_cut_connections_gives_every_line_once(relay: Relay) -> No
 def test_a_follow_stopped_at_its_limit_goes_on_from_cursor_with_nothing_twice(
     execd_url: str, limit: int
 ) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    run(sb, rows(10, 40))
-    first = sb.logs(follow=True, since="1h", limit=limit)
+    sb, jobs = sandbox(execd_url)
+    jobs.run(rows(10, 40))
+    first = sb.logs(follow=True, since=timedelta(hours=1), limit=limit)
     head = list(first)
     assert numbers(head) == list(range(limit))
     everything = head + list(sb.logs(cursor=first.cursor))
@@ -136,17 +181,19 @@ def test_a_follow_stopped_at_its_limit_goes_on_from_cursor_with_nothing_twice(
 def test_more_matches_than_one_answer_come_once_each_oldest_first_or_as_a_tail(
     execd_url: str,
 ) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    run(sb, rows(6_000, 400, 1))
-    for options in ({"since": "1h"}, {"tail": 6_000}):
-        logs = sb.logs(query="HIT", **options)
+    sb, jobs = sandbox(execd_url)
+    jobs.run(rows(6_000, 400, 1))
+    for logs in (
+        sb.logs(query="HIT", since=timedelta(hours=1)),
+        sb.logs(query="HIT", tail=6_000),
+    ):
         assert numbers(list(logs)) == list(range(6_000))
         assert not logs.truncated
 
 
 def test_context_over_more_than_one_answer_gives_each_line_once(execd_url: str) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    run(sb, rows(6_000, 400, 100))
+    sb, jobs = sandbox(execd_url)
+    jobs.run(rows(6_000, 400, 100))
     got = list(sb.logs(query="HIT", context=50))
     assert numbers(got) == list(range(6_000))
     assert numbers([e for e in got if isinstance(e, LogLine) and e.match]) == list(
@@ -155,8 +202,8 @@ def test_context_over_more_than_one_answer_gives_each_line_once(execd_url: str) 
 
 
 def test_scrolls_back_with_before_to_the_first_line(execd_url: str) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    run(sb, rows(5_000, 300))
+    sb, jobs = sandbox(execd_url)
+    jobs.run(rows(5_000, 300))
     logs = sb.logs(tail=700)
     got = numbers(list(logs))
     while logs.before is not None:
@@ -185,13 +232,13 @@ BEHIND = f'echo "row 000000 first"; sleep 1; {rows(200_000, 200)}'
 
 
 def test_a_follower_that_falls_behind_is_told_of_the_gap(execd_url: str) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    job = sb.jobs.start("sh", ["-c", BEHIND])
+    sb, jobs = sandbox(execd_url)
+    job = jobs.start(BEHIND)
     got: list[LogEntry] = []
     with sb.logs(follow=True) as logs:
         for e in logs:
             if not got:
-                job.wait()  # stall until far more than execd keeps has been written
+                jobs.wait(job)  # stall until far more than execd keeps has been written
             got.append(e)
             if isinstance(e, LogExited):
                 break
@@ -202,11 +249,11 @@ def test_async_follows_over_cuts_reads_a_long_tail_and_falls_behind(
     execd_url: str, relay: Relay
 ) -> None:
     async def read(
-        sb: AsyncSandbox, until_exit: bool, stall: Any = None, **options: Any
+        log: AsyncLogStream, until_exit: bool, stall: Awaitable[None] | None = None
     ) -> list[LogEntry]:
         got: list[LogEntry] = []
-        async with sb.logs(**options) as logs:
-            async for e in logs:
+        async with log as entries:
+            async for e in entries:
                 if stall is not None and not got:
                     await stall
                 got.append(e)
@@ -215,20 +262,22 @@ def test_async_follows_over_cuts_reads_a_long_tail_and_falls_behind(
         return got
 
     async def main() -> None:
-        sb = await AsyncSandbox.connect(relay.url, scope=scope())
-        await sb.jobs.start("sh", ["-c", rows(3_000, 100)])
-        assert numbers(await read(sb, True, follow=True, since="1h")) == list(range(3_000))
+        sb, jobs = await sandbox_async(relay.url)
+        jobs.start(rows(3_000, 100))
+        assert numbers(await read(sb.logs(follow=True, since=timedelta(hours=1)), True)) == list(
+            range(3_000)
+        )
         assert relay.cut == 5
 
-        sb = await AsyncSandbox.connect(execd_url, scope=scope())
-        job = await sb.jobs.start("sh", ["-c", rows(6_000, 400, 100)])
-        await job.wait()
-        assert numbers(await read(sb, False, tail=6_000)) == list(range(6_000))
-        assert numbers(await read(sb, False, query="HIT", context=50)) == list(range(6_000))
+        sb, jobs = await sandbox_async(execd_url)
+        jobs.run(rows(6_000, 400, 100))
+        assert numbers(await read(sb.logs(tail=6_000), False)) == list(range(6_000))
+        assert numbers(await read(sb.logs(query="HIT", context=50), False)) == list(range(6_000))
 
-        sb = await AsyncSandbox.connect(execd_url, scope=scope())
-        job = await sb.jobs.start("sh", ["-c", BEHIND])
-        _fell_behind(await read(sb, True, stall=job.wait(), follow=True))
+        sb, jobs = await sandbox_async(execd_url)
+        job = jobs.start(BEHIND)
+        stall = asyncio.to_thread(jobs.wait, job)
+        _fell_behind(await read(sb.logs(follow=True), True, stall))
 
     asyncio.run(main())
 
@@ -240,12 +289,16 @@ EVERY_HIT = sorted(3 * list(range(500, 35_000, 1_000)))
 
 
 def test_eight_searches_at_once_over_full_logs_all_end_with_the_full_result(execd_url: str) -> None:
-    sb = Sandbox.connect(execd_url, scope=scope())
-    for job in [sb.jobs.start("sh", ["-c", FULL]) for _ in range(3)]:
-        job.wait()
+    sb, jobs = sandbox(execd_url)
+    for job in [jobs.start(FULL) for _ in range(3)]:
+        jobs.wait(job)
 
     def search(i: int) -> list[int]:
-        logs = sb.logs(query="HIT", tail=1_000) if i % 2 else sb.logs(query="HIT", since="1h")
+        logs = (
+            sb.logs(query="HIT", tail=1_000)
+            if i % 2
+            else sb.logs(query="HIT", since=timedelta(hours=1))
+        )
         return sorted(numbers(list(logs)))
 
     with ThreadPoolExecutor(8) as pool:
@@ -254,14 +307,55 @@ def test_eight_searches_at_once_over_full_logs_all_end_with_the_full_result(exec
 
 def test_eight_async_searches_at_once_over_full_logs(execd_url: str) -> None:
     async def main() -> None:
-        sb = await AsyncSandbox.connect(execd_url, scope=scope())
-        for job in [await sb.jobs.start("sh", ["-c", FULL]) for _ in range(3)]:
-            await job.wait()
+        sb, jobs = await sandbox_async(execd_url)
+        for job in [jobs.start(FULL) for _ in range(3)]:
+            jobs.wait(job)
 
         async def search(i: int) -> list[int]:
-            logs = sb.logs(query="HIT", tail=1_000) if i % 2 else sb.logs(query="HIT", since="1h")
+            logs = (
+                sb.logs(query="HIT", tail=1_000)
+                if i % 2
+                else sb.logs(query="HIT", since=timedelta(hours=1))
+            )
             return sorted(numbers([e async for e in logs]))
 
         assert await asyncio.gather(*(search(i) for i in range(8))) == [EVERY_HIT] * 8
 
     asyncio.run(main())
+
+
+def test_fields_and_counts_of_real_lines(execd_url: str) -> None:
+    sb, jobs = sandbox(execd_url)
+    jobs.run("""echo '{"level":"warn","ms":5}'; echo '{"level":"info","ms":7}'""")
+    fields = {f.name: f for f in sb.log_fields(since=timedelta(hours=1)).fields}
+    assert (fields["ms"].type, fields["ms"].count) == ("number", 2)
+    counts = sb.count_logs(
+        since=timedelta(hours=1),
+        calculations=[LogCalculation("count"), LogCalculation("max", "ms")],
+        query="level:warn",
+    )
+    assert [(s.op, sum(s.values)) for s in counts.series] == [("count", 1.0), ("max", 5.0)]
+    assert counts.period_start < counts.timestamps[-1] <= counts.period_end
+
+
+def test_reads_pages_and_goes_on_from_a_cursor(execd_url: str) -> None:
+    sb, jobs = sandbox(execd_url)
+    job = jobs.run("echo one; echo two; exit 3")
+    first = sb.logs(tail=10_000)
+    got = list(first)
+    assert [e.line if isinstance(e, LogLine) else e.type for e in got] == [
+        "started",
+        "one",
+        "two",
+        "exited",
+    ]
+    assert isinstance(got[3], LogExited) and (got[3].code, got[3].job) == (3, job)
+
+    # Past a page of the server's own size: every line comes, once.
+    jobs.run("seq 1 2500")
+    after = sb.logs(cursor=first.cursor)
+    assert [e.line for e in after if isinstance(e, LogLine)] == [str(i) for i in range(1, 2501)]
+    assert list(sb.logs(cursor=after.cursor)) == []
+    assert sum(isinstance(e, LogLine) for e in sb.logs(limit=7)) == 7
+    with pytest.raises(InvalidRequestError, match="cursor_query_mismatch"):
+        list(sb.logs(cursor=first.cursor, job="other"))
