@@ -43,6 +43,7 @@ from ..errors import (
     RequestTimeoutError,
     TooLargeError,
     TransportError,
+    from_elsewhere,
     refusal,
 )
 from .front import Direct, Front
@@ -71,7 +72,8 @@ _KEEP_IDLE: Final = 64
 _IDLE_EXPIRY: Final = 5.0
 #: The longest ``Retry-After`` taken as said.
 _DAY: Final = 86_400
-#: The refusals a front is asked about: each can be about the way to the sandbox.
+#: The refusals a front is asked about, with a 404 that is not execd's: each can be about the way to
+#: the sandbox.
 _ASKED: Final = frozenset({401, 403, 409, 503})
 
 
@@ -548,7 +550,9 @@ class Transport:
             self.label = reach.endpoint.label
             sending = Attempt(op.method, op.path, attempt)
             got = self._sent(lease, reach, op, content, silence, deadline, sending)
-            if isinstance(got, Stream) or asked.once or got.status not in _ASKED:
+            if isinstance(got, Stream) or asked.once:
+                return got
+            if got.status not in _ASKED and not from_elsewhere(got.error):
                 return got
             refused = Refused(got.status, got.error.api_code, got.retry_after, attempt)
             with _in_time(self.label, deadline):

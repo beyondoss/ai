@@ -16,6 +16,7 @@ from beyond_execd import (
     AsyncSandbox,
     Attempt,
     ConflictError,
+    EndpointError,
     ExecdError,
     InvalidRequestError,
     Outgoing,
@@ -140,6 +141,72 @@ def test_a_refusal_that_is_the_clients_is_raised() -> None:
         with Sandbox.behind(script) as sb, pytest.raises(ConflictError):
             sb.exec(["x"])
         assert len(server.requests) == 1
+
+
+def page(conn: Conn, seen: Seen) -> bool:
+    """What answers at the address of a sandbox that was deleted."""
+    conn.answer(b"<!DOCTYPE html><title>Not found</title>", 404, ("Content-Type: text/html",))
+    return True
+
+
+def ended_then_page(conn: Conn, seen: Seen) -> bool:
+    """A job that ends, whose sandbox is deleted before the job is removed."""
+    if seen.method == "DELETE":
+        return page(conn, seen)
+    conn.stream()
+    conn.chunk(b'{"attached":{"mark":"ab12","from":0}}\n{"exit_code":0,"ended":1700000001}\n')
+    conn.end()
+    return True
+
+
+CALLS: dict[str, tuple[Handler, Callable[[Sandbox, Job], object]]] = {
+    "exec": (page, lambda sb, _: sb.exec(["x"])),
+    "read": (page, lambda sb, _: sb.files.read_bytes("/f")),
+    "logs": (page, lambda sb, _: list(sb.logs())),
+    "start": (page, lambda sb, _: sb.jobs.start(["x"])),
+    "output": (page, lambda _, job: list(job.output())),
+    "wait": (page, lambda _, job: job.wait()),
+    "wait and remove": (ended_then_page, lambda _, job: job.wait(remove=True)),
+    "stdin": (page, lambda _, job: job.stdin.write(b"x")),
+    "kill": (page, lambda _, job: job.kill()),
+    "remove": (page, lambda _, job: job.remove()),
+}
+
+
+@pytest.mark.parametrize("name", CALLS)
+def test_a_404_that_is_not_the_sandboxs_is_the_fronts_to_explain(name: str) -> None:
+    handler, call = CALLS[name]
+    with fake(handler) as server:
+        script = Script([Address(server.url)], again=lambda _: False)
+        transport = Transport(script)
+        with Sandbox(transport) as sb, pytest.raises(EndpointError) as e:
+            call(sb, Job(transport, "default", "j", mark="ab12"))
+    assert (e.value.status, e.value.code) == (404, "endpoint")
+    # Neither the page nor a word of a file or a job.
+    assert "<" not in str(e.value)
+    assert e.value.hint is None
+    assert [refused for _, refused, _ in script.told] == [Refused(404, "endpoint", None, 1)]
+
+
+def test_a_follow_goes_on_at_the_address_after_a_404_that_is_not_the_sandboxs() -> None:
+    async def run(script: Script) -> None:
+        transport = AsyncTransport(AsyncScript(script))
+        async with AsyncSandbox(transport):
+            await AsyncJob(transport, "default", "j", mark="ab12").wait()
+
+    with fake(page) as gone, fake(ended_then_page) as moved:
+        script = Script([Address(gone.url), Address(moved.url)])
+        asyncio.run(run(script))
+        assert (len(gone.requests), len(moved.requests)) == (1, 1)
+
+
+@pytest.mark.parametrize("code", ["not_found", "job_not_found", "one_we_do_not_know"])
+def test_the_sandboxs_own_404_is_never_told(code: str) -> None:
+    with fake(refuses_once(404, code)) as server:
+        script = Script([Address(server.url)])
+        with Sandbox.behind(script) as sb, pytest.raises(ExecdError) as e:
+            sb.exec(["x"])
+        assert (e.value.api_code, len(server.requests), script.told) == (code, 1, [])
 
 
 def test_a_start_shows_its_key_and_an_upload_that_it_goes_once() -> None:

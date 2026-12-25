@@ -41,7 +41,8 @@ class Front(Protocol):
     ) -> bool:
         """Say whether to send a request again that was answered 401, 403, 409 or 503.
 
-        Never asked about a request with ``once``.
+        Asked too about a 404 that is not the sandbox's own, with the code ``endpoint``: nothing at
+        the address knows the sandbox. Never asked about a request with ``once``.
 
         Args:
             request: The request.

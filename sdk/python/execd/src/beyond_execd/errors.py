@@ -901,6 +901,21 @@ class _Body(msgspec.Struct):
 _BODY: Final = msgspec.json.Decoder(_Body)
 
 
+def from_elsewhere(error: ExecdError) -> bool:
+    """Whether ``error`` is a 404 that execd did not give.
+
+    execd's own always has a code. One without is from what stands in front of the sandbox, and says
+    nothing about a file or a job: only that the address leads to no sandbox.
+
+    Args:
+        error: The error of an answer.
+
+    Returns:
+        ``True`` for such a 404.
+    """
+    return error.status == 404 and error.api_code == "endpoint"
+
+
 def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = None) -> ExecdError:
     """The error of an answer that refused.
 
@@ -926,6 +941,9 @@ def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = 
             code = "not_implemented"
         else:
             code = "endpoint"
+        if status == 404:
+            # A page for a browser, of no use in an error.
+            said.message = "no sandbox answers at this address"
     message = f"{what} returned {status}" + (f": {said.message[:400]}" if said.message else "")
     cls: type[ExecdError] = CODES.get(code, EndpointError)
     if cls is EndpointError and status in (401, 403):

@@ -37,6 +37,7 @@ from ..errors import (
     SearchBusyError,
     TooLargeError,
     TransportError,
+    from_elsewhere,
 )
 from ..models import (
     CalculationOp,
@@ -272,7 +273,7 @@ def _no_progress() -> ProtocolError:
 
 
 def _refused(refusal: Refusal, *, connected: bool) -> ExecdError:
-    if refusal.status in (404, 405) and not connected:
+    if refusal.status in (404, 405) and not connected and not from_elsewhere(refusal.error):
         return NotOfferedError(refusal.error.message, status=refusal.status)
     return refusal.error
 
