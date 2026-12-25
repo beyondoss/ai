@@ -59,7 +59,7 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 
 Job error codes (standard shape): `400 invalid_job_id`, `invalid_job_name`, `invalid_retain_bytes`, `409 retain_over_budget`, `name_taken`, `invalid_idempotency_key`, `invalid_pty`, `unsupported_signal`,
 `invalid_notify`, `terminal_has_no_eof`, `missing_scope`, `unknown_field`, `invalid_request` (malformed JSON or wrong types); `404 job_not_found` (also an `attach`/`read`
-`mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`), `stale_writer` (+`written`; a higher `fence` has the stdin),
+`mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`), `stale_writer` (+`written`; another writer took the stdin),
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` (a `?mark=` or body `mark` of another incarnation, on `DELETE`, `PATCH`, `stop`, `signal` and `stdin`) and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
 `overloaded`, each with `Retry-After: 1` (every 503 is "try again": a terminal frees when a job ends, a load

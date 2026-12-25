@@ -172,9 +172,6 @@ pub(super) fn api(r: Refused) -> ApiError {
     if let Some(written) = r.written() {
         e = e.with("written", json!(written));
     }
-    if let Some(fence) = r.fence() {
-        e = e.with("fence", json!(fence));
-    }
     if let Some(at) = r.at() {
         e = e.with("at", json!(at));
     }
@@ -412,17 +409,23 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
 // POST /v1/jobs/{id}/stdin
 
 async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
-    let t = target(call, &["at", "eof", "timeout_ms", "mark", "fence"])?;
-    let at = t.number("at")?.unwrap_or(0);
-    let eof = t.flag("eof")?.unwrap_or(false);
+    let t = target(call, &["at", "eof", "timeout_ms", "mark", "fence", "take"])?;
+    let take = t.flag("take")?.unwrap_or(false);
+    let at = t.number("at")?;
+    let eof = t.flag("eof")?;
     let timeout = t.number("timeout_ms")?;
     let fence = t.number("fence")?;
     let data = read_body(call).await?;
     if data.len() > WRITE_MAX {
         return Err(ApiError::new(413, "too_large", "write too large"));
     }
+    if take && (at.is_some() || eof.is_some() || fence.is_some() || !data.is_empty()) {
+        return Err(ApiError::invalid_request(
+            "`take` goes alone: no `at`, `eof`, `fence` or body",
+        ));
+    }
     let mut job = json!({
-        "op": "write", "scope": t.scope, "id": t.id, "at": at, "eof": eof,
+        "op": "write", "scope": t.scope, "id": t.id, "at": at.unwrap_or(0), "eof": eof.unwrap_or(false), "take": take,
         "data": base64::engine::general_purpose::STANDARD.encode(&data),
     });
     if let Some(m) = t.query.get("mark") {
