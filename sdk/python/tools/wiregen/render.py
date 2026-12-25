@@ -75,8 +75,12 @@ def _pairs(*items: tuple[str, _Value]) -> tuple[tuple[str, str], ...]:
 
 _HELPERS = {
     "_segment": """
-def _segment(value: str | int) -> str:
-    return quote(str(value), safe="")
+def _segment(name: str, value: str | int) -> str:
+    text = str(value)
+    # URL parsing would resolve these to another operation.
+    if text in ("", ".", ".."):
+        raise {bad_input}(f"{name} is missing or not an ID: {text!r}.")
+    return quote(text, safe="")
 """,
     "_raw": """
 def _raw(data: bytes) -> bytes:
@@ -107,6 +111,34 @@ def docstring(text: str, indent: str) -> str:
     return "".join(f"{indent}{line}".rstrip() + "\n" for line in lines)
 
 
+@dataclass(frozen=True)
+class Dialect:
+    """What differs between the clients that are generated."""
+
+    #: Without the operations: only the types.
+    functions: bool = True
+    #: The module and class of the error for a path parameter that cannot be one.
+    bad_input: tuple[str, str] = (".errors", "InvalidRequestError")
+    #: A function takes a body that is not JSON as ``bytes``; otherwise its caller streams it.
+    upload_body: bool = False
+    #: A repeated ``DELETE`` finds it gone and may answer with no body.
+    empty_delete: bool = False
+
+
+@dataclass
+class Method:
+    """An operation as a method of a client."""
+
+    group: str
+    name: str
+    function: str
+    #: Parameters as they are written in the signature, and the arguments that pass them on.
+    signature: str
+    call: str
+    answer: str
+    doc: str
+
+
 @dataclass
 class _Answer:
     annotation: str
@@ -114,8 +146,10 @@ class _Answer:
 
 
 class Renderer:
-    def __init__(self, spec: Spec) -> None:
+    def __init__(self, spec: Spec, dialect: Dialect) -> None:
         self.spec = spec
+        self.dialect = dialect
+        self.methods: list[Method] = []
         self.schemas = Schemas(spec)
         self.decoders: dict[str, str] = {}
         self.functions: list[str] = []
@@ -249,7 +283,7 @@ class Renderer:
                 docs.append(f"``{attr}``: {p.description}")
             if p.place == "path":
                 arguments.append(f"{attr}: {t.expr}")
-                url = url.replace(f"{{{p.name}}}", f"{{_segment({attr})}}")
+                url = url.replace(f"{{{p.name}}}", f"{{_segment('{attr}', {attr})}}")
                 continue
             if p.place not in pairs:
                 raise ValueError(f"{name}: a parameter in {p.place} is not supported")
@@ -274,9 +308,19 @@ class Renderer:
                 else:
                     arguments.append(f"body: {t.expr} | None = None")
                     sends.append("body=None if body is None else msgspec.json.encode(body)")
-            else:
+            else:  # not JSON: the content itself
+                if self.dialect.upload_body:
+                    arguments.append("body: bytes")
+                    sends.append("body=body")
                 sends.append(f'upload="{media_type}"')
         answer, frame = self.answers(op, hint)
+        if (
+            self.dialect.empty_delete
+            and method == "delete"
+            and answer.annotation != "None"
+            and "| None" not in answer.annotation
+        ):
+            answer = _Answer(f"{answer.annotation} | None", f"_or_empty({answer.decode})")
         named = (("query", pairs["query"]), ("headers", pairs["header"]))
         sends[:0] = [f"{key}=_pairs({', '.join(values)})" for key, values in named if values]
         where = f'f"{url}"' if "{" in url else f'"{url}"'
@@ -284,6 +328,20 @@ class Renderer:
         fields += [f"answer={answer.decode}", f"frame={frame.decode}"]
         signature = ", ".join(arguments + (["*", *keywords] if keywords else []))
         doc = docstring("\n\n".join(d for d in docs if d), "    ")
+        group, _, short = wanted.partition("#")
+        passed = [a.split(":", 1)[0] for a in arguments]
+        passed += [f"{k}={k}" for k in (k.split(":", 1)[0] for k in keywords)]
+        self.methods.append(
+            Method(
+                group=snake(group),
+                name=safe(snake(short or group)),
+                function=name,
+                signature=signature,
+                call=", ".join(passed),
+                answer=answer.annotation,
+                doc="\n\n".join(d for d in docs if d),
+            )
+        )
         self.functions.append(
             f"def {name}({signature}) -> Operation[{answer.annotation}, {frame.annotation}]:\n"
             f"{doc}    return Operation({', '.join(fields)},)\n"
@@ -391,11 +449,19 @@ class Renderer:
             for name, expr in self.decoders.items()
         ]
         body = [_REQUEST, *classes, "".join(known), "".join(self.aliases()), "".join(decoders)]
-        functions = "\n\n".join(self.functions)
-        helpers = [text for name, text in _HELPERS.items() if re.search(rf"\b{name}\b", functions)]
-        if "_pairs(" in functions:
+        functions = self.dialect.functions
+        written = "\n\n".join(self.functions) if functions else ""
+        source_module, error = self.dialect.bad_input
+        helpers = [
+            text.replace("{bad_input}", error)
+            for name, text in _HELPERS.items()
+            if re.search(rf"\b{name}\b", written)
+        ]
+        if "_pairs(" in written:
             helpers.append(_PAIRS)
-        text = "\n\n".join(x for x in (*body, *helpers, *readers, functions) if x)
+        if not functions:
+            body = body[1:]  # no operations: no ``Request``
+        text = "\n\n".join(x for x in (*body, *helpers, *readers, written) if x)
         code = re.sub(r'""".*?"""|#[^\n]*', "", text, flags=re.S)
         used = set(re.findall(r"\w+", code))
         head = [
@@ -403,16 +469,25 @@ class Renderer:
             "from __future__ import annotations\n",
         ]
         for module, names in _IMPORTS.items():
-            if wanted := [n for n in names if n in used]:
+            # A member of the API may be called ``field``: ``Request`` alone needs it.
+            wanted = [n for n in names if n in used and (n != "field" or functions)]
+            if wanted:
                 head.append(f"from {module} import {', '.join(wanted)}")
-        head.append("\nimport msgspec")
+        head.append("")
+        if "msgspec" in used:
+            head.append("import msgspec")
         if wanted := [n for n in _MSGSPEC if n in used]:
             head.append(f"from msgspec import {', '.join(wanted)}")
         if "_field" in used:
             head.append("from msgspec import field as _field")
+        if error in used:
+            head.append(f"\nfrom {source_module} import {error}")
         return "\n".join(head) + "\n\n" + text.lstrip("\n")
 
 
-def generate(spec: Spec, source: str) -> tuple[str, list[str]]:
-    renderer = Renderer(spec)
-    return renderer.render(source), renderer.schemas.untagged
+def generate(
+    spec: Spec, source: str, dialect: Dialect = Dialect()
+) -> tuple[str, list[Method], list[str]]:
+    """The module, its operations as methods, and the unions nothing tells apart."""
+    renderer = Renderer(spec, dialect)
+    return renderer.render(source), renderer.methods, renderer.schemas.untagged

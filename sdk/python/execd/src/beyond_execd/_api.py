@@ -11,6 +11,8 @@ import msgspec
 from msgspec import UNSET, Raw, Struct, UnsetType
 from msgspec import field as _field
 
+from .errors import InvalidRequestError
+
 A = TypeVar("A")
 F = TypeVar("F")
 
@@ -86,9 +88,9 @@ class ExecResultBackgroundItem(Struct, frozen=True, kw_only=True):
 class Frame(Struct, frozen=True, kw_only=True):
     """One NDJSON line. A frame with no known member is a heartbeat (`{}`); ignore unknown members. Exactly one final frame (`exit_code`, `signal` or `timed_out` for exec; `exit_code` or `signal` with `ended`, or `error`, for a job), then the body ends. Closing an exec or held-start connection kills the group; closing a follow never does."""
 
-    stdout: str | None = None
+    stdout: bytes | None = None
     """Output bytes, base64. Never empty."""
-    stderr: str | None = None
+    stderr: bytes | None = None
     """Output bytes, base64. Never empty."""
     shell_exit: int | None = None
     """The shell exited but its process group still has a live member."""
@@ -816,8 +818,12 @@ _HEALTHZ_RESPONSE: Final = msgspec.json.Decoder(HealthzResponse)
 _LOG_ENTRY: Final = msgspec.json.Decoder(LogEntry)
 
 
-def _segment(value: str | int) -> str:
-    return quote(str(value), safe="")
+def _segment(name: str, value: str | int) -> str:
+    text = str(value)
+    # URL parsing would resolve these to another operation.
+    if text in ("", ".", ".."):
+        raise InvalidRequestError(f"{name} is missing or not an ID: {text!r}.")
+    return quote(text, safe="")
 
 
 def _raw(data: bytes) -> bytes:
@@ -966,7 +972,7 @@ def get_job(id_: str, *, scope: str | None = None) -> Operation[Job, Never]:
     ``scope``: The job namespace; `id` is unique within one. Default `""`."""
     return Operation(
         method="GET",
-        path=f"/v1/jobs/{_segment(id_)}",
+        path=f"/v1/jobs/{_segment('id_', id_)}",
         query=_pairs(("scope", scope)),
         answer=_JOB.decode,
         frame=_no_frames,
@@ -983,7 +989,7 @@ def patch_job(id_: str, body: JobPatch, *, scope: str | None = None) -> Operatio
     ``scope``: The job namespace; `id` is unique within one. Default `""`."""
     return Operation(
         method="PATCH",
-        path=f"/v1/jobs/{_segment(id_)}",
+        path=f"/v1/jobs/{_segment('id_', id_)}",
         query=_pairs(("scope", scope)),
         body=msgspec.json.encode(body),
         answer=_JOB.decode,
@@ -1007,7 +1013,7 @@ def delete_job(
     ``mark``: The incarnation (`mark`) the caller means; another incarnation under the same id is left alone."""
     return Operation(
         method="DELETE",
-        path=f"/v1/jobs/{_segment(id_)}",
+        path=f"/v1/jobs/{_segment('id_', id_)}",
         query=_pairs(("scope", scope), ("grace_ms", grace_ms), ("mark", mark)),
         answer=_nothing,
         frame=_no_frames,
@@ -1046,7 +1052,7 @@ def read_job_output(
     ``keepalive_ping_interval``: Seconds between heartbeats on a stream (or leading spaces on a long one-shot). Out of range or absent: 5."""
     return Operation(
         method="GET",
-        path=f"/v1/jobs/{_segment(id_)}/output",
+        path=f"/v1/jobs/{_segment('id_', id_)}/output",
         query=_pairs(
             ("scope", scope),
             ("offset", offset),
@@ -1087,7 +1093,7 @@ def write_job_stdin(
     ``mark``: The incarnation (`mark`) the caller means; another incarnation under the same id is left alone."""
     return Operation(
         method="POST",
-        path=f"/v1/jobs/{_segment(id_)}/stdin",
+        path=f"/v1/jobs/{_segment('id_', id_)}/stdin",
         query=_pairs(
             ("scope", scope), ("at", at), ("eof", eof), ("timeout_ms", timeout_ms), ("mark", mark)
         ),
@@ -1107,7 +1113,7 @@ def signal_job(id_: str, body: Signal, *, scope: str | None = None) -> Operation
     ``scope``: The job namespace; `id` is unique within one. Default `""`."""
     return Operation(
         method="POST",
-        path=f"/v1/jobs/{_segment(id_)}/signal",
+        path=f"/v1/jobs/{_segment('id_', id_)}/signal",
         query=_pairs(("scope", scope)),
         body=msgspec.json.encode(body),
         answer=_nothing,
@@ -1127,7 +1133,7 @@ def stop_job(
     ``scope``: The job namespace; `id` is unique within one. Default `""`."""
     return Operation(
         method="POST",
-        path=f"/v1/jobs/{_segment(id_)}/stop",
+        path=f"/v1/jobs/{_segment('id_', id_)}/stop",
         query=_pairs(("scope", scope)),
         body=None if body is None else msgspec.json.encode(body),
         answer=_SURVIVORS.decode,

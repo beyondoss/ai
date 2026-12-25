@@ -9,13 +9,20 @@ import asyncio
 import inspect
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    nullcontext,
+)
 from typing import ClassVar, Generic, Protocol, TypeAlias, TypeVar, TypeVarTuple
 
 __all__ = [
     "AbstractAsyncContextManager",
     "Background",
+    "Clients",
     "Connecting",
+    "Lease",
     "Lock",
     "Reader",
     "TokenFn",
@@ -30,6 +37,8 @@ __all__ = [
 ]
 
 R = TypeVar("R")
+C = TypeVar("C")
+D = TypeVar("D", bound="_Closes")
 Ts = TypeVarTuple("Ts")
 
 #: A function that gives a bearer token. The async client also takes one that is awaited.
@@ -74,10 +83,52 @@ async def acquire(lock: asyncio.Lock, deadline: float | None) -> bool:
     return True
 
 
+_UNMARKED = nullcontext()
+
+
+class Lease(Generic[C]):
+    """One client of the library. (The blocking one marks its calls, against ``Ctrl-C``; a
+    cancelled task leaves the library in order.)"""
+
+    def __init__(self, client: C) -> None:
+        self.client = client
+
+    def call(self) -> AbstractContextManager[None]:
+        return _UNMARKED
+
+
+class Clients(Generic[C]):
+    """One client, made on first use."""
+
+    def __init__(self, make: Callable[[], C]) -> None:
+        self._make = make
+        self._held: Lease[C] | None = None
+
+    def lease(self) -> Lease[C]:
+        if self._held is None:
+            self._held = Lease(self._make())
+        return self._held
+
+    def take(self) -> list[C]:
+        """The clients to close. No client is held after."""
+        held, self._held = self._held, None
+        return [] if held is None else [held.client]
+
+    def forget(self) -> None:
+        """In a forked child: the parent's client is not this process's."""
+        self._held = None
+
+
 class Reader:
     """The chunks of one response body, read until ``deadline``."""
 
-    def __init__(self, chunks: AsyncIterator[bytes], sock: object, deadline: float | None) -> None:
+    def __init__(
+        self,
+        chunks: AsyncIterator[bytes],
+        sock: object,
+        deadline: float | None,
+        lease: Lease[C],
+    ) -> None:
         self._chunks = chunks
         self._deadline = deadline
 
@@ -90,6 +141,12 @@ class Reader:
 
     def close(self) -> None:
         """No more reads: the connection may be given to another request."""
+
+    def unsafe(self) -> bool:
+        return False
+
+    def sever(self) -> None:
+        """Never called: ``unsafe`` is false."""
 
 
 class Background:
@@ -118,20 +175,17 @@ class _Closes(Protocol):
     async def aclose(self) -> None: ...
 
 
-C = TypeVar("C", bound=_Closes)
-
-
-class Connecting(Generic[C]):
+class Connecting(Generic[D]):
     """A connection being made: ``await`` it, or ``async with`` it to close it on the way out."""
 
-    def __init__(self, opening: Coroutine[object, object, C]) -> None:
+    def __init__(self, opening: Coroutine[object, object, D]) -> None:
         self._opening = opening
-        self._opened: C | None = None
+        self._opened: D | None = None
 
-    def __await__(self) -> Generator[object, None, C]:
+    def __await__(self) -> Generator[object, None, D]:
         return self._opening.__await__()
 
-    async def __aenter__(self) -> C:
+    async def __aenter__(self) -> D:
         self._opened = await self._opening
         return self._opened
 
@@ -140,5 +194,5 @@ class Connecting(Generic[C]):
             await self._opened.aclose()
 
 
-def connecting(opening: Coroutine[object, object, C]) -> Connecting[C]:
+def connecting(opening: Coroutine[object, object, D]) -> Connecting[D]:
     return Connecting(opening)

@@ -5,18 +5,23 @@ Deadlines are ``time.monotonic()`` seconds. A passed deadline is the builtin ``T
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from typing import Annotated, TypeAlias, TypeVar, TypeVarTuple
+from types import TracebackType
+from typing import Annotated, Generic, TypeAlias, TypeVar, TypeVarTuple
 
 __all__ = [
     "AbstractContextManager",
     "Background",
+    "Clients",
     "Connecting",
+    "Lease",
     "Lock",
     "Reader",
     "TokenFn",
@@ -73,24 +78,143 @@ def connecting(opened: C) -> C:
     return opened
 
 
+class _Call:
+    """One entry into the library, marked until it ends cleanly. ``Ctrl-C`` can land between a
+    lock of the library being taken and the block that releases it, so a mark that stays says that
+    its client may hold a lock for good. An ``Exception`` is a clean end."""
+
+    __slots__ = ("_handled", "_marks")
+
+    def __init__(self, marks: dict[_Call, int]) -> None:
+        self._marks = marks
+        self._handled: BaseException | None = None
+
+    def __enter__(self) -> None:
+        self._handled = sys.exception()
+        self._marks[self] = threading.get_ident()
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if error is not None:
+            if not isinstance(error, Exception):
+                return
+            # An interrupt that the library's cleanup turned into an error of its own is still one.
+            cause = error.__context__
+            while cause is not None and cause is not self._handled:
+                if not isinstance(cause, Exception):
+                    raise cause
+                cause = cause.__context__
+        self._marks.pop(self, None)
+
+
+class Lease(Generic[C]):
+    """One client of the library and the calls now inside it."""
+
+    def __init__(self, client: C, owner: int | None) -> None:
+        self.client = client
+        #: Never used for a new call again, and never closed through the library.
+        self.retired = False
+        self._owner = owner
+        self._marks: dict[_Call, int] = {}
+
+    def call(self) -> _Call:
+        """``with lease.call():`` around every entry into the library."""
+        return _Call(self._marks)
+
+    def marked(self) -> bool:
+        return bool(self._marks)
+
+    def interrupted(self) -> bool:
+        """A call of this thread did not end cleanly (or this one is inside another)."""
+        return threading.get_ident() in list(self._marks.values())
+
+    def unsafe(self) -> bool:
+        """Whether closing through the library could block for good."""
+        if self.retired:
+            return True
+        # The main thread's locks may be held by a call that was interrupted.
+        return self._owner not in (None, threading.get_ident()) and self.marked()
+
+
+class Clients(Generic[C]):
+    """``KeyboardInterrupt`` lands only in the main thread, so the main thread has a client of its
+    own, and all other threads share one. Each is made on first use. One that a call was
+    interrupted in is dropped for a new one."""
+
+    def __init__(self, make: Callable[[], C]) -> None:
+        self._make = make
+        self._held: dict[bool, Lease[C]] = {}
+
+    def lease(self) -> Lease[C]:
+        """The client for a call that is about to start."""
+        main = threading.main_thread().ident
+        mine = threading.get_ident() == main
+        lease = self._held.get(mine)
+        if lease is not None and lease.interrupted():
+            lease.retired = True
+            self._held.pop(mine, None)
+            lease = None
+        if lease is None:
+            # ``setdefault``: of two threads that make one at once, both get the same.
+            lease = self._held.setdefault(mine, Lease(self._make(), main if mine else None))
+        return lease
+
+    def take(self) -> list[C]:
+        """The clients that are safe to close. No client is held after."""
+        held, self._held = self._held, {}
+        safe: list[C] = []
+        for lease in held.values():
+            if lease.marked():
+                lease.retired = True
+            else:
+                safe.append(lease.client)
+        return safe
+
+    def forget(self) -> None:
+        """In a forked child: the parent's clients are not this process's."""
+        for lease in self._held.values():
+            lease.retired = True
+        self._held = {}
+
+
 class Reader:
     """The chunks of one response body, read until ``deadline``.
 
-    A socket's read limit is fixed for a whole body, so a deadline is kept by a timer that shuts the
-    socket down: the read in progress returns at once.
+    A socket's read limit is fixed for a whole body, so a deadline is kept by a thread that shuts
+    the socket down: the read in progress returns at once. The thread waits on a plain lock:
+    ``threading.Timer`` has locks in Python, which an interrupt can leave taken.
     """
 
-    def __init__(self, chunks: Iterator[bytes], sock: object, deadline: float | None) -> None:
+    def __init__(
+        self,
+        chunks: Iterator[bytes],
+        sock: object,
+        deadline: float | None,
+        lease: Lease[C],
+    ) -> None:
         self._chunks = chunks
         self._sock = sock
+        self._call = lease.call
+        self._unsafe_lease = lease.unsafe
         self._lock = threading.Lock()
         self._over = False
         self._expired = False
-        self._timer: threading.Timer | None = None
+        #: A read did not end cleanly.
+        self._torn = False
+        self._done: threading.Lock | None = None
         if deadline is not None:
-            self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._cut)
-            self._timer.daemon = True
-            self._timer.start()
+            done = threading.Lock()
+            done.acquire()
+            self._done = done
+            _thread.start_new_thread(self._wait, (done, max(0.0, deadline - time.monotonic())))
+
+    def _wait(self, done: threading.Lock, limit: float) -> None:
+        if not done.acquire(timeout=limit):
+            self._cut()
 
     def _cut(self) -> None:
         with self._lock:
@@ -104,23 +228,39 @@ class Reader:
 
     def next(self) -> bytes | None:
         """The next chunk, or ``None`` at the end."""
+        self._torn = True
         try:
-            chunk = next(self._chunks, None)
+            with self._call():
+                chunk = next(self._chunks, None)
         except Exception as e:
+            self._torn = False
             if self._expired:
                 raise TimeoutError from e
             raise
+        self._torn = False
         # A shut socket reads as an end: it is not the body's.
         if self._expired:
             raise TimeoutError
         return chunk
 
     def close(self) -> None:
-        """No more reads: the connection may be given to another request, so the timer must not touch it."""
+        """No more reads: the connection may be given to another request, so the deadline must not
+        touch it."""
         with self._lock:
             self._over = True
-        if self._timer is not None:
-            self._timer.cancel()
+        if self._done is not None and self._done.locked():
+            self._done.release()
+
+    def unsafe(self) -> bool:
+        """Whether the response must be let go of without the library."""
+        return self._torn or self._unsafe_lease()
+
+    def sever(self) -> None:
+        """Close the connection without the library, which could block on a lock left taken."""
+        if isinstance(self._sock, socket.socket):
+            with contextlib.suppress(OSError):
+                self._sock.shutdown(socket.SHUT_RDWR)
+            self._sock.close()
 
 
 class Background:

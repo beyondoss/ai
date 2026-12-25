@@ -15,7 +15,6 @@ import logging
 import os
 import sys
 import time
-import weakref
 from collections.abc import (
     Callable,
     Generator,
@@ -33,6 +32,7 @@ import msgspec
 from .. import _api
 from .._compat import for_sync as compat
 from .._endpoint import Endpoint, Secret, checked_headers, sendable
+from .._weakly import Weakly
 from ..errors import (
     AuthError,
     ConnectError,
@@ -158,6 +158,7 @@ class Stream(Generic[F]):
         response: httpx2.Response,
         frame: Callable[[bytes], F],
         deadline: float | None,
+        lease: compat.Lease[httpx2.Client],
     ) -> None:
         body = response.stream
         if not isinstance(body, httpx2.SyncByteStream):
@@ -171,7 +172,8 @@ class Stream(Generic[F]):
         self._response = response
         self._frame = frame
         self._sock = sock
-        self._reader = compat.Reader(iter(body), sock, deadline)
+        self._lease = lease
+        self._reader = compat.Reader(iter(body), sock, deadline, lease)
         self._over = False
         self._pieces: list[bytes] = []
         self._lines: list[bytes] = []
@@ -286,9 +288,15 @@ class Stream(Generic[F]):
         """Let go. Unread, the connection is closed, which ends what the sandbox was doing for it."""
         if self._over:
             return
-        self._over = True
+        # First: an interrupt after this leaves no deadline's thread holding the socket.
         self._reader.close()
-        self._response.close()
+        self._over = True
+        self._transport.let_go(self)
+        if self._reader.unsafe():
+            self._reader.sever()
+            return
+        with self._lease.call():
+            self._response.close()
 
     def forked(self) -> None:
         self._over = True
@@ -327,10 +335,10 @@ class Transport:
         self._token = held
         self._proven = False
         self._closed = False
-        self._open: weakref.WeakSet[_Forgets] = weakref.WeakSet()
+        self._open: Weakly[_Forgets] = Weakly()
         if self._endpoint.query:
             _HIDE.queries.add(self._endpoint.query.encode())
-        self._client = self._new_client()
+        self._clients = compat.Clients(self._new_client)
         _transports.add(self)
 
     @property
@@ -357,17 +365,23 @@ class Transport:
             headers={"accept-encoding": "identity"},
         )
 
+    def let_go(self, stream: _Forgets) -> None:
+        """``stream`` is closed: a fork has nothing of it to deal with."""
+        self._open.discard(stream)
+
     def close(self) -> None:
+        """Close the connections. One that an interrupted call may have left locked is dropped, not
+        closed, so this never blocks."""
         self._closed = True
-        self._client.close()
+        for client in self._clients.take():
+            client.close()
 
     def forked(self) -> None:
         """In a forked child: a client of its own. The parent's connections are not touched."""
-        for stream in list(self._open):
+        for stream in self._open.alive():
             stream.forked()
-        self._open = weakref.WeakSet()
-        if not self._closed:
-            self._client = self._new_client()
+        self._open = Weakly()
+        self._clients.forget()
 
     # ---- the token -----------------------------------------------------------------------------
 
@@ -389,8 +403,14 @@ class Transport:
 
     # ---- one exchange --------------------------------------------------------------------------
 
+    def _lease(self) -> compat.Lease[httpx2.Client]:
+        if self._closed:
+            raise InvalidRequestError("this sandbox client is closed")
+        return self._clients.lease()
+
     def _request(
         self,
+        client: httpx2.Client,
         op: _api.Request,
         content: Iterable[bytes] | None,
         timeouts: dict[str, float | None],
@@ -400,7 +420,7 @@ class Transport:
             headers.append(("content-type", op.upload))
         elif op.body is not None:
             headers.append(("content-type", "application/json"))
-        return self._client.build_request(
+        return client.build_request(
             op.method,
             self._endpoint.url(op.target),
             headers=headers,
@@ -410,6 +430,7 @@ class Transport:
 
     def _exchange(
         self,
+        lease: compat.Lease[httpx2.Client],
         op: _api.Request,
         content: Iterable[bytes] | None,
         silence: float,
@@ -428,17 +449,16 @@ class Transport:
             "write": _WRITE_LIMIT,
             "pool": limit,
         }
-        if self._closed:
-            raise InvalidRequestError("this sandbox client is closed")
         try:
-            response = compat.before(
-                deadline,
-                self._client.send(
-                    self._request(op, content, timeouts),
-                    auth=_Bearer(self._token, self._headers),
-                    stream=True,
-                ),
-            )
+            with lease.call():
+                response = compat.before(
+                    deadline,
+                    lease.client.send(
+                        self._request(lease.client, op, content, timeouts),
+                        auth=_Bearer(self._token, self._headers),
+                        stream=True,
+                    ),
+                )
         except (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError) as e:
             raise ConnectError(f"{self.label}: no connection: {e}") from _bare(e)
         except (httpx2.TimeoutException, TimeoutError) as e:
@@ -453,6 +473,7 @@ class Transport:
 
     def _answered(
         self,
+        lease: compat.Lease[httpx2.Client],
         op: _api.Request,
         content: Iterable[bytes] | None,
         silence: float,
@@ -463,11 +484,11 @@ class Transport:
         # A streamed body cannot be sent twice, so its token is asked for before.
         if once or self._token is None:
             self._renew()
-        response = self._exchange(op, content, silence, deadline)
+        response = self._exchange(lease, op, content, silence, deadline)
         if response.status_code == 401 and self._source is not None and not once:
             response.close()
             self._renew()
-            response = self._exchange(op, content, silence, deadline)
+            response = self._exchange(lease, op, content, silence, deadline)
         return response
 
     def try_open(
@@ -482,12 +503,25 @@ class Transport:
         no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
         long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
         The caller closes the stream."""
-        response = self._answered(op, content, silence, deadline)
+        lease = self._lease()
+        # Marked until the stream is made: interrupted before then, nothing would close it.
+        with lease.call():
+            return self._opened(lease, op, content, silence, deadline)
+
+    def _opened(
+        self,
+        lease: compat.Lease[httpx2.Client],
+        op: _api.Operation[A, F],
+        content: Iterable[bytes] | None,
+        silence: float,
+        deadline: float | None,
+    ) -> Stream[F] | Refusal:
+        response = self._answered(lease, op, content, silence, deadline)
         try:
             encoding = response.headers.get("content-encoding", "identity")
             if encoding.lower() != "identity":
                 raise ProtocolError(f"{self.label}: a compressed answer, which was not asked for")
-            stream = Stream(self, response, op.frame, deadline)
+            stream = Stream(self, response, op.frame, deadline, lease)
         except BaseException:
             response.close()
             raise
@@ -517,7 +551,19 @@ class Transport:
         deadline: float | None = None,
     ) -> Stream[F]:
         """``try_open``, with a refusal raised. The caller closes the stream."""
-        got = self.try_open(op, content=content, silence=silence, deadline=deadline)
+        lease = self._lease()
+        with lease.call():
+            return self._accepted(lease, op, content, silence, deadline)
+
+    def _accepted(
+        self,
+        lease: compat.Lease[httpx2.Client],
+        op: _api.Operation[A, F],
+        content: Iterable[bytes] | None,
+        silence: float,
+        deadline: float | None,
+    ) -> Stream[F]:
+        got = self._opened(lease, op, content, silence, deadline)
         if isinstance(got, Refusal):
             raise got.error
         return got
@@ -531,11 +577,15 @@ class Transport:
         deadline: float | None = None,
     ) -> Generator[Stream[F]]:
         """``op``'s answer, open for the block and closed after it."""
-        stream = self.open_stream(op, silence=silence, deadline=deadline)
+        stream: Stream[F] | None = None
         try:
+            lease = self._lease()
+            with lease.call():
+                stream = self._accepted(lease, op, None, silence, deadline)
             yield stream
         finally:
-            stream.close()
+            if stream is not None:
+                stream.close()
 
     def send(
         self,
@@ -546,11 +596,13 @@ class Transport:
         cap: int = MAX_ANSWER,
     ) -> A:
         """One operation and its decoded answer."""
-        stream = self.open_stream(op, silence=silence, deadline=deadline)
-        try:
-            data = stream.read_all(cap)
-        finally:
-            stream.close()
+        lease = self._lease()
+        with lease.call():
+            stream = self._accepted(lease, op, None, silence, deadline)
+            try:
+                data = stream.read_all(cap)
+            finally:
+                stream.close()
         return self._decode(op, stream.status, data)
 
     def upload(
@@ -581,11 +633,13 @@ class Transport:
                 raise
 
         try:
-            stream = self.open_stream(op, content=feed(), silence=silence, deadline=deadline)
-            try:
-                data = stream.read_all(cap)
-            finally:
-                stream.close()
+            lease = self._lease()
+            with lease.call():
+                stream = self._accepted(lease, op, feed(), silence, deadline)
+                try:
+                    data = stream.read_all(cap)
+                finally:
+                    stream.close()
         except BaseException as e:
             if failed:
                 raise failed[0] from None
@@ -621,11 +675,11 @@ class Transport:
         self._proven = True
 
 
-_transports: weakref.WeakSet[Transport] = weakref.WeakSet()
+_transports: Weakly[Transport] = Weakly()
 
 
 def _after_fork() -> None:
-    for transport in list(_transports):
+    for transport in _transports.alive():
         transport.forked()
 
 

@@ -12,7 +12,6 @@ use: there is no fallback to a Python implementation of the decisions.
 
 from __future__ import annotations
 
-import binascii
 import ctypes
 import random
 import secrets
@@ -722,7 +721,7 @@ def read_line(line: bytes, decode: Callable[[bytes], _api.Frame], sent_key: str)
         return Line(Frame.HEARTBEAT)
     try:
         return _read_frame(decode(line), sent_key)
-    except (msgspec.MsgspecError, UnicodeError, binascii.Error, struct.error, ProtocolError) as e:
+    except (msgspec.MsgspecError, UnicodeError, struct.error, ProtocolError) as e:
         return bad_line(f"a line that is not a job frame: {e}")
 
 
@@ -735,9 +734,8 @@ def _read_frame(said: _api.Frame, sent_key: str) -> Line:
         echoed = bool(sent_key) and said.key == sent_key
         frame = Frame.started(said.mark or "", said.stdin is True, said.pty is not None, echoed)
         return Line(frame, pid=said.started, name=said.name, run=said.run)
-    encoded = said.stdout if said.stdout is not None else said.stderr
-    if encoded is not None:
-        data = binascii.a2b_base64(encoded, strict_mode=True)
+    data = said.stdout if said.stdout is not None else said.stderr
+    if data is not None:
         return Line(Frame.output(len(data)), data=data, stderr=said.stdout is None)
     if said.gap is not None:
         return Line(Frame.gap(said.gap))

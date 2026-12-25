@@ -109,20 +109,13 @@ def _processes(
     return tuple(Process(p.pid, p.argv0) for p in listed or ())
 
 
-def _bytes(encoded: str) -> bytes:
-    try:
-        return binascii.a2b_base64(encoded, strict_mode=True)
-    except ValueError as e:
-        raise ProtocolError("the output is not base64") from e
-
-
 def _events(frame: _api.Frame) -> list[Frame]:
     """What one line of the stream says, in order; none for a heartbeat."""
     events: list[Frame] = []
     if frame.stdout is not None:
-        events.append(Stdout(_bytes(frame.stdout)))
+        events.append(Stdout(frame.stdout))
     if frame.stderr is not None:
-        events.append(Stderr(_bytes(frame.stderr)))
+        events.append(Stderr(frame.stderr))
     if frame.shell_exit is not None:
         events.append(ShellExit(frame.shell_exit))
     if frame.error is not None:
