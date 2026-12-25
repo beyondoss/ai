@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Generator, Mapping
-from typing import Final, Literal, Never, overload
+from typing import Final, Literal, overload
 
 import msgspec
 
@@ -37,17 +37,12 @@ from .job import (
     check_size,
     grace_ms,
     info_of,
-    refuse,
 )
 from .transport import SILENCE, Transport
 
 _ID: Final = re.compile(r"[0-9a-z_-]{1,64}")
 _SCOPE: Final = re.compile(r"[0-9a-z-]{1,64}")
 _KEY: Final = re.compile(r"[0-9A-Za-z._:-]{1,128}")
-
-
-#: As in ``job.py``: the fallback overload is pyright's alone.
-MYPY = False
 
 
 def _id(value: str, what: str) -> str:
@@ -162,28 +157,6 @@ class Jobs:
         timeout: Duration | None = None,
     ) -> PipedJob | PtyJob: ...
 
-    if not MYPY:
-
-        @overload
-        def start(
-            self,
-            argv: list[str] | tuple[str, ...],
-            *,
-            pty: PtySize | None = None,
-            id: str | None = None,
-            name: str | None = None,
-            cwd: str | None = None,
-            env: Mapping[str, str] | None = None,
-            stdin: Literal[True] | None = None,
-            hold: bool = False,
-            idempotency_key: str | None = None,
-            retain_bytes: int | None = None,
-            label: str | None = None,
-            heartbeat: Duration | None = None,
-            timeout: Duration | None = None,
-            **unknown: Never,
-        ) -> PipedJob | PtyJob: ...
-
     def start(
         self,
         argv: list[str] | tuple[str, ...],
@@ -200,7 +173,6 @@ class Jobs:
         label: str | None = None,
         heartbeat: Duration | None = None,
         timeout: Duration | None = None,
-        **unknown: Never,
     ) -> PipedJob | PtyJob:
         """Start a job. It outlives this process and its connection, unless ``hold`` is set.
 
@@ -229,7 +201,6 @@ class Jobs:
             heartbeat: How often a held job's stream says it is there, a whole number of seconds
                 from 1 to 240. Left out, every 5 seconds.
             timeout: The limit of the start. Left out, or ``math.inf``: no limit of yours.
-            **unknown: None: any other keyword is refused.
 
         Returns:
             A handle: a ``PtyJob`` with ``pty``, else a ``PipedJob``.
@@ -241,7 +212,6 @@ class Jobs:
             TransportError: The job may have started: a note names its id and key.
         """
         try:
-            refuse(unknown)
             words = command(argv)
             job = uuid.uuid4().hex[:16] if id is None else _id(id, "id")
             key = _key(idempotency_key)

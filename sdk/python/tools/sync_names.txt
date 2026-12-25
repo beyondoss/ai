@@ -1,19 +1,15 @@
 # This package's own names, for sync_twin.py: the async spelling, then the sync one.
 AbstractAsyncContextManager AbstractContextManager
 AsyncByteStream SyncByteStream
-AsyncExecMethods ExecMethods
 AsyncFiles Files
 AsyncGenerator Generator
 AsyncJobs Jobs
-AsyncLogMethods LogMethods
 AsyncLogStream LogStream
 AsyncNetworkStream NetworkStream
 AsyncReading Reading
 AsyncSandbox Sandbox
 AsyncStream Stream
-AsyncTransferMethods TransferMethods
 AsyncTransport Transport
-aiter_raw iter_raw
 for_async for_sync
 transfer_for_async transfer_for_sync
 AsyncJob Job

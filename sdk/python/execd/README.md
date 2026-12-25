@@ -191,15 +191,15 @@ except ExecdError as e:
     print(e.code, e.hint, e.retryable)
 ```
 
-| Exception                                    | Means                                                  |
-| -------------------------------------------- | ------------------------------------------------------ |
-| `ConnectError`                               | No connection was made. Nothing happened.              |
-| `TransportError`, `RequestTimeoutError`      | The connection broke or went quiet. Outcome unknown.   |
-| `AuthError`                                  | The token was refused.                                 |
-| `RemoteFileNotFoundError`                    | Also a `FileNotFoundError`.                            |
-| `CommandFailedError`                         | `check=True` and the command did not exit 0.           |
-| `WaitTimeoutError`                           | The wait passed its limit. The job runs on.            |
-| `SearchBusyError`                            | Other log searches held the sandbox too long.          |
+| Exception                               | Means                                                |
+| --------------------------------------- | ---------------------------------------------------- |
+| `ConnectError`                          | No connection was made. Nothing happened.            |
+| `TransportError`, `RequestTimeoutError` | The connection broke or went quiet. Outcome unknown. |
+| `AuthError`                             | The token was refused.                               |
+| `RemoteFileNotFoundError`               | Also a `FileNotFoundError`.                          |
+| `CommandFailedError`                    | `check=True` and the command did not exit 0.         |
+| `WaitTimeoutError`                      | The wait passed its limit. The job runs on.          |
+| `SearchBusyError`                       | Other log searches held the sandbox too long.        |
 
 Nothing that may have run is sent a second time without telling you.
 

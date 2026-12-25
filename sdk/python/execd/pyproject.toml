@@ -38,7 +38,13 @@ Documentation = "https://github.com/beyondoss/ai/tree/main/sdk/python/execd#read
 
 [dependency-groups]
 # hatchling: the build hook is type-checked against it.
-dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17", "pyright[nodejs]==1.1.414", "hatchling>=1.27"]
+dev = [
+  "pytest>=8",
+  "mypy>=2.1",
+  "ruff>=0.17",
+  "pyright[nodejs]==1.1.414",
+  "hatchling>=1.27",
+]
 
 [tool.uv]
 # Nothing published in the last three days, and no source builds of dependencies.
@@ -62,7 +68,16 @@ xfail_strict = true
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "conformance", "scripts", "typecheck/run.py", "typecheck/readme.py", "hatch_build.py", "../tools/wiregen"]
+files = [
+  "src",
+  "tests",
+  "conformance",
+  "scripts",
+  "typecheck/run.py",
+  "typecheck/readme.py",
+  "hatch_build.py",
+  "../tools/wiregen",
+]
 mypy_path = ["src", "../tools/wiregen", "typecheck", "tests", "scripts"]
 
 [tool.pyright]
@@ -98,9 +113,32 @@ explicit-preview-rules = true
 # commented), PLR09 (size is for review), EM (a message at its `raise` reads better than one bound to
 # a name first).
 select = [
-  "E", "F", "W", "I", "B", "UP", "A", "C4", "SIM", "RUF",
-  "D", "D417", "DOC102", "DOC201", "DOC202", "DOC402", "DOC403",
-  "N", "FBT", "RET", "ARG", "PGH", "DTZ", "SLOT", "PERF", "FURB",
+  "E",
+  "F",
+  "W",
+  "I",
+  "B",
+  "UP",
+  "A",
+  "C4",
+  "SIM",
+  "RUF",
+  "D",
+  "D417",
+  "DOC102",
+  "DOC201",
+  "DOC202",
+  "DOC402",
+  "DOC403",
+  "N",
+  "FBT",
+  "RET",
+  "ARG",
+  "PGH",
+  "DTZ",
+  "SLOT",
+  "PERF",
+  "FURB",
 ]
 ignore = [
   # The formatter owns line length.
@@ -148,4 +186,13 @@ ignorelist = ["id"]
 "scripts/*.py" = ["D101", "D102", "D103", "DOC201", "A002", "FBT001"]
 "typecheck/*.py" = ["D101", "D102", "D103", "DOC201"]
 "hatch_build.py" = ["D102"]
-"../tools/**/*.py" = ["D101", "D102", "D103", "DOC201", "FBT001", "FBT003", "FURB167", "PERF401"]
+"../tools/**/*.py" = [
+  "D101",
+  "D102",
+  "D103",
+  "DOC201",
+  "FBT001",
+  "FBT003",
+  "FURB167",
+  "PERF401",
+]

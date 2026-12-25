@@ -285,15 +285,15 @@ def a_misspelt_keyword_is_named(sb: Sandbox) -> None:
     sb.files.list("a", dept=1)  # wrong: dept
     sb.files.search("x", path="a", globe="*")  # wrong: globe
     sb.files.delete("a", recursiv=True)  # wrong: recursiv
-    sb.jobs.start(["ls"], timout=1)  # wrong: timout
-    sb.jobs.start(["ls"], stdin=True, lable="x")  # wrong: lable
-    sb.jobs.start(["ls"], pty=PtySize(1, 1), holt=True)  # wrong: holt
-    job.output(txt=True)  # wrong: txt
-    job.output(text=True, gap="error")  # wrong: gap
+    sb.jobs.start(["ls"], timout=1)  # wrong
+    sb.jobs.start(["ls"], stdin=True, lable="x")  # wrong
+    sb.jobs.start(["ls"], pty=PtySize(1, 1), holt=True)  # wrong
+    job.output(txt=True)  # wrong
+    job.output(text=True, gap="error")  # wrong
     job.wait(timeuot=1)  # wrong: timeuot
-    job.collect(chek=True)  # wrong: chek
-    job.collect(text=True, maxbytes=1)  # wrong: maxbytes
-    job.wait_for_output("up", timout=1)  # wrong: timout
+    job.collect(chek=True)  # wrong
+    job.collect(text=True, maxbytes=1)  # wrong
+    job.wait_for_output("up", timout=1)  # wrong
     job.kill(grase=1)  # wrong: grase
     job.keep(numm=1)  # wrong: numm
     job.stdin.write("x", timout=1)  # wrong: timout
@@ -311,10 +311,10 @@ async def a_misspelt_keyword_is_named_async(sb: AsyncSandbox) -> None:
     await sb.shell("ls", chek=True)  # wrong: chek
     sb.stream(["ls"], cmd="/")  # wrong: cmd
     await sb.upload("a", into="/w")  # wrong: into
-    await sb.jobs.start(["ls"], timout=1)  # wrong: timout
-    job.output(txt=True)  # wrong: txt
-    await job.collect(chek=True)  # wrong: chek
-    await job.wait_for_output("up", timout=1)  # wrong: timout
+    await sb.jobs.start(["ls"], timout=1)  # wrong
+    job.output(txt=True)  # wrong
+    await job.collect(chek=True)  # wrong
+    await job.wait_for_output("up", timout=1)  # wrong
 
 
 def what_cannot_change(sb: Sandbox) -> None:

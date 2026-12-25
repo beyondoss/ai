@@ -13,7 +13,7 @@ import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final, Literal, Never, Self, TypeVar, overload
+from typing import Final, Literal, Self, TypeVar, overload
 
 from .. import _api, _text
 from .. import _kernel as K
@@ -75,10 +75,6 @@ OUTPUT_TAIL: Final = 4096
 #: How long a passed stdin write may take to learn how much the job took.
 _ASK_LIMIT: Final = 5.0
 
-#: pyright names a misspelt keyword of an overloaded call only when one overload takes any keyword:
-#: the last of each, which no right call reaches. mypy names it without one, and reads ``MYPY`` as true.
-MYPY = False
-
 Gaps = Literal["report", "error"]
 """What lost output does: ``report`` it as a ``Chunk`` with ``gap``, or raise."""
 #: The signals ``send_signal`` sends: names, never numbers.
@@ -91,12 +87,6 @@ SIGNALS: Final[tuple[SignalName, ...]] = (
     "SIGTERM",
     "SIGKILL",
 )
-
-
-def refuse(unknown: dict[str, Never]) -> None:
-    """A keyword that an overloaded call does not have."""
-    if unknown:
-        raise InvalidTypeError(f"unexpected keyword argument {next(iter(unknown))!r}")
 
 
 def beat(heartbeat: Duration | None) -> int | None:
@@ -627,20 +617,6 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]: ...
 
-    if not MYPY:
-
-        @overload
-        def output(
-            self,
-            *,
-            text: bool = False,
-            offset: int | Literal["seen"] | None = None,
-            gaps: Gaps = "report",
-            heartbeat: Duration | None = None,
-            on_reconnecting: OnReconnecting | None = None,
-            **unknown: Never,
-        ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]: ...
-
     def output(
         self,
         *,
@@ -649,7 +625,6 @@ class AsyncJob:
         gaps: Gaps = "report",
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
-        **unknown: Never,
     ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]:
         """Read the job's output as it comes, to its end.
 
@@ -671,7 +646,6 @@ class AsyncJob:
             heartbeat: How often the sandbox says it is there, a whole number of seconds from 1 to
                 240. Left out, every 5 seconds.
             on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
-            **unknown: None: any other keyword is refused.
 
         Returns:
             The chunks, to be iterated once.
@@ -680,7 +654,6 @@ class AsyncJob:
             OutputLostError: Output was lost and ``gaps="error"``.
             JobGoneError: The job was removed.
         """
-        refuse(unknown)
         every = beat(heartbeat)
         if gaps not in ("report", "error"):
             raise InvalidRequestError('gaps is "report" or "error"')
@@ -879,23 +852,6 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> Collected[bytes] | Collected[str]: ...
 
-    if not MYPY:
-
-        @overload
-        async def collect(
-            self,
-            *,
-            text: bool = False,
-            check: bool = False,
-            max_bytes: float | None = None,
-            timeout: Duration | None = None,
-            remove: bool = False,
-            offset: int | None = None,
-            heartbeat: Duration | None = None,
-            on_reconnecting: OnReconnecting | None = None,
-            **unknown: Never,
-        ) -> Collected[bytes] | Collected[str]: ...
-
     async def collect(
         self,
         *,
@@ -907,7 +863,6 @@ class AsyncJob:
         offset: int | None = None,
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
-        **unknown: Never,
     ) -> Collected[bytes] | Collected[str]:
         """Read the rest of the output and wait for the end.
 
@@ -926,7 +881,6 @@ class AsyncJob:
             offset: The byte offset to start at. Left out, this handle's ``position``.
             heartbeat: As for ``output``. Left out, every 5 seconds.
             on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
-            **unknown: None: any other keyword is refused.
 
         Returns:
             The output and the end.
@@ -937,7 +891,6 @@ class AsyncJob:
             WaitTimeoutError: ``timeout`` passed.
             JobFailedError: ``check`` is set and the job did not exit 0.
         """
-        refuse(unknown)
         deadline = K.Limit(seconds(timeout, "timeout"))
         given = limit(max_bytes, "max_bytes")
         most = MAX_COLLECT if given is None else given
@@ -988,19 +941,6 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> re.Match[str]: ...
 
-    if not MYPY:
-
-        @overload
-        async def wait_for_output(
-            self,
-            pattern: str,
-            *,
-            timeout: Duration | None = None,
-            heartbeat: Duration | None = None,
-            on_reconnecting: OnReconnecting | None = None,
-            **unknown: Never,
-        ) -> str: ...
-
     async def wait_for_output(
         self,
         pattern: str | re.Pattern[str],
@@ -1008,7 +948,6 @@ class AsyncJob:
         timeout: Duration | None = None,
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
-        **unknown: Never,
     ) -> str | re.Match[str]:
         r"""Wait until the job has printed ``pattern`` on stdout or stderr.
 
@@ -1028,7 +967,6 @@ class AsyncJob:
             timeout: How long to wait; the job runs on past it. Left out, or ``math.inf``: no limit.
             heartbeat: As for ``output``. Left out, every 5 seconds.
             on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
-            **unknown: None: any other keyword is refused.
 
         Returns:
             The string, or the match of the compiled pattern.
@@ -1037,7 +975,6 @@ class AsyncJob:
             EndedBeforeOutputError: The job ended first.
             WaitTimeoutError: ``timeout`` passed.
         """
-        refuse(unknown)
         limit = K.Limit(seconds(timeout, "timeout"))
         search = _Search(pattern)
         what = Attach(self.mark, term=self._term)
