@@ -256,7 +256,9 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 ## Logs
 
 `sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
-`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `since`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. A type a newer
+sandbox adds is given as `unknown`, with its `kind` and `raw`; a line whose `context` was cut short says
+`context_cut`. It takes `query`, `job` (one or several), `since`,
 `until`, `tail`, `limit` (lines in all), `context`, `follow` and `all_scopes`. Without `follow` it reads to the end.
 With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
 ends once that time has passed; `close()`, `with`, or
@@ -420,6 +422,12 @@ generators that _ask_ for commands and are driven by `transport.run` or `await t
 generator: it asks for a request (`Open`), a line (`NextLine`) or a wait (`Sleep`), whichever the kernel
 (`_kernel.py`, the native library) says next, and the two drivers do it. The shell scripts
 in `_scripts.py` are generated from the reference (`scripts/gen_scripts.py`, checked by a test).
+
+`_api.py` is every type and operation of execd's `openapi.json`, written by `../tools/wiregen` (`mise run gen:py`;
+`check:py` fails when it is not current). It does no I/O: an operation is a function that returns the request to send
+and how to read what comes back. What is sent is as closed as the spec; what is received accepts unknown members and
+values. The one union no field tells apart, a line of a followed logs read, is read by `_api_readers.py`. The logs
+routes use it; exec, jobs and files still speak the older protocol.
 
 ## Develop
 

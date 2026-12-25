@@ -32,6 +32,7 @@ from typing import (
 )
 
 from . import _kernel
+from ._api import Request
 from .atransport import AsyncJobOpened
 from .errors import SandboxError
 from .models import ExecResult, Exit, Signal, Stderr, Stdout, TimedOut
@@ -88,19 +89,11 @@ class Open:
 
 @dataclass(frozen=True, slots=True)
 class OpenLogs:
-    """One ``POST /v1/logs``, answered as an :class:`Open` is. It replaces the open connection likewise."""
+    """One request of the logs routes, answered as an :class:`Open` is. It replaces the open connection
+    likewise."""
 
-    params: list[tuple[str, str]]
+    request: Request
     follow: bool
-
-
-@dataclass(frozen=True, slots=True)
-class LogsQuery:
-    """One ``/v1/logs/{route}``, answered as an :class:`OpenLogs` is."""
-
-    route: str
-    params: list[tuple[str, str]]
-    body: bytes | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,7 +158,7 @@ class _PipeAcc:
         return ExecResult(self.code if self.code is not None else -1, b"", bytes(self.stderr))
 
 
-Effect = Union[Run, Emit, Call, Open, OpenLogs, LogsQuery, NextLine, Release, Sleep, Pipe]
+Effect = Union[Run, Emit, Call, Open, OpenLogs, NextLine, Release, Sleep, Pipe]
 Op = Generator[Effect, Any, T]
 
 #: Marks the end of a driven op's items; carries its result.
@@ -245,14 +238,7 @@ def drive_iter(op: Op[T], transport: Any) -> Generator[Any, None, None]:
                     if conn is not None:
                         conn.close()
                         conn = None
-                    conn = transport.logs_open(effect.params, effect.follow)
-                    lines = iter(conn.lines)
-                    answer = conn
-                elif isinstance(effect, LogsQuery):
-                    if conn is not None:
-                        conn.close()
-                        conn = None
-                    conn = transport.logs_query(effect.route, effect.params, effect.body)
+                    conn = transport.logs_open(effect.request, effect.follow)
                     lines = iter(conn.lines)
                     answer = conn
                 elif isinstance(effect, NextLine):
@@ -346,14 +332,7 @@ async def adrive_emit(
                     if conn is not None:
                         await conn.close()
                         conn = None
-                    conn = await transport.logs_open(effect.params, effect.follow)
-                    lines = conn.lines.__aiter__()
-                    answer = conn
-                elif isinstance(effect, LogsQuery):
-                    if conn is not None:
-                        await conn.close()
-                        conn = None
-                    conn = await transport.logs_query(effect.route, effect.params, effect.body)
+                    conn = await transport.logs_open(effect.request, effect.follow)
                     lines = conn.lines.__aiter__()
                     answer = conn
                 elif isinstance(effect, NextLine):

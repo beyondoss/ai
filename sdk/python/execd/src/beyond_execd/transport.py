@@ -27,6 +27,7 @@ from typing import (
 )
 
 from . import _http, _wire
+from ._api import Request
 from .errors import (
     ConnectError,
     NotOfferedError,
@@ -553,13 +554,13 @@ class HttpTransport:
             raise _wire.not_a_stream(self.url)
         return JobOpened(got.status, lines=_Lines(got, silence_ms / 1000), close=got.close)
 
-    def logs_open(self, params: list[tuple[str, str]], follow: bool) -> JobOpened:
-        """One ``POST /v1/logs`` with these parameters: what the endpoint answered, never retried. With
-        ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
-        body."""
+    def logs_open(self, request: Request, follow: bool) -> JobOpened:
+        """One request of the logs routes, beside the exec URL: what the endpoint answered, never retried.
+        With ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is
+        the body."""
         ms = None if follow else LOGS_TIMEOUT_MS
-        target = _http.parse_url(_wire.logs_url(self.url, []))
-        got = self._open_raw(_wire.logs_body(params), ms, target=target)
+        url = _wire.logs_url(self.url, request.query, request.path.lstrip("/"))
+        got = self._open_raw(request.body, ms, target=_http.parse_url(url))
         if isinstance(got, _Refusal):
             return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
         if not follow:
@@ -572,24 +573,6 @@ class HttpTransport:
             got.close()
             raise _wire.not_a_stream(self.url)
         return JobOpened(got.status, lines=_Lines(got, _wire.SILENCE_S), close=got.close)
-
-    def logs_query(
-        self, route: str, params: list[tuple[str, str]], body: bytes | None
-    ) -> JobOpened:
-        """One ``POST`` of ``/v1/logs/fields``, or of ``/v1/logs/aggregations`` with ``body``: the status,
-        and the one line is the answer's body."""
-        # A read's parameters go in the body; aggregations has its own body and keeps them in the URL.
-        if body is None:
-            body, params = _wire.logs_body(params), []
-        url = _wire.logs_url(self.url, params, f"v1/logs/{route}")
-        got = self._open_raw(body, LOGS_TIMEOUT_MS, target=_http.parse_url(url))
-        if isinstance(got, _Refusal):
-            return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
-        try:
-            answer = got.read_capped(_wire.LOGS_MAX_RESPONSE)
-        finally:
-            got.close()
-        return JobOpened(got.status, lines=(answer,))
 
     _env_proved = False
 

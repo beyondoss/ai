@@ -446,6 +446,8 @@ class LogLine(_LogBase):
     partial: bool = False
     #: With ``context``: ``True`` on the lines that matched.
     match: bool | None = None
+    #: ``True`` on a ``context`` line whose neighbours were left out: the context here is not all there was.
+    context_cut: bool = False
     type: Literal["line"] = "line"
 
 
@@ -474,7 +476,18 @@ class LogGap(_LogBase):
     type: Literal["gap"] = "gap"
 
 
-LogEntry = Union[LogLine, LogStarted, LogExited, LogGap]
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogUnknown:
+    """An entry of a type this version does not know."""
+
+    #: The entry's ``type``.
+    kind: str
+    #: The entry as it came.
+    raw: dict[str, object]
+    type: Literal["unknown"] = "unknown"
+
+
+LogEntry = Union[LogLine, LogStarted, LogExited, LogGap, LogUnknown]
 
 
 @dataclass(frozen=True, slots=True)

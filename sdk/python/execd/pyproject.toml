@@ -45,13 +45,13 @@ addopts = "-ra"
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "conformance"]
-mypy_path = "src"
+files = ["src", "tests", "conformance", "../tools/wiregen"]
+mypy_path = ["src", "../tools/wiregen"]
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src", "conformance"]
-extraPaths = ["src", "."]
+include = ["src", "conformance", "../tools/wiregen"]
+extraPaths = ["src", ".", "../tools/wiregen"]
 
 [tool.ruff]
 line-length = 100

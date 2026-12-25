@@ -611,14 +611,20 @@ depends = ["build:py-kernel"]
 run = "uv sync --locked"
 dir = "sdk/python/execd"
 
+[tasks."gen:py"]
+description = "Regenerate beyond-execd's types and operations (src/beyond_execd/_api.py) from execd's openapi.json."
+depends = ["install:py"]
+run = "sdk/python/tools/gen.sh"
+
 [tasks."check:py"]
-description = "beyond-execd: ruff format and lint, mypy --strict."
+description = "beyond-execd: the generated module is current, ruff format and lint, mypy --strict."
 depends = ["install:py"]
 run = """
 set -e
+sdk/python/tools/gen.sh --check
 cd sdk/python/execd
-.venv/bin/ruff format --check .
-.venv/bin/ruff check .
+.venv/bin/ruff format --config pyproject.toml --check . ../tools
+.venv/bin/ruff check --config pyproject.toml . ../tools
 .venv/bin/mypy
 """
 

@@ -31,6 +31,7 @@ from beyond_execd import (
     LogLine,
     LogReconnecting,
     NotOfferedError,
+    ProtocolError,
     Sandbox,
     SearchBusyError,
     TransportError,
@@ -265,9 +266,10 @@ def test_a_cut_at_any_byte_loses_and_repeats_nothing(serve: Serve) -> None:
     whole = len(frames(entries, 0, "x."))
 
     def run(cut: int) -> None:
-        sb, _ = serve(entries, Conn(cut=cut), Conn(cut=1))
+        sb, server = serve(entries, Conn(cut=cut), Conn(cut=1))
         with sb.logs(follow=True, query="x") as logs:
             assert offsets(take(logs, 7)) == list(range(7)), f"cut at byte {cut}"
+        server.close()  # one listening socket per byte would pass the usual limit of 1024 files
 
     with ThreadPoolExecutor(64) as pool:
         list(pool.map(run, range(1, whole)))
@@ -415,6 +417,38 @@ def test_a_gap_may_not_know_its_size(serve: Serve) -> None:
     sb, _ = serve([gap, line(0)])
     got = list(sb.logs())
     assert isinstance(got[0], LogGap) and got[0].bytes is None
+
+
+@pytest.mark.parametrize("follow", [False, True])
+def test_an_entry_of_an_unknown_type_is_given_and_the_read_goes_on(
+    serve: Serve, follow: bool
+) -> None:
+    newer = {"type": "paused", "t": T, "job": "web", "run": 1, "why": "idle"}
+    sb, _ = serve([line(0), newer, line(1)], Conn(over=True))
+    got = list(sb.logs(follow=follow))
+    assert [e.type for e in got] == ["line", "unknown", "line"]
+    assert got[1].type == "unknown"
+    assert got[1].kind == "paused" and got[1].raw == newer
+
+
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize(
+    "bad",
+    [{"line": None}, {"run": "1"}, {"offset": True}, {"level": 3}, {"stream": "log"}, {"type": 7}],
+    ids=lambda bad: next(iter(bad)),
+)
+def test_a_value_of_the_wrong_type_is_a_protocol_error(
+    serve: Serve, follow: bool, bad: dict[str, object]
+) -> None:
+    sb, _ = serve([{**line(0), **bad}], Conn(over=True))
+    with pytest.raises(ProtocolError):
+        list(sb.logs(follow=follow))
+
+
+def test_a_context_line_says_when_context_was_cut(serve: Serve) -> None:
+    sb, _ = serve([{**line(0), "context_cut": True}, line(1)])
+    got = [e for e in sb.logs(context=1) if isinstance(e, LogLine)]
+    assert [e.context_cut for e in got] == [True, False]
 
 
 def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> None:

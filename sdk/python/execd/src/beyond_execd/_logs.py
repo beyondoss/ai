@@ -13,11 +13,14 @@ ahead of its caller, so the generator's own place would be too far.
 from __future__ import annotations
 
 import datetime as dt
-import json
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Generator, Sequence
+from typing import Any, AsyncGenerator, Callable, Final, Literal, Sequence, TypeVar
 
+import msgspec
+
+from . import _api
 from . import _kernel as K
+from ._api_readers import read_logs_frame
 from ._drive import Emit, NextLine, Op, OpenLogs, Release, Sleep, aiter_items, iter_items
 from .errors import (
     AuthError,
@@ -34,7 +37,15 @@ from .errors import (
     TransportError,
     with_answer,
 )
-from .models import LogEntry, LogExited, LogGap, LogLine, LogReconnecting, LogStarted
+from .models import (
+    LogEntry,
+    LogExited,
+    LogGap,
+    LogLine,
+    LogReconnecting,
+    LogStarted,
+    LogUnknown,
+)
 
 #: The most lines one request may ask for.
 PAGE_MAX = 10_000
@@ -48,8 +59,6 @@ BUSY_TIMEOUT_MS = 30_000
 _BACKOFF_FIRST_MS = 100
 _BACKOFF_MAX_MS = 5_000
 
-Params = list[tuple[str, str]]
-
 
 @dataclass(frozen=True, slots=True)
 class Query:
@@ -59,7 +68,7 @@ class Query:
     query: str | None = None
     job: str | Sequence[str] | None = None
     run: int | None = None
-    stream: str | None = None
+    stream: Literal["stdout", "stderr", "both"] | None = None
     since: str | dt.datetime | None = None
     until: str | dt.datetime | None = None
     tail: int | None = None
@@ -69,7 +78,7 @@ class Query:
     all_scopes: bool = False
     cursor: str | None = None
     before: str | None = None
-    on_reconnecting: Any = None
+    on_reconnecting: Callable[[LogReconnecting], None] | None = None
     busy_timeout_ms: int = BUSY_TIMEOUT_MS
 
 
@@ -84,7 +93,7 @@ class _Item:
     skipped: int = 0
 
 
-def _time(name: str, value: str | dt.datetime | None) -> str | None:
+def rfc3339(name: str, value: str | dt.datetime | None) -> str | None:
     if not isinstance(value, dt.datetime):
         return value
     if value.tzinfo is None:
@@ -92,22 +101,58 @@ def _time(name: str, value: str | dt.datetime | None) -> str | None:
     return value.isoformat()
 
 
-def _params(*pairs: tuple[str, object]) -> Params:
-    return [(k, str(v)) for k, v in pairs if v is not None]
+def _jobs(job: str | Sequence[str] | None) -> list[str] | None:
+    jobs = [job] if isinstance(job, str) else list(job or ())
+    return jobs or None
 
 
-def _filters(q: Query) -> Params:
-    out: Params = [("all_scopes", "true")] if q.all_scopes else [("scope", q.scope)]
-    jobs = [q.job] if isinstance(q.job, str) else list(q.job or ())
-    out += [("job", j) for j in jobs]
-    return out + _params(
-        ("run", q.run),
-        ("stream", q.stream),
-        ("query", q.query),
-        ("since", _time("since", q.since)),
-        ("until", _time("until", q.until)),
-        ("context", q.context),
+def logs_request(
+    q: Query,
+    *,
+    cursor: str | None = None,
+    before: str | None = None,
+    tail: int | None = None,
+    limit: int | None = None,
+    follow: bool | None = None,
+) -> _api.LogsRequest:
+    """``q``'s filters, and one request's place in them."""
+    return _api.LogsRequest(
+        scope=None if q.all_scopes else q.scope,
+        all_scopes=True if q.all_scopes else None,
+        job=_jobs(q.job),
+        run=q.run,
+        stream=q.stream,
+        query=q.query,
+        since=rfc3339("since", q.since),
+        until=rfc3339("until", q.until),
+        context=q.context,
+        cursor=cursor,
+        before=before,
+        tail=tail,
+        limit=limit,
+        follow=follow,
     )
+
+
+R = TypeVar("R")
+T = TypeVar("T")
+
+
+def encoded(build: Callable[[R], T], body: R) -> T:
+    """``build(body)``, refusing a value that no request can carry."""
+    try:
+        return build(body)
+    except (UnicodeError, OverflowError) as e:
+        raise InvalidRequestError(f"a logs argument cannot be sent: {e}") from None
+
+
+def decoded(read: Callable[[R], T], raw: R, what: str = "logs answer") -> T:
+    """``read(raw)``; whatever is wrong with the bytes is a ``ProtocolError``."""
+    try:
+        return read(raw)
+    except (msgspec.DecodeError, UnicodeError, RecursionError) as e:
+        shown = bytes(memoryview(raw)[:200]) if isinstance(raw, (bytes, msgspec.Raw)) else b""
+        raise ProtocolError(f"unreadable {what}: {e}: {shown!r}") from None
 
 
 def _page_limit(remaining: int | None) -> int | None:
@@ -123,89 +168,92 @@ def _line_count(entries: list[LogEntry]) -> int:
     return sum(1 for e in entries if _counts(e))
 
 
-def _object(raw: bytes) -> dict[str, Any]:
+_OBJECT: Final = msgspec.json.Decoder(dict[str, object])
+
+
+def _public(e: _api.LogEntry | _api.UnknownVariant) -> LogEntry:
+    if isinstance(e, _api.UnknownVariant):
+        return LogUnknown(kind=e.tag, raw=decoded(_OBJECT.decode, e.raw, "log entry"))
+    if isinstance(e, _api.LogLine):
+        if e.stream not in ("stdout", "stderr"):
+            raise ProtocolError(f"unreadable log entry: the stream {e.stream!r}")
+        return LogLine(
+            t=e.t,
+            job=e.job,
+            run=e.run,
+            scope=e.scope,
+            stream="stdout" if e.stream == "stdout" else "stderr",
+            offset=e.offset,
+            line=e.line,
+            level=e.level,
+            message=e.message,
+            partial=bool(e.partial),
+            match=e.match,
+            context_cut=bool(e.context_cut),
+        )
+    if isinstance(e, _api.LogStarted):
+        return LogStarted(t=e.t, job=e.job, run=e.run, scope=e.scope)
+    if isinstance(e, _api.LogExited):
+        return LogExited(t=e.t, job=e.job, run=e.run, scope=e.scope, code=e.code, signal=e.signal)
+    return LogGap(t=e.t, job=e.job, run=e.run, scope=e.scope, bytes=e.bytes)
+
+
+class _ErrorDetail(msgspec.Struct):
+    """The ``error`` of a refusal when it is an object. Nothing about it is required: a refusal is quoted as
+    far as it can be read."""
+
+    code: object = None
+    message: object = None
+    at: object = None
+
+
+class _Refusal(msgspec.Struct):
+    error: str | _ErrorDetail | None = None
+
+
+_REFUSAL: Final = msgspec.json.Decoder(_Refusal)
+
+
+def _error_of(body: bytes) -> str | _ErrorDetail | None:
+    """The ``error`` of a refusal's body: a sentence, or an object."""
     try:
-        value = json.loads(raw)
-    except ValueError:
-        raise ProtocolError(f"unreadable logs answer: {raw[:200]!r}") from None
-    if not isinstance(value, dict):
-        raise ProtocolError("unreadable logs answer: not an object")
-    return value
+        return _REFUSAL.decode(body).error
+    except (msgspec.DecodeError, UnicodeError, RecursionError):
+        return None
 
 
-def _entry(v: Any) -> LogEntry:
-    try:
-        kind = v["type"]
-        t, job, run, scope = str(v["t"]), str(v["job"]), int(v["run"]), v.get("scope")
-        if kind == "line" and v["stream"] in ("stdout", "stderr"):
-            return LogLine(
-                t=t,
-                job=job,
-                run=run,
-                scope=scope,
-                stream=v["stream"],
-                offset=int(v["offset"]),
-                line=str(v["line"]),
-                level=v.get("level"),
-                message=v.get("message"),
-                partial=bool(v.get("partial", False)),
-                match=v.get("match"),
-            )
-        if kind == "started":
-            return LogStarted(t=t, job=job, run=run, scope=scope)
-        if kind == "exited":
-            code, signal = int(v["code"]), v.get("signal")
-            return LogExited(t=t, job=job, run=run, scope=scope, code=code, signal=signal)
-        if kind == "gap":
-            lost = v.get("bytes")
-            lost = None if lost is None else int(lost)
-            return LogGap(t=t, job=job, run=run, scope=scope, bytes=lost)
-    except (KeyError, TypeError, ValueError, AttributeError):
-        pass
-    raise ProtocolError(f"unreadable log entry: {json.dumps(v)[:200]}")
-
-
-def _error_parts(error: Any) -> tuple[str, str]:
-    """``code`` and ``message`` of an error, whether it is a sentence or an object."""
-    if isinstance(error, str):
-        return "", error
-    if isinstance(error, dict):
-        return str(error.get("code") or ""), str(error.get("message") or "")
-    return "", ""
+def _code(error: str | _ErrorDetail | None) -> str:
+    return str(error.code or "") if isinstance(error, _ErrorDetail) else ""
 
 
 def _said(code: str, message: str) -> str:
     return f"{code}: {message}" if code else message
 
 
-def _stopped(error: Any, code: Any) -> SandboxError:
+def _stopped(error: str, code: str | None) -> SandboxError:
     """The error frame a stream ends with: a sentence, with ``code: "read_failed"`` when the disk did not give
     output up."""
     detail = f"the logs stream stopped: {error}"
     if code == "read_failed":
-        failed = EndpointError(detail, status=500)
-        failed._code = "read_failed"
-        return failed
+        return with_answer(EndpointError(detail, status=500), 500, '{"code": "read_failed"}')
     return ConflictError(detail)
 
 
-def _refused(status: int, body: bytes, connected: bool, retry_after_s: int = 0) -> SandboxError:
+def refused(status: int, body: bytes, connected: bool, retry_after_s: int = 0) -> SandboxError:
     """The error of a refused logs request, carrying what the answer said."""
     text = body.decode("utf-8", "replace")
     return with_answer(_refusal_class(status, body, connected), status, text, retry_after_s)
 
 
 def _refusal_class(status: int, body: bytes, connected: bool) -> SandboxError:
-    code, message = "", body[:400].decode("utf-8", "replace").strip()
+    error = _error_of(body)
+    code, message = _code(error), body[:400].decode("utf-8", "replace").strip()
     at = None
-    try:
-        said = _object(body)
-    except ProtocolError:
-        said = {}
-    if "error" in said:
-        code, message = _error_parts(said["error"])
-        if isinstance(said["error"], dict) and isinstance(said["error"].get("at"), int):
-            at = said["error"]["at"]
+    if isinstance(error, str):
+        message = error
+    elif error is not None:
+        message = str(error.message or "")
+        at = error.at if isinstance(error.at, int) else None
     detail = f"logs returned {status}: {_said(code, message)}"
     if status in (401, 403):
         return AuthError(detail, status=status)
@@ -220,7 +268,7 @@ def _refusal_class(status: int, body: bytes, connected: bool) -> SandboxError:
     return EndpointError(detail, status=status)
 
 
-def _lines() -> Generator[Any, Any, bytes]:
+def body_lines() -> Op[bytes]:
     """Every line of the open answer, joined: a page's whole body."""
     body = bytearray()
     while (raw := (yield NextLine())) is not None:
@@ -238,7 +286,7 @@ class _Page:
     skipped: int
 
 
-class _Busy:
+class Busy:
     """The waits for the sandbox's search turn since an answer last got through."""
 
     def __init__(self, limit_ms: int) -> None:
@@ -262,43 +310,32 @@ class _Busy:
         return Sleep(now + ms)
 
 
-def _search_busy(status: int, body: bytes) -> bool:
+def search_busy(status: int, body: bytes) -> bool:
     """A ``503`` that says other searches held the turn: not a failure, only a wait."""
-    if status != 503:
-        return False
-    try:
-        return _error_parts(_object(body).get("error"))[0] == "search_busy"
-    except ProtocolError:
-        return False
+    return status == 503 and _code(_error_of(body)) == "search_busy"
 
 
-def _fetch(params: Params, busy_ms: int) -> Generator[Any, Any, _Page]:
-    busy = _Busy(busy_ms)
+def _fetch(request: _api.LogsRequest, busy_ms: int) -> Op[_Page]:
+    op = encoded(_api.read_logs_by_body, request)
+    busy = Busy(busy_ms)
     while True:
-        opened = yield OpenLogs(params, follow=False)
-        body = yield from _lines()
+        opened = yield OpenLogs(op, follow=False)
+        body = yield from body_lines()
         yield Release()
-        if not _search_busy(opened.status, body):
+        if not search_busy(opened.status, body):
             break
         yield busy.wait(opened.retry_after_s, body.decode("utf-8", "replace"))
     if opened.status >= 300:
-        raise _refused(opened.status, body, False, opened.retry_after_s)
-    v = _object(body)
-    entries, more = v.get("entries"), v.get("more")
-    if not isinstance(entries, list) or not isinstance(more, bool):
-        raise ProtocolError("unreadable logs answer: no `entries` or `more`")
+        raise refused(opened.status, body, False, opened.retry_after_s)
+    page = decoded(op.answer, body)
     return _Page(
-        [_entry(e) for e in entries],
-        v.get("cursor"),
-        v.get("before"),
-        more,
+        [_public(decoded(_api.read_log_entry, e, "log entry")) for e in page.entries],
+        page.cursor,
+        page.before,
+        page.more,
         len(body),
-        _count(v.get("skipped_long_lines")),
+        page.skipped_long_lines or 0,
     )
-
-
-def _count(v: object) -> int:
-    return v if isinstance(v, int) else 0
 
 
 def _no_progress() -> ProtocolError:
@@ -313,7 +350,7 @@ def _give(
     before: str | None,
     truncated: bool = False,
     skipped: int = 0,
-) -> Generator[Any, Any, None]:
+) -> Op[None]:
     """Emit ``entries``; the last carries the cursor that covers them all (alone, if there are none)."""
     for e in entries[:-1]:
         yield Emit(_Item(e, None, before, truncated, skipped))
@@ -339,7 +376,7 @@ def _once(entries: list[LogEntry]) -> list[LogEntry]:
     return out
 
 
-def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]:
+def _newest(q: Query, page: _Page) -> Op[None]:
     """A read of the newest lines: what does not fit one answer is older (read with ``before``) or, with ``context``,
     the rest of a page (read with its ``cursor``)."""
     want = DEFAULT_TAIL if q.tail is None else q.tail
@@ -358,7 +395,7 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
             rest = page
             while rest.more and rest.cursor is not None and held <= HELD_MAX:
                 following = yield from _fetch(
-                    [*filters, ("cursor", rest.cursor)], q.busy_timeout_ms
+                    logs_request(q, cursor=rest.cursor), q.busy_timeout_ms
                 )
                 skipped += following.skipped
                 if not following.entries and following.cursor == rest.cursor:
@@ -372,9 +409,7 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
         got += _line_count(entries)
         if not more or before is None or got >= want or held > HELD_MAX:
             break
-        page = yield from _fetch(
-            filters + _params(("before", before), ("tail", want - got)), q.busy_timeout_ms
-        )
+        page = yield from _fetch(logs_request(q, before=before, tail=want - got), q.busy_timeout_ms)
         skipped += page.skipped
         paged = True
         if page.more and not page.entries and page.before == before:
@@ -387,19 +422,18 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
 
 
 def _read(q: Query) -> Op[None]:
-    filters = _filters(q)
     remaining = q.limit
     newest = (
         q.tail is not None
         or q.before is not None
         or (q.cursor is None and q.since is None and q.limit is None)
     )
-    first = _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
-    page = yield from _fetch(
-        filters + first + _params(("limit", _page_limit(remaining))), q.busy_timeout_ms
+    first = logs_request(
+        q, cursor=q.cursor, before=q.before, tail=q.tail, limit=_page_limit(remaining)
     )
+    page = yield from _fetch(first, q.busy_timeout_ms)
     if newest:
-        yield from _newest(q, filters, page)
+        yield from _newest(q, page)
         return
 
     cursor = q.cursor
@@ -412,10 +446,8 @@ def _read(q: Query) -> Op[None]:
         if page.cursor is None or (not page.entries and page.cursor == cursor):
             raise _no_progress()
         cursor = page.cursor
-        page = yield from _fetch(
-            filters + _params(("cursor", cursor), ("limit", _page_limit(remaining))),
-            q.busy_timeout_ms,
-        )
+        following = logs_request(q, cursor=cursor, limit=_page_limit(remaining))
+        page = yield from _fetch(following, q.busy_timeout_ms)
 
 
 def _follow(q: Query) -> Op[None]:
@@ -423,33 +455,33 @@ def _follow(q: Query) -> Op[None]:
     if remaining is not None and remaining <= 0:
         raise InvalidRequestError("`limit` is at least 1")
     k = K.load()
-    filters = _filters(q)
     # The last cursor frame's, once one arrived: from then on the stream is read from it.
     resume: str | None = None
     connected = False
     attempts = since_ms = 0  # drops since the cursor last moved
-    busy = _Busy(q.busy_timeout_ms)
+    busy = Busy(q.busy_timeout_ms)
     # A read of the newest lines: what ``truncated`` is about.
     newest = q.tail is not None or (q.cursor is None and q.since is None and q.limit is None)
     while True:
-        start = (
-            _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
+        limit = _page_limit(remaining)
+        request = (
+            logs_request(q, cursor=q.cursor, before=q.before, tail=q.tail, limit=limit, follow=True)
             if resume is None
-            else [("cursor", resume)]
+            else logs_request(q, cursor=resume, limit=limit, follow=True)
         )
-        params = filters + start + _params(("limit", _page_limit(remaining)), ("follow", "true"))
+        op = encoded(_api.read_logs_by_body, request)
         retry_after_s = 0
         turn_lost: tuple[int, str] | None = None
         # The sandbox ended the stream itself, at the limit it was asked for: nothing was lost.
         at_limit = False
         try:
-            opened = yield OpenLogs(params, follow=True)
+            opened = yield OpenLogs(op, follow=True)
             if opened.status >= 300:
-                body = yield from _lines()
-                if _search_busy(opened.status, body):
+                body = yield from body_lines()
+                if search_busy(opened.status, body):
                     turn_lost = (opened.retry_after_s, body.decode("utf-8", "replace"))
                 elif not connected or k.classify("other", opened.status) != K.Class("retry"):
-                    raise _refused(opened.status, body, connected, opened.retry_after_s)
+                    raise refused(opened.status, body, connected, opened.retry_after_s)
                 else:
                     retry_after_s = opened.retry_after_s
             else:
@@ -459,33 +491,31 @@ def _follow(q: Query) -> Op[None]:
                 before: str | None = None
                 truncated = False
                 while (raw := (yield NextLine())) is not None:
-                    frame = _object(raw) if raw else {}
-                    if "error" in frame:
+                    frame = decoded(read_logs_frame, raw) if raw else _api.LogsHeartbeat()
+                    if isinstance(frame, _api.LogsErrorFrame):
                         # Another search held the turn too long: wait, and open again.
-                        if frame.get("code") == "search_busy":
-                            turn_lost = (0, str(frame["error"]))
+                        if frame.code == "search_busy":
+                            turn_lost = (0, frame.error)
                             break
-                        raise _stopped(frame["error"], frame.get("code"))
-                    if "type" in frame:
+                        raise _stopped(frame.error, frame.code)
+                    if isinstance(frame, _api.LogsHeartbeat):
+                        continue
+                    if not isinstance(frame, _api.LogsCursorFrame):
                         held += len(raw)
                         if held > HELD_MAX:
                             raise TooLargeError(
                                 f"more than {HELD_MAX} bytes of log entries came with no cursor after them"
                             )
-                        pending.append(_entry(frame))
+                        pending.append(_public(frame))
                         continue
-                    cursor = frame.get("cursor")
-                    if not isinstance(cursor, str):
-                        continue  # a heartbeat
+                    cursor = frame.cursor
                     busy.through()
-                    skipped = _count(frame.get("skipped_long_lines"))
-                    before = frame.get("before") or before
-                    truncated = truncated or (
-                        frame.get("more") is True and newest and resume is None
-                    )
+                    skipped = frame.skipped_long_lines or 0
+                    before = frame.before or before
+                    truncated = truncated or (frame.more is True and newest and resume is None)
                     if cursor != (q.cursor if resume is None else resume):
                         attempts = 0
-                    at_limit = frame.get("more") is True and remaining is not None
+                    at_limit = frame.more is True and remaining is not None
                     yield from _give(pending, cursor, before, truncated, skipped)
                     # Asked for no more lines than are left, so the whole batch is wanted and the cursor is
                     # right behind it.
@@ -493,7 +523,7 @@ def _follow(q: Query) -> Op[None]:
                         remaining -= _line_count(pending)
                         if remaining <= 0:
                             return
-                    if frame.get("end") is True:
+                    if frame.end is True:
                         return  # the range is over: the only end a follow has of its own
                     resume = cursor
                     pending, held = [], 0
