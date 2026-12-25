@@ -52,6 +52,7 @@ import {
   SessionEndedError,
   StdinClosedError,
   StdinGapError,
+  StdinTakenError,
 } from "./errors.js";
 import type { ErrorKind } from "./errors.js";
 import { HttpTransport } from "./http.js";
@@ -594,6 +595,7 @@ function codeOf(e: SandboxError): string | undefined {
     return e.reason === "never_opened" ? "stdin_never_opened" : "stdin_closed";
   }
   if (e instanceof StdinGapError) return "stdin_gap";
+  if (e instanceof StdinTakenError) return "stdin_taken";
   return undefined;
 }
 

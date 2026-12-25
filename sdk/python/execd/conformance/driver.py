@@ -42,6 +42,7 @@ from beyond_execd import (
     SessionEndedError,
     StdinClosedError,
     StdinGapError,
+    StdinTakenError,
     StdinTimeoutError,
     TooLargeError,
     TransportError,
@@ -119,6 +120,7 @@ _CODES: tuple[tuple[type[ExecdError], str], ...] = (
     (DiskFullError, "disk_full"),
     (JobRunningError, "job_running"),
     (StdinGapError, "stdin_gap"),
+    (StdinTakenError, "stdin_taken"),
     (OutputLostError, "output_lost"),
 )
 

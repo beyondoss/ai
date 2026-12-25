@@ -170,6 +170,10 @@ actions: a busy answer (429, 502 to 504), a cut and a short write are waited out
 what ends it is `Done`, or a typed `Fail` (`JobError::of_write`: `Gone`, `StdinClosed` never opened, closed or hung up,
 `StdinGap`; a write over 128 KiB and a terminal's refusal of `eof` are `InvalidInput`). The client holds no status
 table, no position arithmetic and no limit of its own. Dropping the future cancels the write.
+A `Job` holds what it knows of its stdin (the position, and the fence its last take was given) under one lock, so its
+writes go out one at a time. A write that fails or is dropped forgets the position; a write with none takes the stream
+(`take`), after which nothing of an earlier write can land, and a writer it was taken from ends with
+`JobError::StdinTaken`.
 
 ## Errors (`error.rs`)
 

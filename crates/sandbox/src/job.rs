@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use crate::exec_endpoint::jobs::{
     JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobNotify, JobScope, PtySize,
-    ReadChunk, Removal, StdinWritten, Stream, TermSize,
+    ReadChunk, Removal, StdinWrite, StdinWritten, Stream, TermSize,
 };
 use crate::sandbox::Jobs;
 
@@ -99,13 +99,20 @@ pub struct Collected {
     pub dropped: u64,
 }
 
-/// Where a handle is: how far it has delivered, the end it saw, and how much stdin it has written.
+/// Where a handle is: how far it has delivered, and the end it saw.
 #[derive(Default)]
 struct Pos {
     position: u64,
     end: Option<JobEnd>,
     ended_at: Option<u64>,
+}
+
+/// What a handle knows of its job's stdin.
+struct Stdin {
+    /// The stream position after its last write; `None`: not known, so the next write takes the stream.
     written: Option<u64>,
+    /// What its last take was given; every write names it.
+    fence: Option<u64>,
 }
 
 /// What a handle is made from, beyond the job's scope and id.
@@ -150,6 +157,8 @@ pub struct Job {
     /// The latest size set on the job's terminal, for a job on one. Shared with every stream the handle follows.
     term: Option<TermSize>,
     state: Mutex<Pos>,
+    /// Held for the length of a write: they go out one at a time.
+    stdin: tokio::sync::Mutex<Stdin>,
     /// The held start's connection, until [`Self::keep`] releases it.
     hold: Mutex<Option<Hold>>,
 }
@@ -177,7 +186,10 @@ impl Job {
                 position: at.position,
                 end: None,
                 ended_at: None,
+            }),
+            stdin: tokio::sync::Mutex::new(Stdin {
                 written: at.stdin.then_some(0),
+                fence: None,
             }),
             hold: Mutex::new(at.hold),
         }
@@ -497,23 +509,39 @@ impl Job {
 
     /// Append `data` to the job's stdin at the handle's position. Its decisions (a retry, a busy answer, a
     /// gap, the 128 KiB limit) are the client kernel's (`job_client::write`).
+    ///
+    /// The writes of one handle go out one at a time. A handle from `get` or `resume`, or one whose last write
+    /// failed or was dropped, takes the stream before it writes: it goes on from where the stream then stands, and
+    /// nothing of an earlier write can land later. The handle it was taken from gets [`JobError::StdinTaken`].
     pub async fn stdin_write(&self, data: &[u8]) -> std::io::Result<()> {
-        let at = self.stdin_position().await?;
-        self.stdin_write_at(at, data, false).await.map(drop)
+        self.stdin_send(None, data, false).await.map(drop)
     }
 
     /// Close the job's stdin (wire `eof`).
     pub async fn stdin_end(&self) -> std::io::Result<()> {
-        let at = self.stdin_position().await?;
-        self.stdin_write_at(at, &[], true).await.map(drop)
+        self.stdin_send(None, &[], true).await.map(drop)
     }
 
-    /// The bytes applied so far (asks the sandbox once, for a handle from `get` or `resume`).
+    /// The bytes applied so far. A handle that does not know asks the sandbox, which only reads: a write still
+    /// on its way may raise the answer.
     pub async fn stdin_position(&self) -> std::io::Result<u64> {
-        let known = self.pos().written;
-        match known {
-            Some(w) => Ok(w),
-            None => Ok(self.stdin_write_at(0, &[], false).await?.written),
+        let stdin = self.stdin.lock().await;
+        if let Some(known) = stdin.written {
+            return Ok(known);
+        }
+        let ask = StdinWrite {
+            fence: stdin.fence,
+            ..StdinWrite::at(0, &[])
+        };
+        match self.jobs.write_stdin(&self.scope, &self.id, ask).await {
+            Ok(w) => Ok(w.written),
+            // Another writer has the stream: where it stands is in the refusal.
+            Err(e) => match JobError::of(&e) {
+                Some(JobError::StdinTaken {
+                    position: Some(at), ..
+                }) => Ok(*at),
+                _ => Err(e),
+            },
         }
     }
 
@@ -524,11 +552,31 @@ impl Job {
         data: &[u8],
         eof: bool,
     ) -> std::io::Result<StdinWritten> {
-        let w = self
-            .jobs
-            .write_stdin(&self.scope, &self.id, at, data, eof)
-            .await?;
-        self.pos().written = Some(w.written);
+        self.stdin_send(Some(at), data, eof).await
+    }
+
+    /// Write at `at`, or where the stream stands.
+    async fn stdin_send(
+        &self,
+        at: Option<u64>,
+        data: &[u8],
+        eof: bool,
+    ) -> std::io::Result<StdinWritten> {
+        let mut stdin = self.stdin.lock().await;
+        // A failure, or a drop of this future, leaves it unknown: the next write takes the stream.
+        let known = stdin.written.take();
+        let write = StdinWrite {
+            at: at.or(known),
+            data,
+            eof,
+            take: known.is_none(),
+            fence: stdin.fence,
+        };
+        let w = self.jobs.write_stdin(&self.scope, &self.id, write).await?;
+        *stdin = Stdin {
+            written: Some(w.written),
+            fence: w.fence,
+        };
         Ok(w)
     }
 }

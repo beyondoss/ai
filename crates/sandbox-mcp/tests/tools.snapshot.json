@@ -437,17 +437,17 @@
   {
     "annotations": {
       "destructiveHint": false,
-      "idempotentHint": true,
+      "idempotentHint": false,
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Write to the standard input of a job started with stdin_open. `at` is the position in the input stream of the first byte (0, then the previous `written`), so repeating a call changes nothing. Returns written (how much input the job has taken) and closed. With eof the job's input is closed after the write. Not found, a job with no stdin, or a closed input are errors.",
+    "description": "Write to the standard input of a job started with stdin_open. `at` is the position in the input stream of the first byte (0, then the previous `written`), so repeating a call changes nothing; leave it out to take the input over from another client and write where it stands. Returns written (how much input the job has taken), closed, and after a takeover fence, to pass to the next writes. With eof the job's input is closed after the write. Not found, a job with no stdin, or a closed input are errors.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "at": {
-          "description": "The position in the job's input stream of the first byte of this write: 0 for the first\nwrite, then the previous `written`. A repeat of a write applies nothing twice.",
+          "description": "The position in the job's input stream of the first byte of this write: 0 for the first\nwrite, then the previous `written`. A repeat of a write applies nothing twice. Leave it out\nto take the input over from another client and write where it stands.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -464,6 +464,12 @@
           "description": "Close the job's input after this write. Default false.",
           "type": "boolean"
         },
+        "fence": {
+          "description": "The `fence` an earlier write returned, if it returned one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "id": {
           "description": "The job's id; it must have been started with `stdin_open`.",
           "type": "string"
@@ -474,8 +480,7 @@
         }
       },
       "required": [
-        "id",
-        "at"
+        "id"
       ],
       "type": "object"
     },

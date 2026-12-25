@@ -278,3 +278,67 @@ async fn the_end_says_when_the_job_ended_as_info_does() {
     assert!(at > 1_000_000_000);
     assert_eq!(at, info.ended);
 }
+
+#[tokio::test]
+async fn a_write_after_one_that_was_dropped_is_not_lost() {
+    let r = rig().await;
+    // It does not read for a while, so the first write fills the pipe and waits.
+    let job = r
+        .jobs
+        .start(&scope(), "sh", ["-c", "sleep 1; tail -c 4"])
+        .stdin()
+        .run()
+        .await
+        .unwrap();
+    let long = vec![b'x'; 128 * 1024];
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        job.stdin_write(&long),
+    )
+    .await;
+    assert!(dropped.is_err(), "the write ended: {dropped:?}");
+    job.stdin_write(b"end\n").await.unwrap();
+    job.stdin_end().await.unwrap();
+    let got = job.collect(None, false).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&got.stdout), "end\n");
+}
+
+#[tokio::test]
+async fn a_handle_whose_stream_was_taken_is_told_and_takes_it_back() {
+    use beyond_sandbox::exec_endpoint::jobs::JobError;
+    let r = rig().await;
+    let first = r
+        .jobs
+        .start(&scope(), "cat", Vec::<String>::new())
+        .stdin()
+        .run()
+        .await
+        .unwrap();
+    first.stdin_write(b"one\n").await.unwrap();
+    let second = r.jobs.get(&scope(), first.id()).await.unwrap();
+    assert_eq!(second.stdin_position().await.unwrap(), 4);
+    second.stdin_write(b"two\n").await.unwrap();
+    let e = first.stdin_write(b"never\n").await.unwrap_err();
+    assert!(
+        matches!(
+            JobError::of(&e),
+            Some(JobError::StdinTaken {
+                landed: 0,
+                position: Some(8),
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(first.stdin_position().await.unwrap(), 8);
+    // Both at once: one handle's writes go out one at a time, and neither is lost.
+    let (a, b) = tokio::join!(first.stdin_write(b"three\n"), first.stdin_write(b"four\n"));
+    a.unwrap();
+    b.unwrap();
+    first.stdin_end().await.unwrap();
+    let got = first.collect(None, false).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        "one\ntwo\nthree\nfour\n"
+    );
+}

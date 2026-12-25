@@ -244,6 +244,35 @@ pub struct Removal {
 pub struct StdinWritten {
     pub written: u64,
     pub closed: bool,
+    /// The fence the bytes went under, when the writer took the stream. Its next write names it.
+    pub fence: Option<u64>,
+}
+
+/// One write to a job's stdin.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdinWrite<'a> {
+    /// The stream position of the first byte. `None`: take the stream, and write from where it stands.
+    pub at: Option<u64>,
+    /// At most the 128 KiB one write carries.
+    pub data: &'a [u8],
+    /// Close stdin after it.
+    pub eof: bool,
+    /// Take the stream before the first byte, so that no earlier write still on its way can land afterwards. For a
+    /// writer that does not know whether there is one.
+    pub take: bool,
+    /// The fence an earlier write of this writer answered ([`StdinWritten::fence`]).
+    pub fence: Option<u64>,
+}
+
+impl<'a> StdinWrite<'a> {
+    /// `data` at a position the caller tracks: no take, no fence.
+    pub fn at(at: u64, data: &'a [u8]) -> Self {
+        Self {
+            at: Some(at),
+            data,
+            ..Self::default()
+        }
+    }
 }
 
 /// Which job operation a refusal answers: the same status means different things for each.
@@ -289,6 +318,13 @@ pub enum JobError {
     },
     /// A stdin write whose earlier bytes never came (`409` `gap`).
     StdinGap { text: String },
+    /// Another writer took the job's stdin (`409` `stale_writer`). `landed` bytes of this write are in the stream for
+    /// certain, which now holds `position` bytes.
+    StdinTaken {
+        text: String,
+        landed: u64,
+        position: Option<u64>,
+    },
     /// A `resize` of a job with no terminal, an ended one or one whose terminal hung up (`409`).
     Conflict { text: String },
     /// `remove` of a job that is still running: kill it first.
@@ -337,7 +373,13 @@ impl JobError {
 
     /// The condition a stdin write ended with, told by the client kernel (`job_client::write`): `None` for a
     /// fault that is no job condition (the caller's own error kind).
-    pub fn of_write(fault: job_client::write::WFault, body: &str) -> Option<Self> {
+    /// `landed` is how many bytes of the write are known to be in the stream, `position` what the refusal says it holds.
+    pub fn of_write(
+        fault: job_client::write::WFault,
+        body: &str,
+        landed: u64,
+        position: Option<u64>,
+    ) -> Option<Self> {
         use job_client::write::WFault;
         let text = format!("job stdin: {body}");
         let closed = |reason| Self::StdinClosed {
@@ -350,6 +392,11 @@ impl JobError {
             WFault::Closed => closed(StdinClosedReason::Closed),
             WFault::HungUp => closed(StdinClosedReason::HungUp),
             WFault::Gap => Self::StdinGap { text },
+            WFault::Stale => Self::StdinTaken {
+                text,
+                landed,
+                position,
+            },
             _ => return None,
         })
     }
@@ -377,6 +424,7 @@ impl JobError {
             } => "stdin_never_opened",
             Self::StdinClosed { .. } => "stdin_closed",
             Self::StdinGap { .. } => "stdin_gap",
+            Self::StdinTaken { .. } => "stdin_taken",
             Self::Conflict { .. } => "conflict",
             Self::Running { .. } => "job_running",
             Self::OutputLost { .. } => "output_lost",
@@ -410,7 +458,10 @@ impl JobError {
                 ..
             } => InvalidInput,
             Self::StdinGap { .. } => TimedOut,
-            Self::StdinClosed { .. } | Self::Conflict { .. } | Self::Running { .. } => BrokenPipe,
+            Self::StdinClosed { .. }
+            | Self::StdinTaken { .. }
+            | Self::Conflict { .. }
+            | Self::Running { .. } => BrokenPipe,
             Self::OutputLost { .. } => InvalidData,
         }
     }
@@ -428,6 +479,7 @@ impl JobError {
             | Self::DiskFull { text }
             | Self::StdinClosed { text, .. }
             | Self::StdinGap { text }
+            | Self::StdinTaken { text, .. }
             | Self::Conflict { text }
             | Self::Running { text }
             | Self::SandboxGone { text }
@@ -689,18 +741,16 @@ pub trait SandboxJobs: Send + Sync {
     /// Every job in the scope.
     async fn list(&self, scope: &JobScope) -> std::io::Result<Vec<JobInfo>>;
 
-    /// Write `data` at position `at` of the job's stdin (the job must have started with
-    /// `stdin_open`); `eof` closes it after. Positional, so a retry (the same `at`) applies nothing
-    /// twice and a write ahead of the stream waits for the bytes before it. `Err` of kind
-    /// `BrokenPipe` is a stdin that is closed or a job that ended; `TimedOut` a write ahead of the stream whose earlier bytes never came; `NotFound` a job
+    /// Write to the job's stdin (the job must have started with `stdin_open`): see [`StdinWrite`]. Positional, so
+    /// a retry (the same `at`) applies nothing twice and a write ahead of the stream waits for the bytes before
+    /// it. `Err` of kind `BrokenPipe` is a stdin that is closed, one another writer took
+    /// ([`JobError::StdinTaken`]) or a job that ended; `Unsupported` an endpoint that cannot hand the stream over; `TimedOut` a write ahead of the stream whose earlier bytes never came; `NotFound` a job
     /// that is not there; `InvalidInput` a job without stdin or a write larger than the 128 KiB one write carries (the client kernel refuses it before sending).
     async fn write_stdin(
         &self,
         scope: &JobScope,
         id: &JobId,
-        at: u64,
-        data: &[u8],
-        eof: bool,
+        write: StdinWrite<'_>,
     ) -> std::io::Result<StdinWritten>;
 
     /// Set a terminal job's size (wire `resize`). Absolute, so a retry changes nothing. `Err` of

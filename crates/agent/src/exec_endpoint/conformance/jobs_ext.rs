@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::{Check, EXEC_ENV, JOBS_SIGNAL_OP, JOBS_STDIN, JOBS_STREAMS, Verifier, fail, pass};
 use crate::exec_endpoint::jobs::{
-    JobEvent, JobId, JobScope, JobSpec, JobStatus, READ_MAX, SandboxJobs as _, Stream,
+    JobEvent, JobId, JobScope, JobSpec, JobStatus, READ_MAX, SandboxJobs as _, StdinWrite, Stream,
 };
 use crate::exec_endpoint::jobs_native::NativeJobs;
 
@@ -289,9 +289,16 @@ impl Verifier {
             let w = |at: u64, data: &'static [u8], eof: bool| {
                 let (jobs, scope, id) = (&jobs, &scope, &id);
                 async move {
-                    jobs.write_stdin(scope, id, at, data, eof)
-                        .await
-                        .map_err(|e| format!("write at {at}: {e}"))
+                    jobs.write_stdin(
+                        scope,
+                        id,
+                        StdinWrite {
+                            eof,
+                            ..StdinWrite::at(at, data)
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("write at {at}: {e}"))
                 }
             };
             let want = |n: u64, what: &str, got: crate::exec_endpoint::jobs::StdinWritten| {
@@ -345,7 +352,10 @@ impl Verifier {
                 return Err("closing a closed stdin must be idempotent".into());
             }
             ended(&jobs, &scope, &id, Duration::from_secs(10)).await?;
-            match jobs.write_stdin(&scope, &id, 21, b"late", false).await {
+            match jobs
+                .write_stdin(&scope, &id, StdinWrite::at(21, b"late"))
+                .await
+            {
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
                 other => return Err(format!("a write after EOF answered {other:?}, want a 409")),
             }
@@ -373,7 +383,10 @@ impl Verifier {
             jobs.start_kept(&scope, &sleeper, &Self::spec("sleep 30"))
                 .await
                 .map_err(|e| format!("start: {e}"))?;
-            match jobs.write_stdin(&scope, &sleeper, 0, b"x", false).await {
+            match jobs
+                .write_stdin(&scope, &sleeper, StdinWrite::at(0, b"x"))
+                .await
+            {
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
                 other => {
                     return Err(format!(
@@ -382,7 +395,7 @@ impl Verifier {
                 }
             }
             match jobs
-                .write_stdin(&scope, &JobId::fresh(), 0, b"x", false)
+                .write_stdin(&scope, &JobId::fresh(), StdinWrite::at(0, b"x"))
                 .await
             {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
