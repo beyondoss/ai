@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final, Literal, Never, Self, TypeVar
+from typing import Final, Literal, Never, TypeVar
 
 import msgspec
 from msgspec import UNSET
@@ -46,12 +46,13 @@ from ..models import (
     LogFields,
     LogGap,
     LogLine,
-    LogReconnecting,
     LogSeries,
     LogStarted,
     LogUnknown,
     LogValue,
+    Reconnecting,
 )
+from .reading import Reading
 from .transport import LARGE, MAX_ANSWER, Refusal, Stream, Transport
 
 #: The most lines one request may ask for.
@@ -291,7 +292,7 @@ class _Read:
     cursor: str | None
     before: str | None
     busy_timeout: float | None
-    on_reconnecting: Callable[[LogReconnecting], object] | None
+    on_reconnecting: Callable[[Reconnecting], object] | None
 
     def operation(
         self,
@@ -335,15 +336,13 @@ class _Place:
     skipped_long_lines: int = 0
 
 
-class LogStream:
-    """The entries of one ``logs()``, iterated once. Leave the ``with`` block, or call
-    ``close``, to let the connection go."""
+class LogStream(Reading[LogEntry]):
+    """The entries of one ``logs()``, and where it is."""
 
     def __init__(self, transport: Transport, read: _Read) -> None:
         self._place = _Place(read.cursor)
         reader = _Reader(transport, read, self._place)
-        self._entries = reader.follow() if read.follow else reader.pages()
-        self._reading = False
+        super().__init__(reader.follow() if read.follow else reader.pages())
 
     @property
     def cursor(self) -> str | None:
@@ -366,34 +365,6 @@ class LogStream:
     def skipped_long_lines(self) -> int:
         """Lines over 1 MiB a ``query`` left out, unsearched, so far."""
         return self._place.skipped_long_lines
-
-    def __iter__(self) -> Self:
-        return self
-
-    def __next__(self) -> LogEntry:
-        if self._reading:
-            raise InvalidRequestError(
-                "a read of this stream was interrupted, which closed it, or is still running: "
-                "go on with a new logs() and this stream's cursor"
-            )
-        self._reading = True
-        try:
-            entry = next(self._entries)
-        except Exception:
-            self._reading = False
-            raise
-        # Not after a cancellation: it closed the stream, and the next read would look like the end.
-        self._reading = False
-        return entry
-
-    def close(self) -> None:
-        self._entries.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
 
 class _Reader:
@@ -602,7 +573,7 @@ class _Reader:
                 since = now
             attempts += 1
             if read.on_reconnecting is not None:
-                read.on_reconnecting(LogReconnecting(attempts, now - since))
+                read.on_reconnecting(Reconnecting(attempts, now - since))
             backoff = min(_BACKOFF_FIRST * 2 ** min(attempts - 1, 16), _BACKOFF_MAX)
             compat.sleep(max(retry_after or 0.0, backoff * (0.5 + random.random() / 2)))
 
@@ -701,7 +672,7 @@ class LogMethods:
         cursor: str | None = None,
         before: str | None = None,
         busy_timeout: Duration | None = 30.0,
-        on_reconnecting: Callable[[LogReconnecting], object] | None = None,
+        on_reconnecting: Callable[[Reconnecting], object] | None = None,
     ) -> LogStream:
         """What the jobs wrote, as typed entries in time order. With none of ``tail``, ``since``,
         ``limit`` or ``cursor``, the newest 100 lines.

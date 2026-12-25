@@ -5,7 +5,7 @@ has no route for and is a command."""
 from __future__ import annotations
 
 import re
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from dataclasses import replace
 from datetime import datetime
 from typing import Final, Literal, Never
@@ -29,6 +29,7 @@ from ..errors import (
     TooLargeError,
 )
 from ..models import DirEntry, FileStat, Listing, SearchMatch, SearchResult
+from .reading import Reading
 from .transport import LARGE, Stream, Transport
 
 #: The most ``read`` and ``read_bytes`` hold, unless the caller says otherwise.
@@ -136,10 +137,10 @@ def _chunks(stream: Stream[Never] | None, length: int | None) -> Generator[bytes
 @compat.contextmanager
 def _opened(
     transport: Transport, path: str, offset: int, length: int | None
-) -> Generator[Iterator[bytes]]:
+) -> Generator[Reading[bytes]]:
     stream = _open_read(transport, path, offset, length)
     try:
-        chunks = _chunks(stream, length)
+        chunks = Reading(_chunks(stream, length))
         try:
             yield chunks
         finally:
@@ -209,7 +210,7 @@ class Files:
 
     def open(
         self, path: str, *, offset: int = 0, length: int | None = None
-    ) -> compat.AbstractContextManager[Iterator[bytes]]:
+    ) -> compat.AbstractContextManager[Reading[bytes]]:
         """``read_bytes`` in chunks as they arrive: nothing holds the file. A file that is cut
         short on the way is a ``TransportError``."""
         return _opened(self._transport, path, offset, length)

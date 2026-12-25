@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from beyond_execd import _kernel as K
-from beyond_execd._errors_old import ProtocolError
+from beyond_execd.errors import ProtocolError
 
 REPO = Path(__file__).resolve().parents[4]
 CRATES = REPO / "crates"

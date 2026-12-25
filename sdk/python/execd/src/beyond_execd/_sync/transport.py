@@ -78,6 +78,8 @@ class Refusal:
     code: str
     retry_after: float | None
     error: ExecdError
+    #: What was said, for a reader of more than the code. (A front may word it its own way.)
+    body: bytes = b""
 
 
 @runtime_checkable
@@ -257,6 +259,15 @@ class Stream(Generic[F]):
         line = self._lines[self._next]
         self._next += 1
         return line
+
+    def next_lines(self) -> list[bytes] | None:
+        """Every whole line that has arrived, reading until there is one; ``None`` at the end."""
+        first = self.next_line()
+        if first is None:
+            return None
+        lines = [first, *self._lines[self._next :]]
+        self._next = len(self._lines)
+        return lines
 
     def next_frame(self) -> F | None:
         """The next line, decoded by the operation, or ``None`` at the end of the body."""
@@ -495,7 +506,7 @@ class Transport:
             what=f"{self.label}: {op.method} {op.path}",
             retry_after=retry_after,
         )
-        return Refusal(stream.status, error.code, retry_after, error)
+        return Refusal(stream.status, error.code, retry_after, error, said)
 
     def open_stream(
         self,

@@ -8,6 +8,7 @@ AsyncJobs Jobs
 AsyncLogMethods LogMethods
 AsyncLogStream LogStream
 AsyncNetworkStream NetworkStream
+AsyncReading Reading
 AsyncSandbox Sandbox
 AsyncStream Stream
 AsyncTransferMethods TransferMethods
@@ -15,3 +16,7 @@ AsyncTransport Transport
 aiter_raw iter_raw
 for_async for_sync
 transfer_for_async transfer_for_sync
+AsyncJob Job
+AsyncJobStdin JobStdin
+AsyncPipedJob PipedJob
+AsyncPtyJob PtyJob

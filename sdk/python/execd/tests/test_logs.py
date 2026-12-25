@@ -32,10 +32,10 @@ from beyond_execd import (
     LogExited,
     LogGap,
     LogLine,
-    LogReconnecting,
     LogStarted,
     NotOfferedError,
     ProtocolError,
+    Reconnecting,
     Sandbox,
     SearchBusyError,
     TransportError,
@@ -309,7 +309,7 @@ def test_an_end_and_a_busy_answer_are_waited_out(serve: Serve) -> None:
     sb, s = serve(3, Conn(end=True), Conn(status=503))
     said: list[int] = []
 
-    def heard(r: LogReconnecting) -> None:
+    def heard(r: Reconnecting) -> None:
         said.append(r.attempts)
         if len(said) == 1:
             s.entries.append(line(3))
@@ -563,7 +563,7 @@ def test_a_cancelled_read_is_not_taken_for_the_end(serve: Serve) -> None:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(logs), 0.2)
             for _ in range(2):
-                with pytest.raises(InvalidRequestError, match="cursor"):
+                with pytest.raises(InvalidRequestError, match="interrupted"):
                     await anext(logs)
             assert logs.cursor == "c.3.."
 

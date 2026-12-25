@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 import msgspec
-from readme import PENDING, PREAMBLE, blocks
+from readme import PREAMBLE, blocks
 
 HERE = Path(__file__).resolve().parent
 
@@ -80,7 +80,7 @@ def main() -> None:
 
 
 def _readme() -> bool:
-    """Every README block type-checks; a pending one does not yet."""
+    """Every README block type-checks."""
     failed = False
     with tempfile.TemporaryDirectory(prefix="readme_", dir=HERE) as made:
         for number, (heading, code) in enumerate(blocks()):
@@ -88,12 +88,11 @@ def _readme() -> bool:
             target.write_text(PREAMBLE + code)
             for name, check in (("pyright", _pyright), ("mypy", _mypy)):
                 errors = check(target)
-                if bool(errors) != (heading in PENDING):
+                if errors:
                     failed = True
-                    said = "is pending and type-checks" if heading in PENDING else "does not check"
                     lines = sorted(line - PREAMBLE.count("\n") for line in errors)
-                    print(f"{name}: README, {heading!r} {said} {lines}")
-    print(f"README: {len(blocks())} blocks, {len(PENDING)} pending")
+                    print(f"{name}: README, {heading!r} does not check: {lines}")
+    print(f"README: {len(blocks())} blocks")
     return failed
 
 

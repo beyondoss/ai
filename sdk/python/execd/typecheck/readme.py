@@ -18,15 +18,6 @@ token: str = os.environ.get("EXECD_TOKEN", "unused")
 sb: Sandbox = Sandbox.connect(url, token=token)
 """
 
-#: Blocks whose calls are not written yet: each must still fail, so that none is left here.
-PENDING = frozenset(
-    {
-        "Start a server and wait until it is ready",
-        "Send input to a program",
-        "Come back to a job later",
-    }
-)
-
 _PART = re.compile(r"^#{2,3} ([^\n]+)$|^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 
 

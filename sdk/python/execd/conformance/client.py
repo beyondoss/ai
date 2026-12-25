@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from beyond_execd import AsyncSandbox, Sandbox
-from beyond_execd._jobcalls import AsyncJobCalls, JobCalls
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.transport import Transport
 from beyond_execd.sandbox import AsyncSandbox as OldAsyncSandbox
 from beyond_execd.sandbox import Sandbox as OldSandbox
 
@@ -18,19 +19,19 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class SyncClient:
-    #: ``exec`` and ``stream``.
+    #: ``exec``, ``stream`` and ``jobs``.
     new: Sandbox
+    #: ``new``'s connection, for the layer-1 ``job_*`` ops.
+    transport: Transport
     #: Everything that is not yet on the new surface.
     sb: OldSandbox
-    #: The job operations under the handle surface (the contract's layer-1 ``job_*`` ops).
-    calls: JobCalls
 
 
 @dataclass(frozen=True)
 class AsyncClient:
     new: AsyncSandbox
+    transport: AsyncTransport
     sb: OldAsyncSandbox
-    calls: AsyncJobCalls
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -103,12 +104,12 @@ def test_the_driver_speaks_the_job_mark(
     ``mismatch`` on remove, the feature in ``hello``."""
     monkeypatch.setenv("CONFORMANCE_URL", execd_url)
     drv = Driver(use_async=use_async)
+    # One loop for every request, as the driver process has: a client is for one event loop.
+    runner = asyncio.Runner()
 
     def call(**req: Any) -> dict[str, Any]:
         if use_async:
-            import asyncio
-
-            return answer(asyncio.run(drv.ahandle(json.dumps(req))))
+            return answer(runner.run(drv.ahandle(json.dumps(req))))
         return answer(drv.handle(json.dumps(req)))
 
     assert "job_marks" in call(id=0, op="hello")["ok"]["features"]
@@ -134,3 +135,4 @@ def test_the_driver_speaks_the_job_mark(
         assert r["ok"] == {"running": [], "mismatch": []}
     finally:
         call(id=9, op="job_wipe", scope=scope)
+        runner.close()

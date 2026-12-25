@@ -39,6 +39,7 @@ from ._models_old import (
     Survivor,
     TimedOut,
 )
+from .errors import ProtocolError as KernelProtocolError
 
 #: The SIGTERM grace a kill gives a job before SIGKILL.
 KILL_GRACE_MS = 300
@@ -420,6 +421,8 @@ def decode_job_line(line: bytes, sent_key: str = "") -> JobLine:
         return _line_of(obj, sent_key)
     except ProtocolError as e:
         return _bad(e.detail)
+    except KernelProtocolError as e:
+        return _bad(e.message)
 
 
 def _line_of(obj: dict[str, Any], sent_key: str = "") -> JobLine:

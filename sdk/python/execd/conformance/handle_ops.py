@@ -7,11 +7,22 @@ from __future__ import annotations
 
 from typing import Generic, TypeVar
 
-from beyond_execd._errors_old import InvalidRequestError
-from beyond_execd._jobs import KILL_GRACE_MS
-from beyond_execd._models_old import Chunk, Collected, JobEnd, Notify, Pty
-from beyond_execd.jobs import AsyncJob, AsyncPtyJob, Job, PtyJob
-from beyond_execd.sandbox import AsyncSandbox, Sandbox
+from beyond_execd import (
+    AsyncPtyJob,
+    AsyncSandbox,
+    Chunk,
+    Collected,
+    InvalidRequestError,
+    JobEnd,
+    Notify,
+    PtyJob,
+    PtySize,
+    Sandbox,
+    SignalName,
+    Survivor,
+)
+from beyond_execd._async.job import SIGNALS, AsyncPipedJob
+from beyond_execd._sync.job import PipedJob
 
 from . import requests as R
 from .answers import Answer, b64, end, info
@@ -24,28 +35,43 @@ HANDLE_OPS = [
 ]  # fmt: skip
 
 
-def _collected(c: Collected, cursor: str) -> Answer:
+def _collected(c: Collected[bytes], cursor: str) -> Answer:
     return {
         "end": end(c.end), "output_b64": c.output, "stdout_b64": c.stdout, "stderr_b64": c.stderr,
         "dropped": c.dropped, "cursor": cursor,
     }  # fmt: skip
 
 
-def _pty(size: R.PtySize | None) -> Pty | None:
-    return None if size is None else Pty(size.cols, size.rows)
+def _pty(size: R.PtySize | None) -> PtySize | None:
+    return None if size is None else PtySize(size.cols, size.rows)
 
 
 def _notify(to: R.NotifyTo | None) -> Notify | None:
     return None if to is None else Notify(to.url, to.token)
 
 
-def _started(j: Job | AsyncJob, pty: Pty | None) -> Answer:
+def _started(j: PipedJob | PtyJob | AsyncPipedJob | AsyncPtyJob, pty: PtySize | None) -> Answer:
     echo: Answer = (
         {"pty": {"cols": pty.cols, "rows": pty.rows}}
         if isinstance(j, (PtyJob, AsyncPtyJob)) and pty
         else {}
     )
     return {"id": j.id, "pid": j.pid, "mark": j.mark, "cursor": j.cursor, **echo}
+
+
+def _signal(name: str) -> SignalName:
+    for known in SIGNALS:
+        if known == name:
+            return known
+    raise InvalidRequestError(f"no such signal {name!r}")
+
+
+def _survivors(left: tuple[Survivor, ...]) -> list[Answer]:
+    return [{"id": s.id, "detail": f"pids {list(s.pids)} survived"} for s in left]
+
+
+def _grace(grace_ms: int | None) -> float | None:
+    return None if grace_ms is None else grace_ms / 1000
 
 
 class _Output:
@@ -64,7 +90,7 @@ class _Output:
         self.last_end = 0
         self.streams: set[str] = set()
 
-    def take(self, c: Chunk) -> bool:
+    def take(self, c: Chunk[bytes] | Chunk[str]) -> bool:
         """Take a chunk; True when the iteration should stop."""
         self.chunks += 1
         self.streams.add(c.stream)
@@ -102,7 +128,7 @@ class _Output:
         }
 
 
-J = TypeVar("J", Job, AsyncJob)
+J = TypeVar("J", PipedJob | PtyJob, AsyncPipedJob | AsyncPtyJob)
 
 
 class _Open(Generic[J]):
@@ -126,23 +152,17 @@ class Handles:
     """The handle ops over the sync client."""
 
     def __init__(self) -> None:
-        self._open = _Open[Job]()
+        self._open = _Open[PipedJob | PtyJob]()
 
     def run(self, op: str, line: bytes, sb: Sandbox) -> Answer:
         jobs = sb.jobs.scope(R.decode(line, R.Scoped).scope)
         if op == "handle_start":
             s = R.decode(line, R.HandleStart)
-            args, label, hold, pty = s.args or [], s.label or "", bool(s.hold), _pty(s.pty)
-            if pty is None:
-                new = jobs.start(
-                    s.command, args, id=s.job, cwd=s.cwd, label=label, env=s.env, hold=hold,
-                    idempotency_key=s.idempotency_key, stdin=bool(s.stdin),
-                )  # fmt: skip
-            else:
-                new = jobs.start(
-                    s.command, args, id=s.job, cwd=s.cwd, label=label, env=s.env, hold=hold,
-                    idempotency_key=s.idempotency_key, pty=pty,
-                )  # fmt: skip
+            argv, hold, pty = [s.command, *(s.args or [])], bool(s.hold), _pty(s.pty)
+            new = jobs.start(
+                argv, id=s.job, cwd=s.cwd, label=s.label, env=s.env, hold=hold,
+                idempotency_key=s.idempotency_key, stdin=True if s.stdin else None, pty=pty,
+            )  # fmt: skip
             return _started(self._open.keep(s.h, new), pty)
         if op in ("handle_get", "handle_resume"):
             if op == "handle_get":
@@ -155,11 +175,11 @@ class Handles:
         if op == "handles_list":
             return {"jobs": [info(i) for i in jobs.list()]}
         if op == "handles_remove_ended":
-            return {"removed": jobs.remove_ended()}
+            return {"removed": list(jobs.remove_ended())}
         if op == "handles_wipe":
             grace = R.decode(line, R.Wipe).grace_ms
-            survivors = jobs.wipe(grace_ms=KILL_GRACE_MS if grace is None else grace)
-            return {"survivors": [x.detail for x in survivors]}
+            left = jobs.wipe(grace=_grace(grace))
+            return {"survivors": [x["detail"] for x in _survivors(left)]}
         j = self._open.named(line)
         if op == "handle_output":
             o = R.decode(line, R.HandleOutput)
@@ -179,16 +199,16 @@ class Handles:
         if op == "handle_wait":
             w = R.decode(line, R.HandleWait)
             timeout = None if w.timeout_ms is None else w.timeout_ms / 1000
-            return end(j.wait(timeout, remove=bool(w.remove)))
+            return end(j.wait(timeout=timeout, remove=bool(w.remove)))
         if op == "handle_info":
             return info(j.info())
         if op == "handle_kill":
             k = R.decode(line, R.HandleKill)
-            grace = KILL_GRACE_MS if k.grace_ms is None else k.grace_ms
-            left = j.kill(remove=bool(k.remove), grace_ms=grace)
-            return {"survivors": [{"id": x.id, "detail": x.detail} for x in left]}
+            left = j.kill(remove=bool(k.remove), grace=_grace(k.grace_ms))
+            return {"survivors": _survivors(left)}
         if op == "handle_signal":
-            return {"sent": j.send_signal(R.decode(line, R.HandleSignal).name)}
+            name = _signal(R.decode(line, R.HandleSignal).name)
+            return {"sent": j.send_signal(name)}
         if op == "handle_remove":
             j.remove()
             return {}
@@ -224,23 +244,17 @@ class AsyncHandles:
     """The handle ops over the asyncio client."""
 
     def __init__(self) -> None:
-        self._open = _Open[AsyncJob]()
+        self._open = _Open[AsyncPipedJob | AsyncPtyJob]()
 
     async def run(self, op: str, line: bytes, sb: AsyncSandbox) -> Answer:
         jobs = sb.jobs.scope(R.decode(line, R.Scoped).scope)
         if op == "handle_start":
             s = R.decode(line, R.HandleStart)
-            args, label, hold, pty = s.args or [], s.label or "", bool(s.hold), _pty(s.pty)
-            if pty is None:
-                new = await jobs.start(
-                    s.command, args, id=s.job, cwd=s.cwd, label=label, env=s.env, hold=hold,
-                    idempotency_key=s.idempotency_key, stdin=bool(s.stdin),
-                )  # fmt: skip
-            else:
-                new = await jobs.start(
-                    s.command, args, id=s.job, cwd=s.cwd, label=label, env=s.env, hold=hold,
-                    idempotency_key=s.idempotency_key, pty=pty,
-                )  # fmt: skip
+            argv, hold, pty = [s.command, *(s.args or [])], bool(s.hold), _pty(s.pty)
+            new = await jobs.start(
+                argv, id=s.job, cwd=s.cwd, label=s.label, env=s.env, hold=hold,
+                idempotency_key=s.idempotency_key, stdin=True if s.stdin else None, pty=pty,
+            )  # fmt: skip
             return _started(self._open.keep(s.h, new), pty)
         if op in ("handle_get", "handle_resume"):
             if op == "handle_get":
@@ -253,11 +267,11 @@ class AsyncHandles:
         if op == "handles_list":
             return {"jobs": [info(i) for i in await jobs.list()]}
         if op == "handles_remove_ended":
-            return {"removed": await jobs.remove_ended()}
+            return {"removed": list(await jobs.remove_ended())}
         if op == "handles_wipe":
             grace = R.decode(line, R.Wipe).grace_ms
-            survivors = await jobs.wipe(grace_ms=KILL_GRACE_MS if grace is None else grace)
-            return {"survivors": [x.detail for x in survivors]}
+            left = await jobs.wipe(grace=_grace(grace))
+            return {"survivors": [x["detail"] for x in _survivors(left)]}
         j = self._open.named(line)
         if op == "handle_output":
             o = R.decode(line, R.HandleOutput)
@@ -277,16 +291,16 @@ class AsyncHandles:
         if op == "handle_wait":
             w = R.decode(line, R.HandleWait)
             timeout = None if w.timeout_ms is None else w.timeout_ms / 1000
-            return end(await j.wait(timeout, remove=bool(w.remove)))
+            return end(await j.wait(timeout=timeout, remove=bool(w.remove)))
         if op == "handle_info":
             return info(await j.info())
         if op == "handle_kill":
             k = R.decode(line, R.HandleKill)
-            grace = KILL_GRACE_MS if k.grace_ms is None else k.grace_ms
-            left = await j.kill(remove=bool(k.remove), grace_ms=grace)
-            return {"survivors": [{"id": x.id, "detail": x.detail} for x in left]}
+            left = await j.kill(remove=bool(k.remove), grace=_grace(k.grace_ms))
+            return {"survivors": _survivors(left)}
         if op == "handle_signal":
-            return {"sent": await j.send_signal(R.decode(line, R.HandleSignal).name)}
+            name = _signal(R.decode(line, R.HandleSignal).name)
+            return {"sent": await j.send_signal(name)}
         if op == "handle_remove":
             await j.remove()
             return {}

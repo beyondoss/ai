@@ -11,7 +11,7 @@ import pytest
 
 from beyond_execd import _api
 from beyond_execd._sync.transport import Transport
-from typecheck.readme import PENDING, PREAMBLE, blocks
+from typecheck.readme import PREAMBLE, blocks
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 
@@ -28,16 +28,7 @@ def web_job(execd_url: str) -> None:
 
 @pytest.mark.parametrize(
     "code",
-    [
-        pytest.param(
-            code,
-            id=heading,
-            marks=pytest.mark.xfail(strict=True, reason="not written yet")
-            if heading in PENDING
-            else (),
-        )
-        for heading, code in blocks()
-    ],
+    [pytest.param(code, id=heading) for heading, code in blocks()],
 )
 def test_a_readme_block_runs(code: str, execd_url: str, web_job: None, tmp_path: Path) -> None:
     (tmp_path / "project").mkdir()

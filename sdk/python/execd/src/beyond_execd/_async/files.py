@@ -4,7 +4,7 @@ has no route for and is a command."""
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime
 from typing import Final, Literal, Never
@@ -28,6 +28,7 @@ from ..errors import (
     TooLargeError,
 )
 from ..models import DirEntry, FileStat, Listing, SearchMatch, SearchResult
+from .reading import AsyncReading
 from .transport import LARGE, AsyncStream, AsyncTransport
 
 #: The most ``read`` and ``read_bytes`` hold, unless the caller says otherwise.
@@ -135,10 +136,10 @@ async def _chunks(stream: AsyncStream[Never] | None, length: int | None) -> Asyn
 @compat.contextmanager
 async def _opened(
     transport: AsyncTransport, path: str, offset: int, length: int | None
-) -> AsyncGenerator[AsyncIterator[bytes]]:
+) -> AsyncGenerator[AsyncReading[bytes]]:
     stream = await _open_read(transport, path, offset, length)
     try:
-        chunks = _chunks(stream, length)
+        chunks = AsyncReading(_chunks(stream, length))
         try:
             yield chunks
         finally:
@@ -208,7 +209,7 @@ class AsyncFiles:
 
     def open(
         self, path: str, *, offset: int = 0, length: int | None = None
-    ) -> compat.AbstractAsyncContextManager[AsyncIterator[bytes]]:
+    ) -> compat.AbstractAsyncContextManager[AsyncReading[bytes]]:
         """``read_bytes`` in chunks as they arrive: nothing holds the file. A file that is cut
         short on the way is a ``TransportError``."""
         return _opened(self._transport, path, offset, length)

@@ -423,6 +423,19 @@ class StdinTimeoutError(ExecdError, TimeoutError):
         self.written = written
 
 
+class JobFailedError(ExecdError):
+    """``check``: the job did not exit 0."""
+
+    default_code = "job_failed"
+
+    def __init__(self, *, job_id: str, end: JobEnd, output: bytes = b"") -> None:
+        super().__init__(f"job {job_id} {_end_text(end)}")
+        self.id = job_id
+        self.end = end
+        #: With ``collect``: what was read.
+        self.output = output
+
+
 def _end_text(end: JobEnd) -> str:
     from .models import JobExited, JobKilled
 
