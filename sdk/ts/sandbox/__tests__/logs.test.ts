@@ -213,6 +213,13 @@ describe("logs without follow", () => {
     expect(offsets(await all(rest))).toEqual(range(5, 8));
   });
 
+  it("an empty list of jobs is refused, never read as every job", async () => {
+    const s = await server(lines(0, 1));
+    const e = await failure(all(s.sandbox.logs({ job: [] })));
+    expect(e).toBeInstanceOf(InvalidRequestError);
+    expect(s.seen).toEqual([]);
+  });
+
   it("a cursor of another query is raised, never started over", async () => {
     const s = await server(lines(0, 4));
     const e = await failure(
