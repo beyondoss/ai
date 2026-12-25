@@ -43,6 +43,8 @@ pub struct K {
     /// How many bytes of the terminal's input stream landed. It lives here, not in execd, so a write
     /// retried across a restart of execd is still applied once.
     pub written: u64,
+    /// The highest stdin fence execd named. Kept here as `written` is, so a restart of execd does not forget it.
+    pub fence: Option<u64>,
     pub size: Size,
     /// The spool could not be written: the output is no longer kept, so the terminal ends (Q6).
     pub failed: bool,
@@ -60,6 +62,8 @@ pub enum KEv {
     MasterEio,
     /// execd asks for `len` bytes of input at stream position `at`.
     Write { at: u64, len: u64 },
+    /// execd names a stdin fence; the writes after it are that writer's.
+    Fence { fence: u64 },
     /// `n` bytes of an applied write reached the master.
     Landed { n: u64 },
     /// execd asks for a size.
@@ -131,10 +135,11 @@ pub fn start(size: Size) -> (k: K)
     ensures
         inv(k),
         k.written == 0,
+        k.fence is None,
         k.size == size,
         !k.conn,
 {
-    K { shell: Shell::Running, eio: false, drained: false, status_written: false, exit_sent: false, conn: false, seen: false, orphan: false, written: 0, size, failed: false }
+    K { shell: Shell::Running, eio: false, drained: false, status_written: false, exit_sent: false, conn: false, seen: false, orphan: false, written: 0, fence: None, size, failed: false }
 }
 
 /// K1, K2, T5: what one event does to a keeper.
@@ -167,6 +172,10 @@ pub fn step(k: &mut K, ev: KEv) -> (act: KAct)
         ev is Write && ev->Write_at as int + ev->Write_len as int <= old(k).written as int ==> act.apply is None,
         // A write on a master that read EIO is never applied.
         old(k).eio ==> act.apply is None,
+        // F5: the fence only goes up, only as execd names it; no connection made or lost changes it.
+        crate::door::fence_le(old(k).fence, final(k).fence),
+        ev is Fence ==> crate::door::fence_le(Some(ev->Fence_fence), final(k).fence),
+        !(ev is Fence) ==> final(k).fence == old(k).fence,
         // The size.
         ev is Resize && crate::in_bounds(ev->Resize_size) ==> (final(k).size == ev->Resize_size
             && act.set_size == Some(ev->Resize_size)),
@@ -227,6 +236,14 @@ pub fn step(k: &mut K, ev: KEv) -> (act: KAct)
                 apply = Some((skip, take));
             }
         },
+        KEv::Fence { fence } => {
+            if match k.fence {
+                None => true,
+                Some(f) => f < fence,
+            } {
+                k.fence = Some(fence);
+            }
+        },
         KEv::Landed { n } => {
             k.written = advance(k.written, n);
         },
@@ -248,6 +265,9 @@ pub fn step(k: &mut K, ev: KEv) -> (act: KAct)
             send_ready = true;
             if cfg!(feature = "mut_keeper_reconnect_resets_written") {
                 k.written = 0;
+            }
+            if cfg!(feature = "mut_keeper_reconnect_resets_fence") {
+                k.fence = None;
             }
         },
         KEv::ConnLost => {

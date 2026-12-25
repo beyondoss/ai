@@ -53,7 +53,9 @@
 
 use vstd::prelude::*;
 
+pub mod door;
 pub mod fence;
+pub use door::{fence_admit, fence_holds};
 pub mod keeper;
 pub mod logs;
 pub mod persist;

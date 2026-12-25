@@ -172,6 +172,9 @@ pub(super) fn api(r: Refused) -> ApiError {
     if let Some(written) = r.written() {
         e = e.with("written", json!(written));
     }
+    if let Some(fence) = r.fence() {
+        e = e.with("fence", json!(fence));
+    }
     if let Some(at) = r.at() {
         e = e.with("at", json!(at));
     }
@@ -409,10 +412,11 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
 // POST /v1/jobs/{id}/stdin
 
 async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
-    let t = target(call, &["at", "eof", "timeout_ms", "mark"])?;
+    let t = target(call, &["at", "eof", "timeout_ms", "mark", "fence"])?;
     let at = t.number("at")?.unwrap_or(0);
     let eof = t.flag("eof")?.unwrap_or(false);
     let timeout = t.number("timeout_ms")?;
+    let fence = t.number("fence")?;
     let data = read_body(call).await?;
     if data.len() > WRITE_MAX {
         return Err(ApiError::new(413, "too_large", "write too large"));
@@ -423,6 +427,9 @@ async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
     });
     if let Some(m) = t.query.get("mark") {
         job["mark"] = json!(m);
+    }
+    if let Some(f) = fence {
+        job["fence"] = json!(f);
     }
     let req = Request {
         timeout_ms: timeout,

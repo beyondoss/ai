@@ -117,7 +117,7 @@ export interface paths {
         put?: never;
         /**
          * Write to a job's stdin
-         * @description The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`.
+         * @description The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`. A writer may name a `fence`: the highest one named has the stream. A lower one, and after that a write with none, is `409 stale_writer`; one that was waiting ends the same way, its `written` saying how far the stream got. To take a stream over, send an empty write with a higher fence: its `200` comes once the earlier writers are over, so its `written` is exact and only the new fence moves it. On a terminal the keeper still types what it was already handed: a refused write's `written` may rise after it, the new writer's answer counts all of it, and while the program has not taken it that answer is `503 terminal_stalled` (ask again). The fence lasts as long as the stdin does: a terminal keeps it over a restart once a write with it was answered `200`; a pipe's stdin does not survive a restart.
          */
         post: operations["writeJobStdin"];
         delete?: never;
@@ -443,8 +443,10 @@ export interface components {
                 code: string;
                 /** @description For humans. Never quotes a value from the request. */
                 message: string;
-                /** @description `gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`: bytes of stdin accepted so far. */
+                /** @description `gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`, `stale_writer`: bytes of stdin accepted so far. */
                 written?: number;
+                /** @description Beside `written`: the stdin's fence, once a write named one. */
+                fence?: number;
                 /** @description `survivors`: the processes that outlived the stop. */
                 survivors?: components["schemas"]["Survivor"][];
                 /** @description `PUT /v1/files/archive`, a failed apply: the paths already written, in the order they were applied. */
@@ -744,6 +746,8 @@ export interface components {
             written: number;
             /** @description True once stdin is closed. */
             closed?: boolean;
+            /** @description The stdin's fence, once a write named one. */
+            fence?: number;
         };
         Stat: {
             /** @description The request's `path`, as written. */
@@ -1778,6 +1782,8 @@ export interface operations {
                 timeout_ms?: number;
                 /** @description The incarnation (`mark`) the caller means; another incarnation under the same id is left alone. */
                 mark?: components["parameters"]["mark"];
+                /** @description The writer's fence. Take one higher than any answer has shown to take the stream over. */
+                fence?: number;
             };
             header?: never;
             path: {
@@ -1828,7 +1834,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`. */
+            /** @description The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`, `stale_writer`. */
             409: {
                 headers: {
                     [name: string]: unknown;

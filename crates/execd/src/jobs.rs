@@ -1694,6 +1694,8 @@ struct JobReq {
     /// the job's stdin after them.
     at: u64,
     eof: bool,
+    /// `write`: the writer's stdin fence.
+    fence: Option<u64>,
     /// `start`: a terminal of this size (`{cols, rows}`), the job's stdin, stdout and stderr in one.
     pty: Option<Value>,
     /// `resize`: the terminal's new size.
@@ -1731,6 +1733,10 @@ pub(crate) struct JobStdin {
     /// writes that are in position apply in the order they asked.
     pipe: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     written: watch::Sender<u64>,
+    /// The highest fence a write has named (`kernel::fence_admit`); a change wakes every waiting write.
+    fence: watch::Sender<Option<u64>>,
+    /// The highest fence a terminal's keeper has said it has, with no earlier writer's input left.
+    fenced: watch::Sender<Option<u64>>,
     /// Cancelled when the job ends or is removed: pending writes stop, the pipe is dropped.
     dead: CancellationToken,
     waiters: AtomicUsize,
@@ -1744,21 +1750,62 @@ impl JobStdin {
         Arc::new(Self {
             pipe: tokio::sync::Mutex::new(Some(pipe)),
             written: watch::Sender::new(0),
+            fence: watch::Sender::new(None),
+            fenced: watch::Sender::new(None),
             dead: CancellationToken::new(),
             waiters: AtomicUsize::new(0),
             term: None,
         })
     }
 
-    /// A terminal's input, which its keeper has applied `written` bytes of.
-    fn terminal(link: Arc<term::Link>, written: u64) -> Arc<Self> {
+    /// A terminal's input, which its keeper has applied `written` bytes of, under `fence`.
+    fn terminal(link: Arc<term::Link>, written: u64, fence: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             pipe: tokio::sync::Mutex::new(None),
             written: watch::Sender::new(written),
+            fence: watch::Sender::new(fence),
+            fenced: watch::Sender::new(None),
             dead: CancellationToken::new(),
             waiters: AtomicUsize::new(0),
             term: Some(link),
         })
+    }
+
+    /// Whether a write naming `asked` may start; if so it is now the highest.
+    fn admit(&self, asked: Option<u64>) -> bool {
+        let mut admitted = false;
+        self.fence.send_if_modified(|current| {
+            admitted = kernel::fence_admit(*current, asked);
+            let raised = admitted && *current != asked;
+            if raised {
+                *current = asked;
+            }
+            raised
+        });
+        admitted
+    }
+
+    /// Whether the write that named `mine` still has the stream.
+    fn holds(&self, mine: Option<u64>) -> bool {
+        kernel::fence_holds(*self.fence.borrow(), mine)
+    }
+
+    /// Where the stream is, and whose it is.
+    fn position(&self) -> (u64, Option<u64>) {
+        (*self.written.borrow(), *self.fence.borrow())
+    }
+
+    /// The `200` of a write.
+    fn answer(&self, closed: bool) -> Resp {
+        let (written, fence) = self.position();
+        let mut b = json!({ "written": written });
+        if closed {
+            b["closed"] = json!(true);
+        }
+        if let Some(fence) = fence {
+            b["fence"] = json!(fence);
+        }
+        http::json_response(200, &b)
     }
 
     /// The job is over: no write lands again and the fd is released once any write in flight
@@ -1796,11 +1843,11 @@ async fn term_reader(
             match frames.next() {
                 Ok(Some((tag, p))) => match term::parse_said(tag, &p) {
                     Some(term::Said::Written(n)) | Some(term::Said::Ready { written: n, .. }) => {
-                        stdin.written.send_modify(|w| {
-                            if n > *w {
-                                *w = n;
-                            }
-                        });
+                        stdin.written.send_modify(|w| *w = n.max(*w));
+                    }
+                    Some(term::Said::Fenced { fence, written }) => {
+                        stdin.written.send_modify(|w| *w = written.max(*w));
+                        stdin.fenced.send_modify(|f| *f = Some(fence).max(*f));
                     }
                     Some(term::Said::Exit { code, signal }) => {
                         if let Some(tx) = exit.take() {
@@ -1849,6 +1896,15 @@ impl Drop for Waiter<'_> {
     }
 }
 
+/// Completes once a fence other than `mine` has the stream.
+async fn superseded(fence: &mut watch::Receiver<Option<u64>>, mine: Option<u64>) {
+    while kernel::fence_holds(*fence.borrow_and_update(), mine) {
+        if fence.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// `write`: apply `data` at position `at` of the job's stdin. See the spec's "Job stdin".
 async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>) -> Resp {
     use tokio::io::AsyncWriteExt as _;
@@ -1870,26 +1926,25 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             return Refused::NoEnd.resp();
         }
         Gate::HungUp => {
-            let written = stdin.as_ref().map_or(0, |s| *s.written.borrow());
-            return hung_up(written);
+            let (written, fence) = stdin.as_ref().map_or((0, None), |s| s.position());
+            return hung_up((written, fence));
         }
         Gate::Go => {}
     }
     let Some(stdin) = stdin else {
         return Refused::NoStdin.resp();
     };
+    // Before the waiter is counted: a higher fence ends the older writes, whose places it may need.
+    let mine = job.fence;
+    if !stdin.admit(mine) {
+        return stale(stdin.position());
+    }
+    let mut fence = stdin.fence.subscribe();
     if !kernel::admit_waiter(stdin.waiters.fetch_add(1, Ordering::Relaxed)) {
         stdin.waiters.fetch_sub(1, Ordering::Relaxed);
         return Refused::TooManyWrites.resp();
     }
     let _waiting = Waiter(&stdin.waiters);
-    let state = |closed: bool| {
-        let mut b = json!({ "written": *stdin.written.borrow() });
-        if closed {
-            b["closed"] = json!(true);
-        }
-        b
-    };
     let len = data.len() as u64;
     let deadline = req
         .timeout_ms
@@ -1905,29 +1960,36 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
         true,
         stdin.dead.is_cancelled(),
     ) == kernel::Plan::Wait
+        && stdin.holds(mine)
     {
         tokio::select! {
             _ = rx.changed() => {}
+            () = superseded(&mut fence, mine) => {}
             () = stdin.dead.cancelled() => break,
             () = tokio::time::sleep_until(gap_by) => {
-                return Refused::Gap { written: *stdin.written.borrow() }.resp();
+                let (written, fence) = stdin.position();
+                return Refused::Gap { written, fence }.resp();
             }
         }
     }
     let mut pipe = tokio::select! {
         p = stdin.pipe.lock() => p,
+        () = superseded(&mut fence, mine) => return stale(stdin.position()),
         () = stdin.dead.cancelled() => {
             if stdin.term.is_some() {
-                return hung_up(*stdin.written.borrow());
+                return hung_up(stdin.position());
             }
             // Over: bytes already applied are idempotent, anything else is refused.
             let plan = kernel::stdin_plan(*stdin.written.borrow(), job.at, len, job.eof, false, true);
             return match plan {
-                kernel::Plan::Done { .. } => http::json_response(200, &state(true)),
-                _ => closed(*stdin.written.borrow()),
+                kernel::Plan::Done { .. } => stdin.answer(true),
+                _ => closed(stdin.position()),
             };
         }
     };
+    if !stdin.holds(mine) {
+        return stale(stdin.position());
+    }
     if let Some(link) = stdin.term.clone() {
         return write_term(&stdin, &link, job, &data, deadline).await;
     }
@@ -1943,12 +2005,12 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let (skip, take, close) = match plan {
         // `Wait` cannot be asked here: the loop above left only with the bytes before `at`
         // applied or the job over.
-        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(*stdin.written.borrow()),
+        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(stdin.position()),
         kernel::Plan::Done { close } => {
             if close {
                 pipe.take();
             }
-            return http::json_response(200, &state(pipe.is_none()));
+            return stdin.answer(pipe.is_none());
         }
         kernel::Plan::Apply { skip, take, close } => {
             (usize::try_from(skip).unwrap_or(usize::MAX), take, close)
@@ -1958,12 +2020,17 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let mut landed = 0u64;
     while kernel::remaining(take, landed) > 0 {
         let Some(p) = pipe.as_mut() else { break };
+        // A higher fence's write waits for this pipe: nothing more of ours goes into it.
+        if !stdin.holds(mine) {
+            return stale(stdin.position());
+        }
         let step = async {
             tokio::select! {
                 r = fault::write_async(At::JobStdin, Who::Execd, &body[landed as usize..], |b| {
                     p.write(b)
                 }) => Some(r),
                 () = stdin.dead.cancelled() => None,
+                () = superseded(&mut fence, mine) => None,
                 () = async {
                     match deadline {
                         Some(d) => tokio::time::sleep_until(d).await,
@@ -1982,14 +2049,16 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             // The reader is gone (EPIPE) or the pipe broke: nothing more can land.
             Some(_) => {
                 pipe.take();
-                return closed(*stdin.written.borrow());
+                return closed(stdin.position());
             }
-            // Cancelled or out of time: a short write, exact `written`.
+            // Cancelled, superseded or out of time: a short write, exact `written`.
             None => {
                 return if stdin.dead.is_cancelled() {
-                    closed(*stdin.written.borrow())
+                    closed(stdin.position())
+                } else if !stdin.holds(mine) {
+                    stale(stdin.position())
                 } else {
-                    http::json_response(200, &state(false))
+                    stdin.answer(false)
                 };
             }
         }
@@ -1997,25 +2066,35 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     if kernel::closes(close, kernel::remaining(take, landed)) {
         pipe.take();
     }
-    http::json_response(200, &state(pipe.is_none()))
+    stdin.answer(pipe.is_none())
+}
+
+/// `409` for a write whose fence is not the stdin's.
+fn stale((written, fence): (u64, Option<u64>)) -> Resp {
+    Refused::StaleWriter { written, fence }.resp()
 }
 
 /// `409` for a terminal that hung up, with how much of the stream landed.
-fn hung_up(written: u64) -> Resp {
+fn hung_up((written, fence): (u64, Option<u64>)) -> Resp {
     Refused::HungUp {
         written: Some(written),
+        fence,
     }
     .resp()
 }
 
 /// `503` for a terminal whose keeper is not reading. The write or resize may still be applied when it reads
 /// again; a retry of a write at the same position lands once.
-fn stalled(written: Option<u64>) -> Resp {
+fn stalled(at: Option<(u64, Option<u64>)>) -> Resp {
     crate::log_error!(
         "a terminal's keeper is not reading: nothing from it for {} s",
         term::KEEPER_STALL.as_secs()
     );
-    Refused::Stalled { written }.resp()
+    Refused::Stalled {
+        written: at.map(|(written, _)| written),
+        fence: at.and_then(|(_, fence)| fence),
+    }
+    .resp()
 }
 
 /// A write to a terminal: the keeper applies it (and counts it, so a retry across a restart of
@@ -2031,6 +2110,35 @@ async fn write_term(
 ) -> Resp {
     let len = data.len() as u64;
     let written = || *stdin.written.borrow();
+    let mine = job.fence;
+    let mut fence = stdin.fence.subscribe();
+    // The keeper keeps the fence, and answers once it holds no earlier writer's input: from then `written`
+    // moves only by this writer's. Asked before the first byte, so no write lands under a fence it has not.
+    if let Some(named) = mine
+        && *stdin.fenced.borrow() < mine
+    {
+        let mut fenced = stdin.fenced.subscribe();
+        let mut rx = stdin.written.subscribe();
+        match link.send(term::fence_frame(named)).await {
+            term::Sent::Queued => {}
+            term::Sent::Gone => return hung_up(stdin.position()),
+            term::Sent::Stalled => return stalled(Some(stdin.position())),
+        }
+        let silent = tokio::time::Instant::now() + term::KEEPER_STALL;
+        let by = deadline.unwrap_or_else(|| tokio::time::Instant::now() + GAP_WAIT);
+        let mut heard = false;
+        while *fenced.borrow_and_update() < mine {
+            tokio::select! {
+                _ = fenced.changed() => {}
+                _ = rx.changed() => heard = true,
+                () = superseded(&mut fence, mine) => return stale(stdin.position()),
+                () = stdin.dead.cancelled() => return hung_up(stdin.position()),
+                () = tokio::time::sleep_until(silent), if !heard => return stalled(Some(stdin.position())),
+                // The program has not taken the earlier writer's bytes: `written` could still move.
+                () = tokio::time::sleep_until(by) => return stalled(Some(stdin.position())),
+            }
+        }
+    }
     let plan = kernel::stdin_plan(
         written(),
         job.at,
@@ -2040,17 +2148,15 @@ async fn write_term(
         stdin.dead.is_cancelled(),
     );
     match plan {
-        kernel::Plan::Done { .. } => {
-            return http::json_response(200, &json!({ "written": written() }));
-        }
-        kernel::Plan::Wait | kernel::Plan::Refuse => return hung_up(written()),
+        kernel::Plan::Done { .. } => return stdin.answer(false),
+        kernel::Plan::Wait | kernel::Plan::Refuse => return hung_up(stdin.position()),
         kernel::Plan::Apply { .. } => {}
     }
     let mut rx = stdin.written.subscribe();
     match link.send(term::write_frame(job.at, data)).await {
         term::Sent::Queued => {}
-        term::Sent::Gone => return hung_up(written()),
-        term::Sent::Stalled => return stalled(Some(written())),
+        term::Sent::Gone => return hung_up(stdin.position()),
+        term::Sent::Stalled => return stalled(Some(stdin.position())),
     }
     // The keeper answers every write frame at once, landed or not: silence is a keeper that is not reading,
     // which no wait for the bytes to land (the program's to decide) would tell apart.
@@ -2059,23 +2165,25 @@ async fn write_term(
     let target = job.at.saturating_add(len);
     loop {
         if *rx.borrow_and_update() >= target {
-            return http::json_response(200, &json!({ "written": written() }));
+            return stdin.answer(false);
         }
         tokio::select! {
             r = rx.changed() => {
                 if r.is_err() {
-                    return hung_up(written());
+                    return hung_up(stdin.position());
                 }
                 heard = true;
             }
+            // The keeper still types what it was handed; the higher writer's answer counts it.
+            () = superseded(&mut fence, mine) => return stale(stdin.position()),
             () = tokio::time::sleep_until(silent), if !heard => {
-                return stalled(Some(written()));
+                return stalled(Some(stdin.position()));
             }
             () = stdin.dead.cancelled() => {
                 return if written() >= target {
-                    http::json_response(200, &json!({ "written": written() }))
+                    stdin.answer(false)
                 } else {
-                    hung_up(written())
+                    hung_up(stdin.position())
                 };
             }
             () = async {
@@ -2083,15 +2191,13 @@ async fn write_term(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            } => {
-                return http::json_response(200, &json!({ "written": written() }));
-            }
+            } => return stdin.answer(false),
         }
     }
 }
 
-fn closed(written: u64) -> Resp {
-    Refused::StdinClosed { written }.resp()
+fn closed((written, fence): (u64, Option<u64>)) -> Resp {
+    Refused::StdinClosed { written, fence }.resp()
 }
 
 /// Answer a request carrying a `job` object.
@@ -2624,13 +2730,25 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     match answer {
         Resizable::NoTerminal => return Refused::NoTerminal.resp(),
         Resizable::Ended => return Refused::Ended.resp(),
-        Resizable::HungUp => return Refused::HungUp { written: None }.resp(),
+        Resizable::HungUp => {
+            return Refused::HungUp {
+                written: None,
+                fence: None,
+            }
+            .resp();
+        }
         Resizable::Yes => {}
     }
     if let (Act::Resize { size }, Some(link)) = (act, link) {
         match link.send(term::resize_frame(size)).await {
             term::Sent::Queued => {}
-            term::Sent::Gone => return Refused::HungUp { written: None }.resp(),
+            term::Sent::Gone => {
+                return Refused::HungUp {
+                    written: None,
+                    fence: None,
+                }
+                .resp();
+            }
             term::Sent::Stalled => return stalled(None),
         }
     }
@@ -3446,7 +3564,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     let mut lead = lead;
     let stdin = match &mut lead {
         Lead::Proc(p) => p.stdin.take().map(JobStdin::new),
-        Lead::Term(t) => Some(JobStdin::terminal(t.link.clone(), t.written)),
+        Lead::Term(t) => Some(JobStdin::terminal(t.link.clone(), t.written, None)),
         Lead::Kept(k) => k.stdin.take().map(JobStdin::new),
     };
     // The spawn answers for the row from here: no await separates it from the step below.
@@ -4466,9 +4584,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         let keeper =
             kernel::keeper_of(e.term.is_some(), met.as_ref().map(term::Met::reply), status);
         if let (Keeper::Answered { .. }, Some(t), Some(m)) = (keeper, &e.term, met)
-            && let Some((stream, term::Said::Ready { written, .. }, frames)) = m.ready
+            && let Some((stream, term::Said::Ready { written, fence, .. }, frames)) = m.ready
         {
-            conn = Some((stream, written, frames, t.keeper_pid));
+            conn = Some((stream, (written, fence), frames, t.keeper_pid));
         }
         let mut was = e.state();
         // A row saved as running with a status is an end announced before its output was synced
@@ -4775,7 +4893,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             match conn {
                 // An adopted terminal: its keeper still holds the master, the count of what landed
                 // is the keeper's, and its shell's status arrives as a frame.
-                Some((stream, written, frames, kpid)) if open => {
+                Some((stream, (written, fence), frames, kpid)) if open => {
                     let adopted = stream
                         .set_nonblocking(true)
                         .and_then(|()| tokio::net::UnixStream::from_std(stream));
@@ -4783,7 +4901,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                         Ok(stream) => {
                             let (rd, wr) = stream.into_split();
                             let link = Arc::new(term::Link::new(kpid, wr, term::pts_ids(pgid)));
-                            let stdin = JobStdin::terminal(link, written);
+                            let stdin = JobStdin::terminal(link, written, fence);
                             locked(&cell).stdin = Some(stdin.clone());
                             let kpg = proc::adopt_group(kpid);
                             ctx.groups.insert(kpg, Kind::Job);

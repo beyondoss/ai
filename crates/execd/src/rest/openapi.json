@@ -950,7 +950,7 @@
           "jobs"
         ],
         "summary": "Write to a job's stdin",
-        "description": "The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`.",
+        "description": "The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`. A writer may name a `fence`: the highest one named has the stream. A lower one, and after that a write with none, is `409 stale_writer`; one that was waiting ends the same way, its `written` saying how far the stream got. To take a stream over, send an empty write with a higher fence: its `200` comes once the earlier writers are over, so its `written` is exact and only the new fence moves it. On a terminal the keeper still types what it was already handed: a refused write's `written` may rise after it, the new writer's answer counts all of it, and while the program has not taken it that answer is `503 terminal_stalled` (ask again). The fence lasts as long as the stdin does: a terminal keeps it over a restart once a write with it was answered `200`; a pipe's stdin does not survive a restart.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -988,6 +988,16 @@
           },
           {
             "$ref": "#/components/parameters/mark"
+          },
+          {
+            "name": "fence",
+            "in": "query",
+            "required": false,
+            "description": "The writer's fence. Take one higher than any answer has shown to take the stream over.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "requestBody": {
@@ -1054,7 +1064,7 @@
             ]
           },
           "409": {
-            "description": "The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`.",
+            "description": "The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`, `mark_mismatch`, `stale_writer`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1067,7 +1077,8 @@
               "stdin_closed",
               "gap",
               "terminal_hung_up",
-              "mark_mismatch"
+              "mark_mismatch",
+              "stale_writer"
             ]
           },
           "413": {
@@ -3931,7 +3942,11 @@
               },
               "written": {
                 "type": "integer",
-                "description": "`gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`: bytes of stdin accepted so far."
+                "description": "`gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`, `stale_writer`: bytes of stdin accepted so far."
+              },
+              "fence": {
+                "type": "integer",
+                "description": "Beside `written`: the stdin's fence, once a write named one."
               },
               "survivors": {
                 "type": "array",
@@ -4704,6 +4719,10 @@
           "closed": {
             "type": "boolean",
             "description": "True once stdin is closed."
+          },
+          "fence": {
+            "type": "integer",
+            "description": "The stdin's fence, once a write named one."
           }
         },
         "required": [

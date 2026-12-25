@@ -305,6 +305,17 @@ HTTP/1.1 409 Conflict
 
 One write is at most 128 KiB.
 
+### Take a stream over
+
+A client that lost track of its write (a cut connection, a timeout) cannot tell whether it is still on its way. Name
+a `fence`, higher than any answer has shown, on an empty write: once it answers `200`, no earlier write can land, and
+`written` is where to go on from. Send the same `fence` with every write after it.
+
+```sh
+c -X POST "$H/v1/jobs/cat1/stdin?fence=1"      # {"fence":1,"written":5}
+c -X POST "$H/v1/jobs/cat1/stdin?at=5&fence=1" --data-binary ' world'
+```
+
 ## Resize a terminal
 
 Start with `pty`. The job then has a terminal, so output arrives as a terminal writes it (`\r\n`):
@@ -885,6 +896,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 409    | `job_ended`                        | signal or resize on an ended job                                                                                                 | read its output instead                                         |
 | 409    | `no_stdin`                         | the job was not started with `stdin_open`                                                                                        | start it with `stdin_open`                                      |
 | 409    | `stdin_closed`                     | stdin was closed (carries `written`)                                                                                             | nothing more can be sent                                        |
+| 409    | `stale_writer`                     | a write with a higher `fence` has the stdin (carries `written`, `fence`)                                                         | stop, or take over with a higher one                            |
 | 409    | `gap`                              | `at` is past the bytes written (carries `written`)                                                                               | resend from `written`                                           |
 | 409    | `no_terminal`                      | resize on a job with no terminal                                                                                                 | start it with `pty`                                             |
 | 409    | `terminal_hung_up`                 | the terminal closed (carries `written`)                                                                                          | read the output; the job is ending                              |

@@ -383,6 +383,21 @@ mut_spool_failure_silent = ["beyond-execd-jobs/mut_spool_failure_silent"] # Q6
 mut_spool_failure_keeps_code = [
   "beyond-execd-jobs/mut_spool_failure_keeps_code",
 ] # Q6
+mut_stdin_fence_lower_admitted = [
+  "beyond-execd-jobs/mut_stdin_fence_lower_admitted",
+]
+mut_stdin_fence_unfenced_admitted = [
+  "beyond-execd-jobs/mut_stdin_fence_unfenced_admitted",
+]
+mut_stdin_fence_newest_refused = [
+  "beyond-execd-jobs/mut_stdin_fence_newest_refused",
+]
+mut_stdin_fence_waiter_stays = [
+  "beyond-execd-jobs/mut_stdin_fence_waiter_stays",
+]
+mut_keeper_reconnect_resets_fence = [
+  "beyond-execd-jobs/mut_keeper_reconnect_resets_fence",
+]
 mut_stdin_closes_early = [
   "beyond-execd-jobs/mut_stdin_closes_early",
 ] # EOF closes the stdin before every byte of the write landed (W4)

@@ -52,21 +52,30 @@ pub(crate) enum Refused {
     /// The write starts past the bytes written so far, and the bytes before it did not arrive in time.
     Gap {
         written: u64,
+        fence: Option<u64>,
     },
     /// The job's stdin is closed (`written` is where it stopped).
     StdinClosed {
         written: u64,
+        fence: Option<u64>,
+    },
+    /// The write's fence is below the stdin's: another writer has it now.
+    StaleWriter {
+        written: u64,
+        fence: Option<u64>,
     },
     NoStdin,
     /// The terminal hung up; a write says how much of the stream landed, a resize has nothing to say.
     HungUp {
         written: Option<u64>,
+        fence: Option<u64>,
     },
     NoTerminal,
     Ended,
     /// The terminal's keeper is not reading; a write says how much of the stream landed.
     Stalled {
         written: Option<u64>,
+        fence: Option<u64>,
     },
     /// The job's row exists but its process is not spawned yet (a start in flight): nothing to signal.
     Starting,
@@ -107,6 +116,7 @@ impl Refused {
             | Self::Exists
             | Self::Gap { .. }
             | Self::StdinClosed { .. }
+            | Self::StaleWriter { .. }
             | Self::NoStdin
             | Self::HungUp { .. }
             | Self::NoTerminal
@@ -142,6 +152,7 @@ impl Refused {
             Self::Exists => "job_exists",
             Self::Gap { .. } => "gap",
             Self::StdinClosed { .. } => "stdin_closed",
+            Self::StaleWriter { .. } => "stale_writer",
             Self::NoStdin => "no_stdin",
             Self::HungUp { .. } => "terminal_hung_up",
             Self::NoTerminal => "no_terminal",
@@ -186,6 +197,7 @@ impl Refused {
             Self::Exists => "the job exists".into(),
             Self::Gap { .. } => "gap".into(),
             Self::StdinClosed { .. } => "stdin is closed".into(),
+            Self::StaleWriter { .. } => "a writer with a higher fence has the job's stdin".into(),
             Self::NoStdin => "the job has no stdin".into(),
             Self::HungUp { .. } => "the terminal hung up".into(),
             Self::NoTerminal => "the job has no terminal".into(),
@@ -229,8 +241,22 @@ impl Refused {
     /// How much of the stream landed, for the refusals that say so.
     pub(crate) fn written(&self) -> Option<u64> {
         match self {
-            Self::Gap { written } | Self::StdinClosed { written } => Some(*written),
-            Self::HungUp { written } | Self::Stalled { written } => *written,
+            Self::Gap { written, .. }
+            | Self::StdinClosed { written, .. }
+            | Self::StaleWriter { written, .. } => Some(*written),
+            Self::HungUp { written, .. } | Self::Stalled { written, .. } => *written,
+            _ => None,
+        }
+    }
+
+    /// The stdin's fence, for the refusals that say `written`, once one was named.
+    pub(crate) fn fence(&self) -> Option<u64> {
+        match self {
+            Self::Gap { fence, .. }
+            | Self::StdinClosed { fence, .. }
+            | Self::StaleWriter { fence, .. }
+            | Self::HungUp { fence, .. }
+            | Self::Stalled { fence, .. } => *fence,
             _ => None,
         }
     }
@@ -245,17 +271,29 @@ impl Refused {
 
     /// The RPC's body.
     fn body(&self) -> Value {
+        let mut body = self.members();
+        if let Some(fence) = self.fence() {
+            body["fence"] = json!(fence);
+        }
+        body
+    }
+
+    fn members(&self) -> Value {
         let error = self.sentence();
         match self {
-            Self::Gap { written } => json!({ "written": written, "error": error }),
-            Self::StdinClosed { written } => {
+            Self::Gap { written, .. } | Self::StaleWriter { written, .. } => {
+                json!({ "written": written, "error": error })
+            }
+            Self::StdinClosed { written, .. } => {
                 json!({ "written": written, "closed": true, "error": error })
             }
             Self::HungUp {
                 written: Some(written),
+                ..
             }
             | Self::Stalled {
                 written: Some(written),
+                ..
             } => {
                 json!({ "error": error, "written": written })
             }
@@ -375,28 +413,43 @@ mod tests {
             ),
             (Refused::Exists, 409, r#"{"error":"the job exists"}"#),
             (
-                Refused::Gap { written: 3 },
+                Refused::Gap {
+                    written: 3,
+                    fence: None,
+                },
                 409,
                 r#"{"error":"gap","written":3}"#,
             ),
             (
-                Refused::StdinClosed { written: 3 },
+                Refused::StdinClosed {
+                    written: 3,
+                    fence: None,
+                },
                 409,
                 r#"{"closed":true,"error":"stdin is closed","written":3}"#,
             ),
             (
-                Refused::Stalled { written: Some(3) },
+                Refused::Stalled {
+                    written: Some(3),
+                    fence: None,
+                },
                 503,
                 r#"{"error":"the terminal's keeper is not reading","written":3}"#,
             ),
             (Refused::NoStdin, 409, r#"{"error":"the job has no stdin"}"#),
             (
-                Refused::HungUp { written: Some(3) },
+                Refused::HungUp {
+                    written: Some(3),
+                    fence: None,
+                },
                 409,
                 r#"{"error":"the terminal hung up","written":3}"#,
             ),
             (
-                Refused::HungUp { written: None },
+                Refused::HungUp {
+                    written: None,
+                    fence: None,
+                },
                 409,
                 r#"{"error":"the terminal hung up"}"#,
             ),
