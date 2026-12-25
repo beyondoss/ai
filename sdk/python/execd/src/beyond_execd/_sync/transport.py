@@ -269,6 +269,9 @@ class Stream(Generic[F]):
                         f"{self._transport.label}: the stream ended in the middle of a line"
                     )
                 return None
+            # A read that is one whole line, which a chatty job's mostly are.
+            if not self._pieces and chunk.find(b"\n") == len(chunk) - 1 >= 0:
+                return chunk[:-1]
             if b"\n" in chunk:
                 lines = chunk.split(b"\n")
                 if self._pieces:

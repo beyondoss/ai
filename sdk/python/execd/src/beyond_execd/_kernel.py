@@ -35,6 +35,11 @@ ABI_VERSION = 9
 #: Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 96
+#: A ``Deliver`` action, the one every frame of output gets.
+_DELIVER = struct.Struct("<QQQ")
+#: Answer buffers between calls. One is popped for each call, so no two calls share one, on other
+#: threads or in a signal handler.
+_spare: list[ctypes.Array[ctypes.c_char]] = []
 
 #: The one vocabulary of typed failures: the kernel's ``Fault``, in its declared order.
 FAULTS = (
@@ -384,14 +389,16 @@ class _Rd:
 
 def _action(r: _Rd) -> Action:
     tag = r.u8()
+    if tag == 3:
+        dropped, length, at = _DELIVER.unpack_from(r.a, r.o)
+        r.o += _DELIVER.size
+        return Deliver(dropped, length, at)
     if tag == 0:
         return Start(r.take("<Q"), r.take("<Q"))
     if tag == 1:
         return OpenAttach(r.take("<Q"), r.mark(), r.take("<Q"))
     if tag == 2:
         return CloseStream()
-    if tag == 3:
-        return Deliver(r.take("<Q"), r.take("<Q"), r.take("<Q"))
     if tag == 4:
         return DeliverExit(r.take("<i"), r.take("<i"), r.take("<Q"), bool(r.u8()))
     if tag == 5:
@@ -457,11 +464,16 @@ class Kernel:
             raise ProtocolError(
                 f"kernel: an input of {len(data)} bytes is past the {_BUF} it takes"
             )
-        out = ctypes.create_string_buffer(_BUF)
+        try:
+            out = _spare.pop()
+        except IndexError:
+            out = ctypes.create_string_buffer(_BUF)
         n = getattr(self._lib, name)(data, len(data), out, _BUF)
         if n < 0:
             raise ProtocolError(f"kernel: refused its input ({n})")
-        return out.raw[:n]
+        said = ctypes.string_at(out, n)
+        _spare.append(out)
+        return said
 
     def state_for_start(self, key: int, p: Policy) -> bytes:
         return self._call(
