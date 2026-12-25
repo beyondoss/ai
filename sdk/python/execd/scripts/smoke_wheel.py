@@ -8,6 +8,7 @@ on this platform, and the handle reattaches by the kernel's decision.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import platform
 import sys
@@ -80,6 +81,11 @@ class Endpoint(BaseHTTPRequestHandler):
             self.close_connection = True
         else:
             self.wfile.write(b"0\r\n\r\n")
+
+    def handle(self) -> None:
+        # The client drops the connection it was cut on: a reset is no error here.
+        with contextlib.suppress(ConnectionResetError):
+            super().handle()
 
     def log_message(self, format: str, *args: object) -> None:
         pass
