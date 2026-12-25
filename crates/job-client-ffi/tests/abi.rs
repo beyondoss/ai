@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use job_client_ffi::{
-    jc_abi_version, jc_authority, jc_decode_cursor, jc_state_for_cursor, jc_step,
+    jc_abi_version, jc_authority, jc_decode_cursor, jc_state_for_cursor, jc_step, jc_write_state,
+    jc_write_step,
 };
 
 #[test]
@@ -32,6 +33,24 @@ fn a_long_cursor_within_the_bound_is_a_bad_cursor_not_a_crash() {
 #[test]
 fn the_abi_version_is_the_one_the_codecs_speak() {
     assert_eq!(jc_abi_version(), 10);
+}
+
+#[test]
+fn a_state_with_no_fence_is_read_back_whole() {
+    // `[at = Some(0), len = 1, take = false, fence = None]`, then `[state, now, draw, Go]`.
+    let mut input = vec![1u8];
+    input.extend_from_slice(&0u64.to_le_bytes());
+    input.extend_from_slice(&1u64.to_le_bytes());
+    input.extend_from_slice(&[0, 0]);
+    let mut state = [0u8; 64];
+    let n = jc_write_state(input.as_ptr(), input.len(), state.as_mut_ptr(), state.len());
+    let mut input = state[..usize::try_from(n).unwrap()].to_vec();
+    input.extend_from_slice(&[0; 13]);
+    let mut out = [0u8; 128];
+    let n = jc_write_step(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len());
+    // The next state, one action, and it is a send.
+    assert!(n > 0, "refused: {n}");
+    assert_eq!(out[40..42], [1, 0]);
 }
 
 #[test]

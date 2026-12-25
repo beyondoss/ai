@@ -1223,7 +1223,7 @@
     },
     {
       "id": "job-handle.stdin-appends-at-the-handle-position",
-      "description": "stdin.write appends at the handle's position, so a second handle for the same job asks first and continues after it; an explicit position writes there; end closes stdin and the job sees EOF; a write after that is refused.",
+      "description": "stdin.write appends at the handle's position, so a second handle for the same job asks first and continues after it; that handle then has the stream, and an explicit position writes there; end closes stdin and the job sees EOF; a write after that is refused.",
       "requires": {
         "features": [
           "job_stdin"
@@ -1298,7 +1298,7 @@
           "id": "write-at",
           "op": "handle_stdin_write",
           "scope": "${SCOPE}",
-          "h": "a",
+          "h": "b",
           "at": 11,
           "data_b64": "IQ==",
           "expect": {
@@ -1337,7 +1337,7 @@
           "id": "closed",
           "op": "handle_stdin_write",
           "scope": "${SCOPE}",
-          "h": "a",
+          "h": "b",
           "at": 12,
           "data_b64": "eA==",
           "expect": {

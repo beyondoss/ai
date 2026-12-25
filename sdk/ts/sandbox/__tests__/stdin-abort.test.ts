@@ -53,7 +53,7 @@ async function rig(
     } else if (a === "busy") refused(res, 503, "overloaded");
     else if (a === "unauthorized") refused(res, 401, "unauthorized");
     else if (a === "stale") {
-      refused(res, 409, "stale_writer", { written: 9 });
+      refused(res, 409, "stale_writer", "stale_writer", { written: 9 });
     } else if (a === "unknown-parameter") refused(res, 400, "invalid_request");
     else json(res, 200, { written: a, ...(job.take ? { fence: 1 } : {}) });
   });
