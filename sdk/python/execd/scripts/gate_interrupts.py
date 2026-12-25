@@ -136,7 +136,7 @@ class Gate:
         sys.unraisablehook = self.unraisable
         threading.Thread(target=self.watch, daemon=True).start()
 
-    def interrupt(self, signum: int, at: FrameType | None) -> None:
+    def interrupt(self, _signum: int, at: FrameType | None) -> None:
         self.fired.append(time.perf_counter())
         if self.kicked_at is not None:
             # The watch's signal: ``at`` is where the main thread was stuck.

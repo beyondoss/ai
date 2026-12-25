@@ -18,8 +18,8 @@ import sys
 import sysconfig
 import tempfile
 from pathlib import Path
-from typing import Any
 
+from hatchling.builders.config import BuilderConfig
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
@@ -34,10 +34,10 @@ def bash() -> str:
     return shutil.which("bash") or "bash"
 
 
-class NativeKernel(BuildHookInterface):  # type: ignore[misc]
+class NativeKernel(BuildHookInterface[BuilderConfig]):
     PLUGIN_NAME = "custom"
 
-    def initialize(self, version: str, build_data: dict[str, Any]) -> None:
+    def initialize(self, version: str, build_data: dict[str, object]) -> None:
         if self.target_name != "wheel" or version == "editable":
             return
         root = Path(self.root).resolve().parents[2]
@@ -55,5 +55,6 @@ class NativeKernel(BuildHookInterface):  # type: ignore[misc]
         # Linux wheel's `linux_<arch>` into the manylinux or musllinux tag its library is compatible with.
         platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         build_data["tag"] = f"py3-none-{platform}"
-        for f in stage.iterdir():
-            build_data["force_include"][str(f)] = f"beyond_execd/_native/{f.name}"
+        build_data["force_include"] = {
+            str(f): f"beyond_execd/_native/{f.name}" for f in stage.iterdir()
+        }

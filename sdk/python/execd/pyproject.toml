@@ -9,14 +9,24 @@ description = "Run commands in a sandbox, and read, write and search its files, 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
+authors = [{ name = "Beyond" }]
+keywords = ["sandbox", "exec", "execd"]
 dependencies = [
   "anyio>=4.14.2",
   "httpx2>=2.18.1",
   "msgspec>=0.23",
 ]
 classifiers = [
+  "Intended Audience :: Developers",
   "Typing :: Typed",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Programming Language :: Python :: Free Threading :: 2 - Beta",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
@@ -24,9 +34,11 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/beyondoss/ai"
+Documentation = "https://github.com/beyondoss/ai/tree/main/sdk/python/execd#readme"
 
 [dependency-groups]
-dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17", "pyright[nodejs]==1.1.414"]
+# hatchling: the build hook is type-checked against it.
+dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17", "pyright[nodejs]==1.1.414", "hatchling>=1.27"]
 
 [tool.uv]
 # Nothing published in the last three days, and no source builds of dependencies.
@@ -44,50 +56,76 @@ path = "hatch_build.py"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # `conformance` sits beside the tests and is not installed.
-pythonpath = ["."]
-addopts = "-ra"
+pythonpath = [".", "scripts", "typecheck"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "conformance", "../tools/wiregen"]
-mypy_path = ["src", "../tools/wiregen"]
+files = ["src", "tests", "conformance", "scripts", "typecheck/run.py", "typecheck/readme.py", "hatch_build.py", "../tools/wiregen"]
+mypy_path = ["src", "../tools/wiregen", "typecheck", "tests", "scripts"]
 
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.11"
 reportUnnecessaryTypeIgnoreComment = true
-include = ["src", "conformance", "../tools/wiregen"]
-extraPaths = ["src", ".", "tests", "../tools/wiregen"]
+include = [
+  "src",
+  "tests",
+  "conformance",
+  "scripts",
+  "typecheck/run.py",
+  "typecheck/readme.py",
+  "hatch_build.py",
+  "../tools",
+]
+# Not `typecheck/wrong.py`, programs that must not type-check: `typecheck/run.py` reads it.
+exclude = ["**/__pycache__"]
+extraPaths = ["src", ".", "tests", "typecheck", "scripts", "../tools/wiregen"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["src/beyond_execd/_scripts.py", "README.md"]
+extend-exclude = ["README.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "A", "C4", "SIM", "RUF"]
+select = [
+  "E", "F", "W", "I", "B", "UP", "A", "C4", "SIM", "RUF",
+  "N", "FBT", "RET", "ARG", "PGH", "DTZ", "SLOT", "PERF", "FURB",
+]
 ignore = [
+  # The formatter owns line length.
   "E501",
+  # `A | B` in an alias is a value the generator writes and reads.
   "UP007",
   "UP035",
-] # the formatter owns line length; Union aliases are runtime values
+  # `_kernel as K` and `requests as R`: the short names the modules are read by.
+  "N812",
+]
+# Off until the docstrings are written: D, D417, DOC (the standard's rule 9).
+# EM is not selected: a message at its `raise` reads better than one bound to a name first.
 
-# The old modules, until they are deleted: TimeoutError and NotADirectoryError are their names (and match
-# the TypeScript SDK). They intentionally shadow the stdlib exceptions of the same name.
 [tool.ruff.lint.per-file-ignores]
 # `id` is the job's id in the public surface, as `handle.id`.
 "src/beyond_execd/_async/jobs.py" = ["A002"]
 "src/beyond_execd/_sync/jobs.py" = ["A002"]
-"src/beyond_execd/_errors_old.py" = ["A001"]
-"src/beyond_execd/_fs.py" = ["A004"]
-"src/beyond_execd/_held.py" = ["A004"]
-"src/beyond_execd/_jobs.py" = ["A004"]
-"src/beyond_execd/_logs.py" = ["A004"]
-"src/beyond_execd/atransport.py" = ["A004"]
-"src/beyond_execd/transport.py" = ["A004"]
-"tests/test_bulk.py" = ["A004"]
-"tests/test_held.py" = ["A004"]
-"tests/test_transport.py" = ["A004"]
-
-[tool.ruff.format]
-exclude = ["src/beyond_execd/_scripts.py"]
+# Generated: a reader of an empty answer takes the body and ignores it.
+"src/beyond_execd/_api.py" = ["ARG001"]
+# The two twins keep one signature, so one may not use an argument.
+"src/beyond_execd/_compat/*.py" = ["ARG001", "ARG002"]
+# To fix: positional booleans in private helpers, and `_JobConflict`'s name.
+"src/beyond_execd/_kernel.py" = ["FBT001", "FBT002", "PERF401"]
+"src/beyond_execd/_async/exec.py" = ["FBT001", "FBT003"]
+"src/beyond_execd/_sync/exec.py" = ["FBT001", "FBT003"]
+"src/beyond_execd/_async/follow.py" = ["FBT003"]
+"src/beyond_execd/_sync/follow.py" = ["FBT003"]
+"src/beyond_execd/errors.py" = ["N818"]
+# Programs that are wrong on purpose.
+"typecheck/wrong.py" = ["FBT001"]
+# A test's handlers have the signature the harness calls, and its cases are positional.
+"tests/*.py" = ["ARG001", "FBT001", "FBT003", "PERF402"]
+# `format` is the name the overridden method has; `check(cond, what)` reads as `assert`.
+"scripts/smoke_wheel.py" = ["A002", "FBT001"]
+# The generator's flags are read beside their names, inside one module.
+# `re.S` in the generator is left as it is written.
+"../tools/**/*.py" = ["FBT001", "FBT003", "FURB167", "PERF401"]

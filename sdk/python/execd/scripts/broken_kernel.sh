@@ -24,8 +24,8 @@ lib=$(ls "$scratch"/lib/*job_client_ffi.*)
 
 # The handle's retry of a busy answer, and the stdin write's: each is a test the broken kernel must turn red.
 tests=(
-  tests/test_held.py::test_a_busy_answer_is_waited_out_and_tried_again
-  tests/test_job_errors.py::test_a_busy_answer_or_a_short_write_is_waited_out_and_the_same_position_sent_again
+  tests/test_follow.py::test_a_busy_answer_is_waited_out_and_tried_again
+  tests/test_follow.py::test_a_busy_or_short_write_is_sent_again_from_the_position_the_job_has
 )
 cd "$root/sdk/python/execd"
 for test in "${tests[@]}"; do

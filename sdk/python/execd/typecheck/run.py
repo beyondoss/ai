@@ -29,7 +29,7 @@ class _Diagnostic(msgspec.Struct):
 
 
 class _Pyright(msgspec.Struct):
-    generalDiagnostics: list[_Diagnostic]
+    diagnostics: list[_Diagnostic] = msgspec.field(name="generalDiagnostics")
 
 
 class _Mypy(msgspec.Struct):
@@ -49,7 +49,7 @@ def _pyright(target: Path) -> set[int]:
     out = _run(
         sys.executable, "-m", "pyright", "--outputjson", "--pythonpath", sys.executable, str(target)
     )
-    found = msgspec.json.decode(out, type=_Pyright).generalDiagnostics
+    found = msgspec.json.decode(out, type=_Pyright).diagnostics
     return {d.range.start.line + 1 for d in found if d.severity == "error"}
 
 

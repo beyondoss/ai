@@ -622,20 +622,21 @@ PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async
 """
 
 [tasks."check:py"]
-description = "beyond-execd: the generated module and the sync client are current, ruff format and lint, mypy --strict, pyright strict on the new core, and the programs that must not type-check."
+description = "beyond-execd: the generated module and the sync client are current, ruff format and lint, no Any/cast/ignore comment, mypy --strict and pyright strict over everything, the programs that must not type-check, and every public type known."
 depends = ["install:py"]
 run = """
 set -e
 sdk/python/tools/gen.sh --check
 cd sdk/python/execd
-.venv/bin/ruff format --config pyproject.toml --check . ../tools
-.venv/bin/ruff check --config pyproject.toml . ../tools
-PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async src/beyond_execd/_sync --names ../tools/sync_names.txt --check
-.venv/bin/mypy
-# The modules still to be replaced are not at zero yet: pyright reads what is.
-src=src/beyond_execd
-.venv/bin/pyright $src/_async $src/_sync $src/_compat $src/__init__.py $src/_args.py $src/_endpoint.py $src/_weakly.py $src/errors.py $src/models.py $src/_api.py tests/fake.py tests/test_core.py tests/test_core_execd.py conformance ../tools/wiregen
-.venv/bin/python typecheck/run.py
+export PATH="$PWD/.venv/bin:$PATH"
+ruff format --config pyproject.toml --check . ../tools
+ruff check --config pyproject.toml . ../tools
+python scripts/no_escapes.py src tests conformance scripts typecheck hatch_build.py ../tools
+python ../tools/sync_twin.py src/beyond_execd/_async src/beyond_execd/_sync --names ../tools/sync_names.txt --check
+mypy
+pyright
+python typecheck/run.py
+pyright --verifytypes beyond_execd --ignoreexternal
 """
 
 [tasks."test:py-broken-kernel"]
