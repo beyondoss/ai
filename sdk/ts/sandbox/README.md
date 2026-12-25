@@ -107,6 +107,8 @@ A command has no time limit unless you set one (`timeoutMs`), in `exec`, `stream
 its limit is a result (exit code 124, and `timedOut: true` from an execd that says so), not an error; if no answer comes at all, the `TimeoutError` names the limit. A dead
 connection is noticed without one.
 
+A request that is never answered does end: with no `timeoutMs`, the endpoint has 60 s to begin its response (longer for a long `heartbeatSeconds` or a `stdin` over 1 MiB), and nothing limits how long it then runs. After that an `exec`, `stream` or log follow is `TimeoutError`, and a job's start or follow is sent again, a start with the same key (a held start that execd had already run comes back as that job, killed when the first connection closed, never a second run).
+
 ### Bulk copy
 
 ```ts
