@@ -514,7 +514,7 @@ def _write_fault(
             )
         case "too_large" | "invalid":
             if said:
-                return InvalidRequestError(message, status=answered)
+                return InvalidRequestError(message, code=said.api_code, status=answered)
             return InvalidRequestError(
                 f"job {job} stdin: one write is at most {K.WRITE_MAX} bytes and this one is "
                 f"{length}, so nothing was sent: write it in pieces"

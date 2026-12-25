@@ -588,6 +588,9 @@ def test_stdin_kill_and_a_reused_id(execd_url: str) -> None:
 
 def test_a_terminal_job(execd_url: str) -> None:
     term = real(execd_url).jobs.start(["sh"], pty=PtySize(80, 24))
+    with pytest.raises(InvalidRequestError) as no_end:
+        term.stdin.close()
+    assert no_end.value.api_code == "terminal_has_no_eof"
     term.resize(100, 30)
     term.stdin.write("stty size; exit\n")
     assert term.wait_for_output("30 100", timeout=10)
