@@ -14,18 +14,12 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import (
-    AsyncFiles,
-    AsyncFrameStream,
-    AsyncJobOpened,
-    ConflictError,
-    ExecResult,
-    Files,
-    FrameStream,
-    JobOpened,
-    NotFoundError,
-    Sandbox,
-)
+from beyond_execd._errors_old import ConflictError, NotFoundError
+from beyond_execd._models_old import ExecResult
+from beyond_execd.atransport import AsyncFrameStream, AsyncJobOpened
+from beyond_execd.files import AsyncFiles, Files
+from beyond_execd.sandbox import Sandbox
+from beyond_execd.transport import FrameStream, JobOpened
 
 
 class LocalTransport:

@@ -18,18 +18,17 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import (
-    AsyncHttpTransport,
+from beyond_execd._errors_old import (
     AuthError,
     EndpointError,
-    Exit,
-    HttpTransport,
     ProtocolError,
-    Stdout,
+    TimeoutError,
     TooLargeError,
     TransportError,
 )
-from beyond_execd.errors import TimeoutError
+from beyond_execd._models_old import Exit, Stdout
+from beyond_execd.atransport import AsyncHttpTransport
+from beyond_execd.transport import HttpTransport
 
 Handler = Callable[[BaseHTTPRequestHandler, dict[str, Any]], None]
 

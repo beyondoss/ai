@@ -8,9 +8,9 @@ from typing import TypedDict
 
 from . import _fs
 from ._drive import Op, adrive, drive
+from ._errors_old import InvalidRequestError
+from ._models_old import Capabilities, Entry, SearchResult, Stat
 from .atransport import AsyncTransport
-from .errors import InvalidRequestError
-from .models import Capabilities, Entry, SearchResult, Stat
 from .transport import Transport
 
 

@@ -33,9 +33,9 @@ from typing import (
 
 from . import _kernel
 from ._api import Request
+from ._errors_old import SandboxError
+from ._models_old import ExecResult, Exit, Signal, Stderr, Stdout, TimedOut
 from .atransport import AsyncJobOpened
-from .errors import SandboxError
-from .models import ExecResult, Exit, Signal, Stderr, Stdout, TimedOut
 from .transport import JobOpened
 
 T = TypeVar("T")

@@ -6,9 +6,9 @@ from __future__ import annotations
 import codecs
 import re
 
+from ._errors_old import EndedBeforeOutputError, InvalidRequestError, ProtocolError
 from ._job import end_of
-from .errors import EndedBeforeOutputError, InvalidRequestError, ProtocolError
-from .models import JobEnd, JobEndFrame, JobGap, JobOutput
+from ._models_old import JobEnd, JobEndFrame, JobGap, JobOutput
 
 #: How long a regular expression's match may be, in characters, and still be found wherever the output is cut
 #: into chunks. A string is found whatever its length.

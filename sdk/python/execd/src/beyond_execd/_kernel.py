@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from .errors import ProtocolError
+from ._errors_old import ProtocolError
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
 ABI_VERSION = 9

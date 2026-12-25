@@ -10,10 +10,7 @@ from typing import Callable, Literal, Sequence
 from . import _bulk, _log_stats
 from ._drive import adrive, drive
 from ._logs import BUSY_TIMEOUT_MS, AsyncLogStream, LogStream, Query
-from .atransport import AsyncFrameStream, AsyncHttpTransport, AsyncJobTransport, AsyncToken
-from .files import AsyncFiles, CapsOverride, Files
-from .jobs import AsyncJobs, Jobs
-from .models import (
+from ._models_old import (
     Capabilities,
     ExecResult,
     Frame,
@@ -23,6 +20,9 @@ from .models import (
     LogReconnecting,
     Transfer,
 )
+from .atransport import AsyncFrameStream, AsyncHttpTransport, AsyncJobTransport, AsyncToken
+from .files import AsyncFiles, CapsOverride, Files
+from .jobs import AsyncJobs, Jobs
 from .transport import FrameStream, HttpTransport, JobTransport, Token
 
 

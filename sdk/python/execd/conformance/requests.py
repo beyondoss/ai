@@ -11,7 +11,7 @@ from typing import Annotated, Literal, TypeVar
 import msgspec
 from msgspec import Meta, Struct, field
 
-from beyond_execd.errors import InvalidRequestError
+from beyond_execd._errors_old import InvalidRequestError
 from beyond_execd.jobs import Gaps, SignalName
 
 Count = Annotated[int, Meta(ge=0)]

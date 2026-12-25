@@ -7,21 +7,11 @@ from __future__ import annotations
 
 from typing import Generic, TypeVar
 
-from beyond_execd import (
-    AsyncJob,
-    AsyncPtyJob,
-    AsyncSandbox,
-    Chunk,
-    Collected,
-    InvalidRequestError,
-    Job,
-    JobEnd,
-    Notify,
-    Pty,
-    PtyJob,
-    Sandbox,
-)
+from beyond_execd._errors_old import InvalidRequestError
 from beyond_execd._jobs import KILL_GRACE_MS
+from beyond_execd._models_old import Chunk, Collected, JobEnd, Notify, Pty
+from beyond_execd.jobs import AsyncJob, AsyncPtyJob, Job, PtyJob
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 from . import requests as R
 from .answers import Answer, b64, end, info

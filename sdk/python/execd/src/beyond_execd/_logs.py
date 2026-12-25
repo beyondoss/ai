@@ -22,7 +22,7 @@ from . import _api
 from . import _kernel as K
 from ._api_readers import read_logs_frame
 from ._drive import Emit, NextLine, Op, OpenLogs, Release, Sleep, aiter_items, iter_items
-from .errors import (
+from ._errors_old import (
     AuthError,
     ConflictError,
     EndpointError,
@@ -37,7 +37,7 @@ from .errors import (
     TransportError,
     with_answer,
 )
-from .models import (
+from ._models_old import (
     LogEntry,
     LogExited,
     LogGap,

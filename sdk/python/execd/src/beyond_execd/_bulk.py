@@ -18,15 +18,15 @@ from typing import Any
 
 from . import _scripts, _tar
 from ._drive import Op, Pipe, Run
-from ._fs import fail, new_suffix, sh
-from .errors import (
+from ._errors_old import (
     InvalidRequestError,
     IoError,
     ProtocolError,
     SandboxError,
     classify_stderr,
 )
-from .models import ExecResult, SkippedLink, Transfer
+from ._fs import fail, new_suffix, sh
+from ._models_old import ExecResult, SkippedLink, Transfer
 
 #: Raw tar bytes per upload request: 16 MiB is 21.3 MB of base64, under the 64 MiB an ``execd``
 #: accepts and equal to the one-shot response cap. A call holds about two chunks.

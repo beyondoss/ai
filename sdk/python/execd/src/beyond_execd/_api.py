@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Generic, Literal, Never, TypeAlias, TypeVar
 from urllib.parse import quote, urlencode
 
@@ -23,9 +23,10 @@ class Request:
     #: Filled in and percent-encoded.
     path: str
     query: tuple[tuple[str, str], ...] = ()
-    headers: tuple[tuple[str, str], ...] = ()
+    #: Kept out of ``repr``, as ``body`` is: either may hold a caller's secret.
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     #: The JSON body.
-    body: bytes | None = None
+    body: bytes | None = field(default=None, repr=False)
     #: The media type of a body that is not JSON: the caller sends the content itself.
     upload: str | None = None
 

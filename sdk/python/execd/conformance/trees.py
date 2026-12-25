@@ -9,7 +9,8 @@ import shutil
 import stat
 import tempfile
 
-from beyond_execd import InvalidRequestError, IoError, SandboxError, _bulk
+from beyond_execd import _bulk
+from beyond_execd._errors_old import InvalidRequestError, IoError, SandboxError
 
 from .answers import Answer
 from .requests import TreeEntry

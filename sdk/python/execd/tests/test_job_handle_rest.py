@@ -16,19 +16,18 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import (
-    AsyncSandbox,
+from beyond_execd import _kernel as K
+from beyond_execd import _wire
+from beyond_execd._errors_old import (
     InvalidRequestError,
     JobGoneError,
-    Notify,
-    Sandbox,
     SandboxGoneError,
     SessionEndedError,
-    _wire,
 )
-from beyond_execd import TimeoutError as SandboxTimeout
-from beyond_execd import _kernel as K
+from beyond_execd._errors_old import TimeoutError as SandboxTimeout
+from beyond_execd._models_old import Notify
 from beyond_execd.jobs import Jobs
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 from beyond_execd.transport import HttpTransport
 
 

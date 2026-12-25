@@ -8,13 +8,9 @@ from typing import Any
 import pytest
 from test_transport import Endpoint, reply
 
-from beyond_execd import (
-    HttpTransport,
-    InvalidRequestError,
-    KeyConflictError,
-    NotOfferedError,
-)
+from beyond_execd._errors_old import InvalidRequestError, KeyConflictError, NotOfferedError
 from beyond_execd._jobcalls import JobCalls as Jobs
+from beyond_execd.transport import HttpTransport
 
 
 def jobs_over(echo: bool = True) -> tuple[Jobs, Endpoint]:

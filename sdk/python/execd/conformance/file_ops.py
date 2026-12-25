@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from beyond_execd import Entry, SearchResult, Stat
 from beyond_execd._fs import DEFAULT_LIST_LIMIT, DEFAULT_SEARCH_LIMIT
+from beyond_execd._models_old import Entry, SearchResult, Stat
 
 from . import requests as R
 from .answers import Answer

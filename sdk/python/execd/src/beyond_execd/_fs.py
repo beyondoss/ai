@@ -17,7 +17,7 @@ from typing import Sequence
 
 from . import _scripts
 from ._drive import HELPER_TIMEOUT_MS, Op, Run
-from .errors import (
+from ._errors_old import (
     ConflictError,
     InvalidQueryError,
     InvalidRequestError,
@@ -29,7 +29,7 @@ from .errors import (
     classify_stderr,
     with_answer,
 )
-from .models import Capabilities, Entry, ExecResult, Hit, Kind, SearchResult, Stat
+from ._models_old import Capabilities, Entry, ExecResult, Hit, Kind, SearchResult, Stat
 
 PROBE_TIMEOUT_MS = 10_000
 #: The whole environment probe: one ``sh -c`` round trip, one line per capability the sandbox has.

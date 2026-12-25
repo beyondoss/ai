@@ -28,11 +28,8 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from beyond_execd import (  # noqa: E402
-    HttpTransport,
-    _fs,
-    _http,
-)
+from beyond_execd import _fs, _http  # noqa: E402
+from beyond_execd.transport import HttpTransport  # noqa: E402
 
 
 def timed(n: int, fn: Callable[[], None], warmup: int = 2) -> dict[str, float]:

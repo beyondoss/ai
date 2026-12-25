@@ -17,15 +17,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from beyond_execd import (
-    AsyncSandbox,
-    InvalidQueryError,
-    LogEntry,
-    LogExited,
-    LogGap,
-    LogLine,
-    Sandbox,
-)
+from beyond_execd._errors_old import InvalidQueryError
+from beyond_execd._models_old import LogEntry, LogExited, LogGap, LogLine
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 _scopes = itertools.count()
 

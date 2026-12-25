@@ -12,9 +12,14 @@ import pytest
 
 from beyond_execd import _kernel as K
 from beyond_execd import _wire
+from beyond_execd._errors_old import (
+    InvalidRequestError,
+    ProtocolError,
+    TooLargeError,
+    TransportError,
+)
 from beyond_execd._http import Malformed, ResponseReader, Truncated, build_request, parse_url
-from beyond_execd.errors import InvalidRequestError, ProtocolError, TooLargeError, TransportError
-from beyond_execd.models import (
+from beyond_execd._models_old import (
     Exit,
     JobEndFrame,
     ShellExit,

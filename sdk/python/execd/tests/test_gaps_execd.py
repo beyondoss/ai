@@ -15,21 +15,19 @@ from collections.abc import Iterator
 
 import pytest
 
-import beyond_execd
-from beyond_execd import (
-    AsyncSandbox,
+from beyond_execd import _wire
+from beyond_execd._errors_old import (
     ConflictError,
     ConnectError,
-    HttpTransport,
     JobExistsError,
     JobGoneError,
-    LogCalculation,
     NotFoundError,
-    Sandbox,
     SandboxError,
     TransportError,
-    _wire,
 )
+from beyond_execd._models_old import LogCalculation
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
+from beyond_execd.transport import HttpTransport
 
 
 @contextlib.contextmanager
@@ -85,7 +83,7 @@ def test_sends_no_limit_unless_the_caller_sets_one() -> None:
 
 def test_names_the_callers_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_wire, "GRACE_S", 0.2)
-    with server(None, hold_s=5) as (url, _), pytest.raises(beyond_execd.TimeoutError) as e:
+    with server(None, hold_s=5) as (url, _), pytest.raises(TimeoutError) as e:
         HttpTransport(url).run("true", timeout_ms=7)
     assert "timeout_ms 7 ms" in str(e.value)
 

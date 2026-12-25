@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .errors import InvalidRequestError
+from ._errors_old import InvalidRequestError
 
 #: The longest response head accepted. Bounds what a broken endpoint can make us buffer.
 MAX_HEAD = 64 * 1024

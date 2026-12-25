@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from beyond_execd import ExecResult, Exit, Frame, Signal, Stderr, Stdout, TimedOut
+from beyond_execd import ExecResult, Exit, Frame, Killed, Stderr, Stdout, TimedOut
 
 from . import requests as R
 from .answers import Answer
@@ -11,14 +11,11 @@ from .client import AsyncClient, Plan, SyncClient, plan
 
 def exec_(line: bytes) -> Plan:
     r = R.decode(line, R.Exec)
-    args, env = r.args or [], r.env or None
+    argv, env = [r.command, *(r.args or [])], r.env or None
+    timeout = None if r.timeout_ms is None else r.timeout_ms / 1000
     return plan(
-        lambda c: c.sb.exec(
-            r.command, args, cwd=r.cwd, timeout_ms=r.timeout_ms, stdin=r.stdin_b64, env=env
-        ),
-        lambda c: c.sb.exec(
-            r.command, args, cwd=r.cwd, timeout_ms=r.timeout_ms, stdin=r.stdin_b64, env=env
-        ),
+        lambda c: c.new.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
+        lambda c: c.new.exec(argv, cwd=r.cwd, timeout=timeout, stdin=r.stdin_b64, env=env),
         _result,
     )
 
@@ -40,7 +37,7 @@ class _Collected:
             self.err += frame.data
         elif isinstance(frame, Exit):
             self.final["exit_code"] = frame.code
-        elif isinstance(frame, Signal):
+        elif isinstance(frame, Killed):
             self.final["signal"] = frame.signal
         elif isinstance(frame, TimedOut):
             self.final["timed_out"] = True
@@ -51,23 +48,21 @@ class _Collected:
 
 def exec_stream(line: bytes) -> Plan:
     r = R.decode(line, R.ExecStream)
-    args = r.args or []
+    argv = [r.command, *(r.args or [])]
+    timeout = None if r.timeout_ms is None else r.timeout_ms / 1000
 
     def sync(c: SyncClient) -> Answer:
         got = _Collected()
-        with c.sb.stream(r.command, args, cwd=r.cwd, timeout_ms=r.timeout_ms) as frames:
+        with c.new.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
             for f in frames:
                 got.take(f)
         return got.answer()
 
     async def asynchronous(c: AsyncClient) -> Answer:
         got = _Collected()
-        frames = await c.sb.stream(r.command, args, cwd=r.cwd, timeout_ms=r.timeout_ms)
-        try:
+        async with c.new.stream(argv, cwd=r.cwd, timeout=timeout) as frames:
             async for f in frames:
                 got.take(f)
-        finally:
-            await frames.aclose()
         return got.answer()
 
     return Plan(sync, asynchronous)

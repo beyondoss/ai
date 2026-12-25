@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from beyond_execd import _fs
+from beyond_execd._errors_old import classify_stderr
 from beyond_execd._fs import (
     Query,
     classify_search_failure,
@@ -22,8 +23,7 @@ from beyond_execd._fs import (
     rg_args,
     split_colon_record,
 )
-from beyond_execd.errors import classify_stderr
-from beyond_execd.models import ExecResult, Hit
+from beyond_execd._models_old import ExecResult, Hit
 
 
 def q(pattern: str = "x", root: str = ".", **kw: object) -> Query:

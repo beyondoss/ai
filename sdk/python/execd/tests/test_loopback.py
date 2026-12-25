@@ -12,18 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from beyond_execd import (
-    AsyncSandbox,
-    Exit,
-    JobAttached,
-    JobGoneError,
-    JobRemoved,
-    Sandbox,
-    Signal,
-    Stderr,
-    Stdout,
-)
+from beyond_execd._errors_old import JobGoneError
 from beyond_execd._jobcalls import AsyncJobCalls, JobCalls
+from beyond_execd._models_old import Exit, JobAttached, JobRemoved, Signal, Stderr, Stdout
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 
 def test_connect_probes(execd_url: str) -> None:

@@ -27,7 +27,7 @@ from typing import (
 
 from . import _http, _wire
 from ._api import Request
-from .errors import (
+from ._errors_old import (
     ConnectError,
     NotOfferedError,
     ProtocolError,
@@ -36,7 +36,7 @@ from .errors import (
     TooLargeError,
     TransportError,
 )
-from .models import ExecResult, Frame
+from ._models_old import ExecResult, Frame
 from .transport import LOGS_TIMEOUT_MS, keep_alive
 
 

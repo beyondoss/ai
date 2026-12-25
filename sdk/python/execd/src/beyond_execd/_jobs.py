@@ -14,8 +14,7 @@ from typing import Any, Callable, Sequence
 
 from . import _kernel, _wire
 from ._drive import Call, Emit, Op, Sleep
-from ._held import Attach, Start, Term, held
-from .errors import (
+from ._errors_old import (
     AuthError,
     ConflictError,
     EndpointError,
@@ -30,7 +29,8 @@ from .errors import (
     TransportError,
     with_answer,
 )
-from .models import (
+from ._held import Attach, Start, Term, held
+from ._models_old import (
     JobInfoWire,
     JobRead,
     JobRemoved,

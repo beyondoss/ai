@@ -12,8 +12,7 @@ from typing import AsyncGenerator, Callable, Generator, Sequence
 from . import _jobs
 from ._drive import adrive, adrive_emit, aiter_items, drive, iter_items
 from ._held import Term
-from .atransport import AsyncJobTransport
-from .models import (
+from ._models_old import (
     Attached,
     JobAttached,
     JobEndFrame,
@@ -31,6 +30,7 @@ from .models import (
     StdinWritten,
     Survivor,
 )
+from .atransport import AsyncJobTransport
 from .transport import JobTransport
 
 READ_MAX = _jobs.READ_MAX

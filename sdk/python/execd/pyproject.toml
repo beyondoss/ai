@@ -9,7 +9,11 @@ description = "Run commands in a sandbox, and read, write and search its files, 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["msgspec>=0.23"]
+dependencies = [
+  "anyio>=4.14.2",
+  "httpx2>=2.18.1",
+  "msgspec>=0.23",
+]
 classifiers = [
   "Typing :: Typed",
   "Programming Language :: Python :: 3",
@@ -22,7 +26,7 @@ classifiers = [
 Repository = "https://github.com/beyondoss/ai"
 
 [dependency-groups]
-dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17"]
+dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17", "pyright[nodejs]==1.1.414"]
 
 [tool.uv]
 # Nothing published in the last three days, and no source builds of dependencies.
@@ -50,6 +54,8 @@ mypy_path = ["src", "../tools/wiregen"]
 
 [tool.pyright]
 typeCheckingMode = "strict"
+pythonVersion = "3.11"
+reportUnnecessaryTypeIgnoreComment = true
 include = ["src", "conformance", "../tools/wiregen"]
 extraPaths = ["src", ".", "../tools/wiregen"]
 
@@ -66,11 +72,10 @@ ignore = [
   "UP035",
 ] # the formatter owns line length; Union aliases are runtime values
 
-# TimeoutError and NotADirectoryError are the public names for those kinds (and match
+# The old modules, until they are deleted: TimeoutError and NotADirectoryError are their names (and match
 # the TypeScript SDK). They intentionally shadow the stdlib exceptions of the same name.
 [tool.ruff.lint.per-file-ignores]
-"src/beyond_execd/errors.py" = ["A001"]
-"src/beyond_execd/__init__.py" = ["A004"]
+"src/beyond_execd/_errors_old.py" = ["A001"]
 "src/beyond_execd/_fs.py" = ["A004"]
 "src/beyond_execd/_held.py" = ["A004"]
 "src/beyond_execd/_jobs.py" = ["A004"]

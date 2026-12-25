@@ -13,20 +13,12 @@ from typing import Any
 import pytest
 from test_transport import Endpoint, reply
 
-from beyond_execd import (
-    AsyncHttpTransport,
-    HttpTransport,
-    InvalidRequestError,
-    JobAttached,
-    JobEndFrame,
-    JobGoneError,
-    JobRemoved,
-    JobStart,
-    JobStarted,
-    NotOfferedError,
-)
+from beyond_execd._errors_old import InvalidRequestError, JobGoneError, NotOfferedError
 from beyond_execd._jobcalls import AsyncJobCalls as AsyncJobs
 from beyond_execd._jobcalls import JobCalls as Jobs
+from beyond_execd._models_old import JobAttached, JobEndFrame, JobRemoved, JobStart, JobStarted
+from beyond_execd.atransport import AsyncHttpTransport
+from beyond_execd.transport import HttpTransport
 
 NDJSON = "application/x-ndjson"
 

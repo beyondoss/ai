@@ -8,19 +8,12 @@ import time
 
 import pytest
 
-from beyond_execd import (
-    AsyncSandbox,
-    EndedBeforeOutputError,
-    InvalidRequestError,
-    JobExited,
-    JobKilled,
-    Pty,
-    Sandbox,
-)
-from beyond_execd import TimeoutError as SandboxTimeout
+from beyond_execd._errors_old import EndedBeforeOutputError, InvalidRequestError
+from beyond_execd._errors_old import TimeoutError as SandboxTimeout
 from beyond_execd._job import end_of, info_of
 from beyond_execd._match import REGEXP_WINDOW, Matcher
-from beyond_execd.models import JobEndFrame, JobInfoWire, JobLost
+from beyond_execd._models_old import JobEndFrame, JobExited, JobInfoWire, JobKilled, JobLost, Pty
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 
 def scoped(url: str) -> Sandbox:

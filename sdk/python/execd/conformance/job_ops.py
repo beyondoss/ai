@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from beyond_execd import (
+from beyond_execd._errors_old import JobGoneError, ProtocolError
+from beyond_execd._jobs import KILL_GRACE_MS, READ_MAX
+from beyond_execd._models_old import (
     Attached,
-    JobGoneError,
     JobInfoWire,
     JobRead,
     JobRemoved,
     JobStart,
     JobStarted,
-    ProtocolError,
     Pty,
+    StdinWritten,
     Survivor,
 )
-from beyond_execd._jobs import KILL_GRACE_MS, READ_MAX
-from beyond_execd.models import StdinWritten
 
 from . import requests as R
 from .answers import Answer, pty_state

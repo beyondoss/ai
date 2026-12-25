@@ -7,20 +7,18 @@ import time
 
 import pytest
 
-from beyond_execd import (
-    AsyncPtyJob,
-    AsyncSandbox,
+from beyond_execd._errors_old import (
     InvalidRequestError,
     JobGoneError,
     JobRunningError,
     KeyConflictError,
     OutputLostError,
-    Pty,
-    PtyJob,
-    Sandbox,
     StdinClosedError,
 )
-from beyond_execd import TimeoutError as SandboxTimeout
+from beyond_execd._errors_old import TimeoutError as SandboxTimeout
+from beyond_execd._models_old import Pty
+from beyond_execd.jobs import AsyncPtyJob, PtyJob
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 
 def scoped(url: str) -> Sandbox:

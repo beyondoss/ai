@@ -14,7 +14,7 @@ import tarfile
 from dataclasses import dataclass
 from typing import IO, Protocol
 
-from .errors import ProtocolError
+from ._errors_old import ProtocolError
 
 BLOCK = 512
 _READ = 64 * 1024

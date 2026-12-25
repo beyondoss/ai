@@ -17,23 +17,17 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import (
-    AsyncSandbox,
-    ExecResult,
-    Exit,
+from beyond_execd import _bulk, _tar
+from beyond_execd._errors_old import (
     InvalidRequestError,
     IoError,
     IsDirectoryError,
     NotADirectoryError,
     NotFoundError,
     ProtocolError,
-    Sandbox,
-    Stderr,
-    Stdout,
-    Transfer,
-    _bulk,
-    _tar,
 )
+from beyond_execd._models_old import ExecResult, Exit, Stderr, Stdout, Transfer
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
 
 # ---- a transport that runs on this host ----------------------------------------------------------
 

@@ -14,17 +14,32 @@ from collections.abc import Awaitable, Callable
 import msgspec
 
 from beyond_execd import (
-    AsyncHttpTransport,
     AsyncSandbox,
-    Capabilities,
-    CapsOverride,
+    AuthError,
+    BusyError,
+    ConnectError,
+    EndpointError,
+    ExecdError,
+    InvalidRequestError,
+    NotOfferedError,
+    PermissionDeniedError,
+    ProtocolError,
+    RemoteFileNotFoundError,
+    RemoteIOError,
+    RemoteIsADirectoryError,
+    RemoteNotADirectoryError,
+    RequestTimeoutError,
+    Sandbox,
+    TooLargeError,
+    TransportError,
+)
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._errors_old import (
     DiskFullError,
-    HttpTransport,
     JobExistsError,
     JobGoneError,
     JobRunningError,
     KeyConflictError,
-    Sandbox,
     SandboxError,
     SandboxGoneError,
     SessionEndedError,
@@ -32,6 +47,13 @@ from beyond_execd import (
     StdinGapError,
 )
 from beyond_execd._jobcalls import AsyncJobCalls, JobCalls
+from beyond_execd._models_old import Capabilities
+from beyond_execd._sync.transport import Transport
+from beyond_execd.atransport import AsyncHttpTransport
+from beyond_execd.files import CapsOverride
+from beyond_execd.sandbox import AsyncSandbox as OldAsyncSandbox
+from beyond_execd.sandbox import Sandbox as OldSandbox
+from beyond_execd.transport import HttpTransport
 
 from . import bulk_ops, exec_ops, file_ops, job_ops
 from .answers import Answer
@@ -108,7 +130,30 @@ def _code(e: SandboxError) -> str | None:
     return None
 
 
+#: The scenarios' word for each error of the new surface, the narrower class first.
+_KINDS: tuple[tuple[type[ExecdError], str], ...] = (
+    (ConnectError, "transport"),
+    (TransportError, "transport"),
+    (RequestTimeoutError, "timeout"),
+    (AuthError, "auth"),
+    (TooLargeError, "too_large"),
+    (ProtocolError, "protocol"),
+    (NotOfferedError, "not_offered"),
+    (InvalidRequestError, "invalid_request"),
+    (RemoteFileNotFoundError, "not_found"),
+    (RemoteIsADirectoryError, "is_directory"),
+    (RemoteNotADirectoryError, "not_a_directory"),
+    (PermissionDeniedError, "permission_denied"),
+    (RemoteIOError, "io"),
+    (BusyError, "endpoint"),
+    (EndpointError, "endpoint"),
+)
+
+
 def _failure(e: Exception) -> Answer:
+    if isinstance(e, ExecdError):
+        kind = next((k for cls, k in _KINDS if isinstance(e, cls)), "endpoint")
+        return {"kind": kind, "detail": e.message}
     if isinstance(e, SandboxError):
         code = _code(e)
         written = e.written if isinstance(e, (StdinClosedError, StdinGapError)) else None
@@ -188,21 +233,24 @@ class Driver:
         if self._client is None:
             token = _token(self._token_cmd) if self._token_cmd else self._bearer
             transport = HttpTransport(self._url, token)
-            sb = Sandbox(transport, override=self._override)
-            self._client = SyncClient(sb, JobCalls(transport))
+            sb = OldSandbox(transport, override=self._override)
+            new = Sandbox(Transport(self._url, token=token))
+            self._client = SyncClient(new, sb, JobCalls(transport))
         return self._client
 
     def _async(self) -> AsyncClient:
         if self._aclient is None:
             token = _async_token(self._token_cmd) if self._token_cmd else self._bearer
             transport = AsyncHttpTransport(self._url, token)
-            sb = AsyncSandbox(transport, override=self._override)
-            self._aclient = AsyncClient(sb, AsyncJobCalls(transport))
+            sb = OldAsyncSandbox(transport, override=self._override)
+            new = AsyncSandbox(AsyncTransport(self._url, token=token))
+            self._aclient = AsyncClient(new, sb, AsyncJobCalls(transport))
         return self._aclient
 
     async def aclose(self) -> None:
         if self._aclient is not None:
             await self._aclient.sb.aclose()
+            await self._aclient.new.aclose()
 
     def _hello(self) -> Answer:
         return {"driver": self.name, "protocol": 1, "ops": OPS, "features": FEATURES}

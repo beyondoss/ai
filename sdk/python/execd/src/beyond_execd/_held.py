@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 from . import _kernel as K
 from . import _wire
 from ._drive import Call, Emit, NextLine, Op, Open, Release, Sleep
-from .errors import (
+from ._errors_old import (
     AuthError,
     ConflictError,
     ConnectError,
@@ -38,7 +38,7 @@ from .errors import (
     TransportError,
     with_answer,
 )
-from .models import (
+from ._models_old import (
     JobAttached,
     JobEndFrame,
     JobGap,

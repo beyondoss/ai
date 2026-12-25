@@ -9,6 +9,7 @@ from typing import Sequence, TypeGuard, TypeVar, get_args
 
 from . import _api
 from ._drive import Op, OpenLogs, Release
+from ._errors_old import InvalidRequestError
 from ._logs import (
     Busy,
     Query,
@@ -20,8 +21,7 @@ from ._logs import (
     rfc3339,
     search_busy,
 )
-from .errors import InvalidRequestError
-from .models import (
+from ._models_old import (
     LogCalculation,
     LogCapped,
     LogCounts,

@@ -15,28 +15,31 @@ from typing import Any
 import pytest
 from held_server import MARK, Script, Server, serve
 
-from beyond_execd import (
-    AsyncHttpTransport,
+from beyond_execd import _drive
+from beyond_execd import _kernel as K
+from beyond_execd._errors_old import (
     AuthError,
     ConnectError,
     DiskFullError,
     EndpointError,
-    HttpTransport,
-    JobEndFrame,
     JobExistsError,
-    JobFrame,
     JobGoneError,
-    JobStarted,
     NotOfferedError,
-    Reconnecting,
     TimeoutError,
     TransportError,
-    _drive,
 )
-from beyond_execd import _kernel as K
 from beyond_execd._jobcalls import AsyncJobCalls as AsyncJobs
 from beyond_execd._jobcalls import JobCalls as Jobs
-from beyond_execd.models import JobGap, JobOutput
+from beyond_execd._models_old import (
+    JobEndFrame,
+    JobFrame,
+    JobGap,
+    JobOutput,
+    JobStarted,
+    Reconnecting,
+)
+from beyond_execd.atransport import AsyncHttpTransport
+from beyond_execd.transport import HttpTransport
 
 
 class Rig:
@@ -194,7 +197,7 @@ def test_a_reattach_answered_by_another_incarnation_is_job_gone_before_any_of_it
 
 
 def test_a_bad_mark_is_refused_before_anything_is_sent(rig: Any) -> None:
-    from beyond_execd import InvalidRequestError
+    from beyond_execd._errors_old import InvalidRequestError
 
     r = rig(Script("abc"))
     with pytest.raises(InvalidRequestError):
@@ -410,7 +413,7 @@ def test_async_the_callers_deadline_ends_a_follow_that_cannot_connect() -> None:
 
 
 def test_a_deadline_that_is_not_a_number_of_seconds_is_refused(rig: Any) -> None:
-    from beyond_execd import InvalidRequestError
+    from beyond_execd._errors_old import InvalidRequestError
 
     r = rig(Script("abc"))
     for bad in (-1, "5", True):

@@ -8,7 +8,9 @@ import shutil
 import tempfile
 from collections.abc import Generator
 
-from beyond_execd import SandboxError, Transfer, _bulk
+from beyond_execd import _bulk
+from beyond_execd._errors_old import SandboxError
+from beyond_execd._models_old import Transfer
 
 from . import requests as R
 from .answers import Answer

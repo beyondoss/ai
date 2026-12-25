@@ -18,24 +18,19 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from beyond_execd import (
-    AsyncHttpTransport,
-    AsyncSandbox,
+from beyond_execd._errors_old import (
     ConflictError,
     EndpointError,
-    HttpTransport,
     InvalidRequestError,
-    LogEntry,
-    LogExited,
-    LogGap,
-    LogLine,
-    LogReconnecting,
     NotOfferedError,
     ProtocolError,
-    Sandbox,
     SearchBusyError,
     TransportError,
 )
+from beyond_execd._models_old import LogEntry, LogExited, LogGap, LogLine, LogReconnecting
+from beyond_execd.atransport import AsyncHttpTransport
+from beyond_execd.sandbox import AsyncSandbox, Sandbox
+from beyond_execd.transport import HttpTransport
 
 T = "2026-12-22T17:00:00.000000000Z"
 

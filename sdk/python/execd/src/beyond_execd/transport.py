@@ -28,7 +28,7 @@ from typing import (
 
 from . import _http, _wire
 from ._api import Request
-from .errors import (
+from ._errors_old import (
     ConnectError,
     NotOfferedError,
     ProtocolError,
@@ -37,7 +37,7 @@ from .errors import (
     TooLargeError,
     TransportError,
 )
-from .models import ExecResult, Frame
+from ._models_old import ExecResult, Frame
 
 #: The most one page of logs (a ``GET``, not a command) may take; a follow has no deadline.
 LOGS_TIMEOUT_MS = 120_000

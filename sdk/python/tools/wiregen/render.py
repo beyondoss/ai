@@ -11,7 +11,7 @@ from spec import Body, Operation, Parameter, PathItem, Schema, Spec, ref_name
 
 _IMPORTS = {
     "collections.abc": ("Callable", "Sequence"),
-    "dataclasses": ("dataclass",),
+    "dataclasses": ("dataclass", "field"),
     "typing": ("Final", "Generic", "Literal", "Never", "TypeAlias", "TypeVar"),
     "urllib.parse": ("quote", "urlencode"),
 }
@@ -30,9 +30,10 @@ class Request:
     #: Filled in and percent-encoded.
     path: str
     query: tuple[tuple[str, str], ...] = ()
-    headers: tuple[tuple[str, str], ...] = ()
+    #: Kept out of ``repr``, as ``body`` is: either may hold a caller's secret.
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     #: The JSON body.
-    body: bytes | None = None
+    body: bytes | None = field(default=None, repr=False)
     #: The media type of a body that is not JSON: the caller sends the content itself.
     upload: str | None = None
 

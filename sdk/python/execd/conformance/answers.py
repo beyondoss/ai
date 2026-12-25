@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 
-from beyond_execd import JobEnd, JobInfo, JobLost, PtyInfo
+from beyond_execd._models_old import JobEnd, JobInfo, JobLost, PtyInfo
 
 Answer = dict[str, object]
 

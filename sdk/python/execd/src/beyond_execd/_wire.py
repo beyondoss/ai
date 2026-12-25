@@ -11,7 +11,7 @@ from typing import Any, Callable, Generic, Sequence, TypeGuard, TypeVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import _kernel as K
-from .errors import (
+from ._errors_old import (
     AuthError,
     EndpointError,
     InvalidRequestError,
@@ -22,7 +22,7 @@ from .errors import (
     TransportError,
     with_answer,
 )
-from .models import (
+from ._models_old import (
     ExecResult,
     Exit,
     Frame,

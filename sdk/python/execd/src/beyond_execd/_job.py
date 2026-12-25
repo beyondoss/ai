@@ -10,8 +10,8 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from . import _kernel as K
-from .errors import InvalidRequestError, OutputLostError
-from .models import (
+from ._errors_old import InvalidRequestError, OutputLostError
+from ._models_old import (
     Chunk,
     JobEnd,
     JobEndFrame,

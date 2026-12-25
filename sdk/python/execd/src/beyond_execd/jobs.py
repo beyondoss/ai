@@ -35,13 +35,12 @@ from typing import (
 
 from . import _jobs, _wire
 from . import _kernel as K
+from ._errors_old import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
 from ._held import Term
 from ._job import Shaper, cursor_of, info_of, split_cursor
 from ._jobcalls import AsyncJobCalls, JobCalls
 from ._match import Search
-from .atransport import AsyncJobTransport
-from .errors import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
-from .models import (
+from ._models_old import (
     Chunk,
     Collected,
     JobEnd,
@@ -53,6 +52,7 @@ from .models import (
     StdinWritten,
     Survivor,
 )
+from .atransport import AsyncJobTransport
 from .transport import JobTransport
 
 Gaps = Literal["report", "error"]

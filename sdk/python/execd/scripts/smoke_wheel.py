@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import beyond_execd
-from beyond_execd import HttpTransport, Job, _kernel
+from beyond_execd import _kernel
 from beyond_execd._jobcalls import JobCalls
+from beyond_execd.jobs import Job
+from beyond_execd.transport import HttpTransport
 
 MARK = "00ff1a"
 OUTPUT = b"0123456789"
