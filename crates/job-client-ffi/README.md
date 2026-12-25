@@ -2,7 +2,7 @@
 
 The job client's kernel (`crates/job-client`) behind a C ABI, for the SDKs that cannot link Rust: one WASM module for
 TypeScript (`sdk/ts/sandbox/src/kernel/wasm.ts`, inlined as base64) and one native library for Python's `ctypes`
-(`sdk/python/sandbox/src/beyond_sandbox/_kernel.py`; the shell is `_held.py`).
+(`sdk/python/execd/src/beyond_execd/_kernel.py`; the shell is `_async/follow.py`).
 
 It holds **no logic**. Each export decodes its bytes, makes one call into the proven function, and encodes the answer.
 `tests/no_decision.rs` fails if a source here grows a branch, a loop, a comparison, arithmetic, a three-digit number or a
@@ -40,8 +40,8 @@ A write's event is tagged `Go` 0, `Answered` 1 (`status u16, retry_after_s u32, 
 `sdk/ts/sandbox/src/kernel/wasm.ts` and `kernel.src.sha256` (the hash of this crate's and the kernel's sources). The
 TypeScript test `kernel.test.ts` fails when a source changed and `build.sh` did not run; CI runs `build.sh --check`, which
 rebuilds and fails when the committed bytes differ. `build-native.sh` builds the same crate as a native `cdylib` for Python's `ctypes`
-(`sdk/python/sandbox/src/beyond_sandbox/_native/`, untracked, with the same source hash beside it; `mise run build:py-kernel`).
-A wheel build (`sdk/python/sandbox/hatch_build.py`, run by cibuildwheel in `.github/workflows/sdk-python-wheels.yml`) runs the
+(`sdk/python/execd/src/beyond_execd/_native/`, untracked, with the same source hash beside it; `mise run build:py-kernel`).
+A wheel build (`sdk/python/execd/hatch_build.py`, run by cibuildwheel in `.github/workflows/sdk-python-wheels.yml`) runs the
 same script for each platform: linux x86_64 and aarch64 (manylinux and musllinux), macOS x86_64 and arm64, windows x86_64.
 `source-hash.sh` is the one definition of the hash; `kernel.test.ts` and `tests/test_kernel.py` recompute it.
 
