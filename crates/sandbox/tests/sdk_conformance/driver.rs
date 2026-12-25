@@ -17,7 +17,7 @@ use beyond_sandbox::exec::CommandRunner;
 use beyond_sandbox::exec_endpoint::HttpExecRunner;
 use beyond_sandbox::exec_endpoint::jobs::{
     JobEnd, JobError, JobEvent, JobId, JobNotify, JobScope, JobSpec, JobStatus, PtyInfo, PtySize,
-    Stream,
+    StdinWrite, Stream,
 };
 use beyond_sandbox::exec_endpoint::jobs_native::NativeJobs;
 use beyond_sandbox::fs::shell::{Capabilities, SearchEngine};
@@ -912,7 +912,11 @@ impl Driver {
             u64_arg(req, "at")?.ok_or_else(|| err("invalid_request", "`at` must be a count"))?;
         let data = bytes_arg(req, "data_b64")?;
         let eof = flag(req, "eof")?;
-        match self.jobs()?.write_stdin(&scope, &id, at, &data, eof).await {
+        let write = StdinWrite {
+            eof,
+            ..StdinWrite::at(at, &data)
+        };
+        match self.jobs()?.write_stdin(&scope, &id, write).await {
             Ok(w) => {
                 let mut v = json!({ "written": w.written });
                 if w.closed {

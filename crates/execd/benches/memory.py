@@ -30,8 +30,9 @@ import urllib.request
 
 # KiB of Pss, all execd's processes: the p95 (the highest) of 10 runs on the CI runner (ubuntu-24.04, x86_64,
 # 2026-12-22) plus 10%. The ten: idle 4684 to 4692, after the burst 7224 to 7784, after the reads 7616 to 8156.
-# 2 MiB held on purpose in `main` puts all three over.
-GATE_LIMITS = {"idle": 5161, "after_burst": 8562, "after_reads": 8971}
+# 2 MiB held on purpose in `main` puts all three over. Idle was lowered with `start.ld` (2604 to 2608 on E2B, five
+# runs, plus 11%), so that a list gone stale is told here.
+GATE_LIMITS = {"idle": 2900, "after_burst": 8562, "after_reads": 8971}
 # KiB under which a sum is not execd: the lookup missed it.
 GATE_FLOOR = 2048
 # The section `cold.ld` links the counting routes into, apart from what a busy sandbox runs. Its globs match symbol
@@ -409,6 +410,8 @@ def main():
     moved = section_size(a.bin, COLD_SECTION) if "gate" in res else COLD_FLOOR
     if "gate" in res:
         print(f"gate: {COLD_SECTION}: {moved} bytes, at least {COLD_FLOOR}{'  UNDER: cold.ld moves nothing' if moved < COLD_FLOOR else ''}")
+    if "idle" in over:
+        print("gate: idle: if start-up code was added or renamed, `mise run execd:start-layout` writes start.ld again")
     if over or moved < COLD_FLOOR:
         sys.exit(1)
 

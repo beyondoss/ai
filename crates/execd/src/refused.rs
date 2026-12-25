@@ -57,6 +57,10 @@ pub(crate) enum Refused {
     StdinClosed {
         written: u64,
     },
+    /// The write does not name the stdin's fence, or a later take overtook this one.
+    StaleWriter {
+        written: u64,
+    },
     NoStdin,
     /// The terminal hung up; a write says how much of the stream landed, a resize has nothing to say.
     HungUp {
@@ -107,6 +111,7 @@ impl Refused {
             | Self::Exists
             | Self::Gap { .. }
             | Self::StdinClosed { .. }
+            | Self::StaleWriter { .. }
             | Self::NoStdin
             | Self::HungUp { .. }
             | Self::NoTerminal
@@ -142,6 +147,7 @@ impl Refused {
             Self::Exists => "job_exists",
             Self::Gap { .. } => "gap",
             Self::StdinClosed { .. } => "stdin_closed",
+            Self::StaleWriter { .. } => "stale_writer",
             Self::NoStdin => "no_stdin",
             Self::HungUp { .. } => "terminal_hung_up",
             Self::NoTerminal => "no_terminal",
@@ -186,6 +192,7 @@ impl Refused {
             Self::Exists => "the job exists".into(),
             Self::Gap { .. } => "gap".into(),
             Self::StdinClosed { .. } => "stdin is closed".into(),
+            Self::StaleWriter { .. } => "another writer has the job's stdin".into(),
             Self::NoStdin => "the job has no stdin".into(),
             Self::HungUp { .. } => "the terminal hung up".into(),
             Self::NoTerminal => "the job has no terminal".into(),
@@ -229,7 +236,9 @@ impl Refused {
     /// How much of the stream landed, for the refusals that say so.
     pub(crate) fn written(&self) -> Option<u64> {
         match self {
-            Self::Gap { written } | Self::StdinClosed { written } => Some(*written),
+            Self::Gap { written }
+            | Self::StdinClosed { written }
+            | Self::StaleWriter { written } => Some(*written),
             Self::HungUp { written } | Self::Stalled { written } => *written,
             _ => None,
         }
@@ -247,7 +256,9 @@ impl Refused {
     fn body(&self) -> Value {
         let error = self.sentence();
         match self {
-            Self::Gap { written } => json!({ "written": written, "error": error }),
+            Self::Gap { written } | Self::StaleWriter { written } => {
+                json!({ "written": written, "error": error })
+            }
             Self::StdinClosed { written } => {
                 json!({ "written": written, "closed": true, "error": error })
             }

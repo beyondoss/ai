@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use beyond_sandbox::exec_endpoint::conditional::FileRequest;
-use beyond_sandbox::exec_endpoint::jobs::{JobId, JobScope, JobSpec, JobStatus, READ_MAX};
+use beyond_sandbox::exec_endpoint::jobs::{
+    JobError, JobId, JobScope, JobSpec, JobStatus, READ_MAX, StdinWrite,
+};
 use beyond_sandbox::fs::shell::{Capabilities, SearchEngine, ShellFs};
 use beyond_sandbox::fs::{FileKind, FsBackend, FsError, SearchQuery};
 use beyond_sandbox::{HttpExec, Sandbox, TokenSource};
@@ -326,8 +328,11 @@ pub struct JobWriteArgs {
     /// The job's id; it must have been started with `stdin_open`.
     id: String,
     /// The position in the job's input stream of the first byte of this write: 0 for the first
-    /// write, then the previous `written`. A repeat of a write applies nothing twice.
-    at: u64,
+    /// write, then the previous `written`. A repeat of a write applies nothing twice. Leave it out
+    /// to take the input over from another client and write where it stands.
+    at: Opt<u64>,
+    /// The `fence` an earlier write returned, if it returned one.
+    fence: Opt<u64>,
     /// Text to write.
     content: Opt<String>,
     /// Bytes to write, base64, instead of `content`. At most 128 KiB.
@@ -1048,11 +1053,11 @@ impl SandboxMcp {
 
     #[tool(
         name = "job_write",
-        description = "Write to the standard input of a job started with stdin_open. `at` is the position in the input stream of the first byte (0, then the previous `written`), so repeating a call changes nothing. Returns written (how much input the job has taken) and closed. With eof the job's input is closed after the write. Not found, a job with no stdin, or a closed input are errors.",
+        description = "Write to the standard input of a job started with stdin_open. `at` is the position in the input stream of the first byte (0, then the previous `written`), so repeating a call changes nothing; leave it out to take the input over from another client and write where it stands. Returns written (how much input the job has taken), closed, and after a takeover fence, to pass to the next writes. With eof the job's input is closed after the write. Not found, a job with no stdin, or a closed input are errors.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -1889,26 +1894,39 @@ impl SandboxMcp {
         let w = t
             .sandbox
             .jobs()?
-            .write_stdin(&scope, &id, a.at, &data, a.eof.unwrap_or(false))
+            .write_stdin(
+                &scope,
+                &id,
+                StdinWrite {
+                    at: a.at.into_inner(),
+                    data: &data,
+                    eof: a.eof.unwrap_or(false),
+                    fence: a.fence.into_inner(),
+                    ..StdinWrite::default()
+                },
+            )
             .await
             .map_err(|e| {
                 use std::io::ErrorKind::{BrokenPipe, InvalidInput, NotFound, TimedOut};
                 match e.kind() {
                     NotFound => ToolError::new("not_found", e.to_string()),
+                    BrokenPipe if matches!(JobError::of(&e), Some(JobError::StdinTaken { .. })) => {
+                        ToolError::new("conflict", format!("{e}: leave out `at` to take it over"))
+                    }
                     // A job without stdin is a condition of the job; a write over the limit (or a
                     // terminal's refusal of `eof`) is the caller's request.
-                    InvalidInput
-                        if beyond_sandbox::exec_endpoint::jobs::JobError::of(&e).is_none() =>
-                    {
-                        ToolError::invalid(e.to_string())
-                    }
+                    InvalidInput if JobError::of(&e).is_none() => ToolError::invalid(e.to_string()),
                     BrokenPipe | TimedOut | InvalidInput => {
                         ToolError::new("conflict", e.to_string())
                     }
                     _ => ToolError::from(e),
                 }
             })?;
-        Ok(json!({ "written": w.written, "closed": w.closed }))
+        let mut out = json!({ "written": w.written, "closed": w.closed });
+        if let Some(f) = w.fence {
+            out["fence"] = json!(f);
+        }
+        Ok(out)
     }
 
     async fn do_job_signal(&self, a: JobSignalArgs) -> Out {

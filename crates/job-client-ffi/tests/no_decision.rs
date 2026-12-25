@@ -52,7 +52,7 @@ fn body<'a>(code: &'a str, signature: &str) -> &'a str {
 
 /// What this crate may call as a method: the codec's own plumbing. A decision is a method (`max`, `min`,
 /// `then`, `cmp`, `saturating_sub`, `clamp`, `contains`, `is_empty`...), so none of them is here.
-const METHODS: [&str; 45] = [
+const METHODS: [&str; 46] = [
     // The reader's and writer's own helpers (`codec.rs`), each a decode of one tagged field.
     "u8",
     "u16",
@@ -60,6 +60,7 @@ const METHODS: [&str; 45] = [
     "i32",
     "u64",
     "flag",
+    "opt_u64",
     "mode",
     "mark",
     "scope",

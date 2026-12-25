@@ -140,7 +140,7 @@ it is trying. A busy endpoint (429, 502 to 504) is waited out.
 
 Job errors: `JobGoneError`, `JobExistsError`, `KeyConflictError`, `JobRunningError`,
 `DiskFullError`, `OutputLostError` (with `gaps: "error"`), `SandboxGoneError`, `SessionEndedError`,
-`StdinClosedError` and `StdinGapError`.
+`StdinClosedError`, `StdinTakenError` and `StdinGapError`.
 
 ## Job ids and reruns
 
@@ -231,10 +231,16 @@ read; to stop waiting, pass `signal`. The call ends with `StdinAbortedError`, an
 - `exact: true` means nothing was sent.
 - `exact: false` means `written` is a lower bound; `position()` asks the sandbox.
 
-The next `write` asks where the stream is and goes on from there, after the bytes already taken. A
-terminal keeps taking the bytes it was handed; until it has, `write` is `ConflictError`.
+The next `write` takes the stream and goes on from where it then stands, after the bytes already
+taken. Nothing of the stopped write can land later. On a terminal it first waits until the program
+has read what the terminal was already handed. A write whose connection was cut is sent again from
+the first byte the sandbox does not hold.
 
-What a write does after a **cut connection** is being changed; do not build on it yet.
+One handle writes at a time. A handle from `get` or `resume`, or one whose last write failed, takes
+the stream before it writes. If another handle has taken it since, the call is `StdinTakenError`:
+`written` is how many bytes of it landed for certain, and the next `write` takes the stream back.
+`position()` only reads. An `execd` that cannot hand the stream over is `NotOfferedError`, and
+nothing is sent.
 
 ## Search and count logs
 

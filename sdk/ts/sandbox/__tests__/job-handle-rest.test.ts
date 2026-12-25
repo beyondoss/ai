@@ -437,7 +437,7 @@ d(
     );
 
     it(
-      "a terminal that is not reading takes a stopped write later, and no other write before that",
+      "a terminal that is not reading takes a stopped write later, and the next write waits for that",
       async () => {
         const sb = await connect(scope());
         const size = 32 * 1024;
@@ -451,13 +451,8 @@ d(
           signal: AbortSignal.timeout(500),
         }).then(() => "resolved", (e: unknown) => e);
         expect(e).toBeInstanceOf(StdinAbortedError);
-        await expect(job.stdin.write("b")).rejects.toMatchObject({
-          kind: "conflict",
-        });
-        await expect.poll(() => job.stdin.position(), { timeout: 10_000 }).toBe(
-          size,
-        );
         await job.stdin.write("b");
+        expect(await job.stdin.position()).toBe(size + 1);
         await job.waitForOutput("32769", { timeoutMs: 10_000 });
       },
       30_000,

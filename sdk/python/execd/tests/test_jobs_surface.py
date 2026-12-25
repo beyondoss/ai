@@ -28,11 +28,13 @@ from beyond_execd import (
     JobKilled,
     JobRunningError,
     KeyConflictError,
+    NotOfferedError,
     OutputLostError,
     OutputTooLargeError,
     PtySize,
     RequestTimeoutError,
     Sandbox,
+    StdinTakenError,
     StdinTimeoutError,
     WaitTimeoutError,
 )
@@ -142,7 +144,7 @@ def test_every_call_of_a_handle_carries_its_mark() -> None:
         elif seen.method == "PATCH":
             conn.answer(json.dumps(row()).encode())
         elif path(seen).endswith("/stdin"):
-            conn.answer(b'{"written":1}')
+            conn.answer(b'{"written":1,"fence":1}')
         else:
             conn.answer(b"", 204)
         return True
@@ -156,7 +158,7 @@ def test_every_call_of_a_handle_carries_its_mark() -> None:
         job.stdin.write_at(0, b"x")
         job.remove()
     changed = [s for s in server.requests if s.method != "GET"]
-    assert len(changed) == 6
+    assert len(changed) == 7  # the write takes the stream first
     for s in changed:
         said = query(s).get("mark") or json.loads(s.body or b"{}").get("mark")
         assert said == MARK, f"{s.method} {s.target} carries no mark"
@@ -399,10 +401,20 @@ class Stdin:
         self.data = bytearray()
         self.delay = delay
         self.take = take
+        self.fence: int | None = None
 
     def __call__(self, conn: Conn, seen: Seen) -> bool:
-        at = int(query(seen)["at"])
         time.sleep(self.delay)
+        asked = query(seen)
+        if asked.get("take") == "true":
+            self.fence = (self.fence or 0) + 1
+            taken = {"written": len(self.data), "fence": self.fence}
+            conn.answer(json.dumps(taken).encode())
+            return True
+        if asked.get("fence") != (None if self.fence is None else str(self.fence)):
+            conn.answer(error_body("stale_writer", written=len(self.data)), 409)
+            return True
+        at = int(asked["at"])
         fresh = seen.body[max(0, len(self.data) - at) :] if at <= len(self.data) else b""
         if self.take is not None:
             fresh = fresh[: max(0, self.take - len(self.data))]
@@ -456,7 +468,36 @@ def test_a_write_past_its_time_limit_says_how_much_the_job_took() -> None:
         assert job.stdin.position() == 3
 
 
-def test_a_cancelled_write_asks_for_the_position_before_the_next() -> None:
+def test_a_handle_that_does_not_know_the_position_takes_the_stream_once() -> None:
+    stdin = Stdin()
+    stdin.data += b"theirs;"
+    with fake(jobs_endpoint(stdin)) as server:
+        sb = client(server.url)
+        job, other = sb.jobs.get("j"), sb.jobs.get("j")
+        assert job.stdin.position() == 7
+        job.stdin.write(b"a")
+        job.stdin.write(b"b")
+        assert [query(s).get("take") for s in writes(server)] == [None, "true", None, None]
+        other.stdin.write(b"c")
+        with pytest.raises(StdinTakenError) as e:
+            job.stdin.write(b"lost")
+        assert (e.value.written, e.value.position) == (0, 10)
+        assert job.stdin.position() == 10
+        job.stdin.write(b"d")
+    assert bytes(stdin.data) == b"theirs;abcd"
+
+
+def test_an_execd_that_cannot_give_the_stream_is_told_apart() -> None:
+    def old(conn: Conn, seen: Seen) -> bool:
+        conn.answer(error_body("unknown_field"), 400)
+        return True
+
+    with fake(jobs_endpoint(old)) as server, pytest.raises(NotOfferedError):
+        client(server.url).jobs.get("j").stdin.write(b"a")
+    assert [s.body for s in writes(server)] == [b""]
+
+
+def test_a_cancelled_write_is_followed_by_one_that_takes_the_stream() -> None:
     stdin = Stdin()
     release = threading.Event()
 
@@ -470,7 +511,7 @@ def test_a_cancelled_write_asks_for_the_position_before_the_next() -> None:
     async def main(url: str) -> None:
         sb = aclient(url)
         job = await sb.jobs.get("j")
-        await job.stdin.position()
+        assert await job.stdin.position() == 0
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.5):
                 await job.stdin.write(b"abc")
@@ -547,6 +588,9 @@ def test_stdin_kill_and_a_reused_id(execd_url: str) -> None:
 
 def test_a_terminal_job(execd_url: str) -> None:
     term = real(execd_url).jobs.start(["sh"], pty=PtySize(80, 24))
+    with pytest.raises(InvalidRequestError) as no_end:
+        term.stdin.close()
+    assert no_end.value.api_code == "terminal_has_no_eof"
     term.resize(100, 30)
     term.stdin.write("stty size; exit\n")
     assert term.wait_for_output("30 100", timeout=10)

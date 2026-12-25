@@ -1,6 +1,11 @@
 import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { ConflictError, StdinAbortedError } from "../src/errors.js";
+import {
+  ConflictError,
+  NotOfferedError,
+  StdinAbortedError,
+  StdinTakenError,
+} from "../src/errors.js";
 import { HttpTransport } from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
 import { Job, PtyJob } from "../src/job.js";
@@ -12,14 +17,16 @@ const MARK = "m1";
 const text = (s: Seen) =>
   Buffer.from((s.body.job as { data: string }).data, "base64").toString();
 
-interface Write {
-  at: number;
-  data: string;
-  eof: boolean;
-}
+type Write = { at: number; data: string; eof: boolean } | { take: true };
 
 /** How the fake answers one stdin request: a position, or nothing at all (a job that reads nothing). */
-type Answer = number | "hang" | "busy" | "unauthorized";
+type Answer =
+  | number
+  | "hang"
+  | "busy"
+  | "unauthorized"
+  | "stale"
+  | "unknown-parameter";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -34,8 +41,10 @@ async function rig(
   const hung: ServerResponse[] = [];
   let closed = 0;
   const e = await fakeEndpoint((seen, res) => {
-    const job = seen.body.job as { at: number; eof: boolean };
-    const w = { at: job.at, data: text(seen), eof: job.eof };
+    const job = seen.body.job as { at: number; eof: boolean; take?: boolean };
+    const w: Write = job.take
+      ? { take: true }
+      : { at: job.at, data: text(seen), eof: job.eof };
     writes.push(w);
     const a = answers(w, writes.length);
     if (a === "hang") {
@@ -43,7 +52,10 @@ async function rig(
       res.on("close", () => closed++);
     } else if (a === "busy") refused(res, 503, "overloaded");
     else if (a === "unauthorized") refused(res, 401, "unauthorized");
-    else json(res, 200, { written: a });
+    else if (a === "stale") {
+      refused(res, 409, "stale_writer", "stale_writer", { written: 9 });
+    } else if (a === "unknown-parameter") refused(res, 400, "invalid_request");
+    else json(res, 200, { written: a, ...(job.take ? { fence: 1 } : {}) });
   });
   closers.push(e.close);
   const k = await Kernel.load();
@@ -71,6 +83,10 @@ function abortWhen(seen: () => boolean): AbortSignal {
   look();
   return c.signal;
 }
+
+/** Holds the write of "a"; takes every other one whole. */
+const holdA = (w: Write): Answer =>
+  "take" in w ? 0 : w.data === "a" ? "hang" : w.at + w.data.length;
 
 const rejection = (p: Promise<unknown>): Promise<unknown> =>
   p.then(() => "resolved", (e: unknown) => e);
@@ -110,7 +126,9 @@ describe("a stdin call whose signal aborts", () => {
     "before anything is sent: exactly nothing, and the position stands",
     T,
     async () => {
-      const { job, writes } = await rig((w) => w.at + w.data.length);
+      const { job, writes } = await rig((w) =>
+        "take" in w ? 0 : w.at + w.data.length
+      );
       const e = await rejection(
         job.stdin.write("hello", { signal: AbortSignal.abort() }),
       );
@@ -126,7 +144,7 @@ describe("a stdin call whose signal aborts", () => {
   );
 
   it(
-    "`written` counts what the sandbox said it took of this call, and the next write asks where the stream is",
+    "`written` counts what the sandbox said it took of this call, and the next write takes the stream",
     T,
     async () => {
       const { job, writes } = await rig((_, n) =>
@@ -141,7 +159,7 @@ describe("a stdin call whose signal aborts", () => {
       expect(e).toMatchObject({ written: 3, exact: false });
       await job.stdin.write("XY");
       expect(writes.slice(3)).toEqual([
-        { at: 0, data: "", eof: false },
+        { take: true },
         { at: 15, data: "XY", eof: false },
       ]);
     },
@@ -164,9 +182,7 @@ describe("a stdin call whose signal aborts", () => {
     "writes queued behind it fail and send nothing, as behind a failed one",
     T,
     async () => {
-      const { job, writes } = await rig((w) =>
-        w.data === "a" ? "hang" : w.at + w.data.length
-      );
+      const { job, writes } = await rig((w) => holdA(w));
       const signal = abortWhen(() => writes.length === 1);
       const all = [
         rejection(job.stdin.write("a", { signal })),
@@ -187,9 +203,7 @@ describe("a stdin call whose signal aborts", () => {
     "aborted while it waits its turn: ends at once, the one ahead is untouched, those behind are not sent",
     T,
     async () => {
-      const { job, writes } = await rig((w) =>
-        w.data === "a" ? "hang" : w.at + w.data.length
-      );
+      const { job, writes } = await rig((w) => holdA(w));
       const ahead = new AbortController();
       const first = rejection(job.stdin.write("a", { signal: ahead.signal }));
       await until(() => writes.length === 1);
@@ -201,7 +215,7 @@ describe("a stdin call whose signal aborts", () => {
       expect(String(await third)).toContain("not sent");
       ahead.abort();
       expect(await first).toBeInstanceOf(StdinAbortedError);
-      expect(writes.map((w) => w.data)).toEqual(["a"]);
+      expect(writes).toEqual([{ at: 0, data: "a", eof: false }]);
     },
   );
 
@@ -209,9 +223,7 @@ describe("a stdin call whose signal aborts", () => {
     "a call made after a queued abort still waits its turn, and then goes",
     T,
     async () => {
-      const { job, writes, hung } = await rig((w) =>
-        w.data === "a" ? "hang" : w.at + w.data.length
-      );
+      const { job, writes, hung } = await rig((w) => holdA(w));
       const first = job.stdin.write("a");
       await until(() => writes.length === 1);
       expect(
@@ -227,7 +239,7 @@ describe("a stdin call whose signal aborts", () => {
   );
 
   it(
-    "a handle from `get` that was stopped while asking where the stream is sent none of its bytes",
+    "a handle from `get` that was stopped while taking the stream sent none of its bytes",
     T,
     async () => {
       const { job, writes } = await rig(() => "hang", { fromGet: true });
@@ -237,17 +249,17 @@ describe("a stdin call whose signal aborts", () => {
         }),
       );
       expect(e).toMatchObject({ written: 0, exact: true });
+      expect(writes).toEqual([{ take: true }]);
     },
   );
 
   it(
-    "a terminal is refused further writes until it has taken all of the stopped one",
+    "a terminal's next write takes the stream, waiting while the terminal is stalled",
     T,
     async () => {
-      let taken = 2;
       const { job, writes } = await rig(
         (w, n) =>
-          n === 1 ? "hang" : w.data === "" ? taken : w.at + w.data.length,
+          n === 1 ? "hang" : n < 4 ? "busy" : "take" in w ? 5 : w.at + 1,
         { pty: true },
       );
       await rejection(
@@ -255,14 +267,61 @@ describe("a stdin call whose signal aborts", () => {
           signal: abortWhen(() => writes.length === 1),
         }),
       );
-      const early = await rejection(job.stdin.write("x"));
-      expect(early).toBeInstanceOf(ConflictError);
-      expect(String(early)).toContain("still be taking");
-      expect(writes.map((w) => w.data)).toEqual(["hello", ""]);
-      expect(await job.stdin.position()).toBe(2);
-      taken = 5;
       await job.stdin.write("x");
-      expect(writes.at(-1)).toEqual({ at: 5, data: "x", eof: false });
+      expect(writes.slice(1)).toEqual([
+        { take: true },
+        { take: true },
+        { take: true },
+        { at: 5, data: "x", eof: false },
+      ]);
+    },
+  );
+
+  it(
+    "`position()` only reads, and another writer's stream is its answer too",
+    T,
+    async () => {
+      const { job, writes } = await rig((_, n) => n === 1 ? 4 : "stale", {
+        fromGet: true,
+      });
+      expect(await job.stdin.position()).toBe(4);
+      expect(await job.stdin.position()).toBe(9);
+      expect(writes).toEqual([
+        { at: 0, data: "", eof: false },
+        { at: 0, data: "", eof: false },
+      ]);
+    },
+  );
+
+  it(
+    "a write another writer took over says so and how much landed, and the next one takes it back",
+    T,
+    async () => {
+      const { job, writes } = await rig((w, n) =>
+        n === 1 ? 2 : n === 2 ? "stale" : "take" in w ? 9 : w.at + w.data.length
+      );
+      const e = await rejection(job.stdin.write("abcd"));
+      expect(e).toBeInstanceOf(StdinTakenError);
+      expect(e).toMatchObject({ written: 2, position: 9 });
+      await job.stdin.write("XY");
+      expect(writes.slice(2)).toEqual([
+        { take: true },
+        { at: 9, data: "XY", eof: false },
+      ]);
+    },
+  );
+
+  it(
+    "an execd that does not know `take` is not offered it, and gets no byte",
+    T,
+    async () => {
+      const { job, writes } = await rig(() => "unknown-parameter", {
+        fromGet: true,
+      });
+      await expect(job.stdin.write("x")).rejects.toBeInstanceOf(
+        NotOfferedError,
+      );
+      expect(writes).toEqual([{ take: true }]);
     },
   );
 
@@ -271,14 +330,14 @@ describe("a stdin call whose signal aborts", () => {
     T,
     async () => {
       const { job, writes } = await rig((w, n) =>
-        n === 1 ? 2 : n === 2 ? "unauthorized" : w.data === "" ? 2 : 4
+        n === 1 ? 2 : n === 2 ? "unauthorized" : "take" in w ? 2 : 4
       );
       await expect(job.stdin.write("abcd")).rejects.toMatchObject({
         kind: "auth",
       });
       await job.stdin.write("XY");
       expect(writes.slice(2)).toEqual([
-        { at: 0, data: "", eof: false },
+        { take: true },
         { at: 2, data: "XY", eof: false },
       ]);
     },

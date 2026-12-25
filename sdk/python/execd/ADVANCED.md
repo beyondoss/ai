@@ -118,6 +118,17 @@ term.stdin.write("stty size; exit\n")
 print(term.collect(text=True).output)
 ```
 
+## Writing to a job's stdin
+
+`write` waits as long as the job takes to read. With a `timeout`, `StdinTimeoutError.written` says how
+many bytes of that write the job took. A write whose connection was cut is sent again from the first
+byte the sandbox does not hold.
+
+One handle writes at a time. A handle from `get` or `resume`, or one whose last write failed, takes
+the stream before it writes: it goes on from where the stream then stands, and nothing of an earlier
+write can land later. The handle it was taken from gets `StdinTakenError` on its next write, and the
+write after that takes the stream back. `position()` only reads.
+
 ## Held jobs
 
 A job outlives your program. With `hold=True` it does not: the sandbox kills it when the

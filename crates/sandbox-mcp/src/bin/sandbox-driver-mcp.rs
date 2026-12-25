@@ -334,6 +334,8 @@ struct Held {
     mark: String,
     pid: u64,
     written: Option<u64>,
+    /// What the tool returned when it took the input over; every later write passes it.
+    fence: Option<u64>,
 }
 
 impl Mcp {
@@ -1094,6 +1096,7 @@ impl Mcp {
                     mark: r["mark"].as_str().unwrap_or("").to_string(),
                     pid: r["pgid"].as_u64().unwrap_or(0),
                     written: flag(req, "stdin")?.then_some(0),
+                    fence: None,
                 };
                 let out = json!({ "id": id, "pid": held.pid, "mark": held.mark });
                 self.hold(req, held)?;
@@ -1116,6 +1119,7 @@ impl Mcp {
                         mark: mark.clone(),
                         pid: 0,
                         written: None,
+                        fence: None,
                     },
                 )?;
                 Ok(json!({ "id": id, "mark": mark }))
@@ -1281,15 +1285,14 @@ impl Mcp {
                         flag(req, "eof")?,
                     ),
                     "handle_stdin_end" => (None, String::new(), true),
-                    _ => (Some(0), String::new(), false),
+                    _ => (h.written, String::new(), false),
                 };
-                let at = match at.or(h.written) {
-                    Some(at) => at,
-                    None => self.stdin_write(&h, 0, "", false).await?.0,
-                };
-                let (written, closed) = self.stdin_write(&h, at, &data, eof).await?;
+                // Not known: the tool takes the input over and writes where it stands.
+                let at = at.or(h.written);
+                let (written, closed, fence) = self.stdin_write(&h, at, &data, eof).await?;
                 if let Some(held) = self.handles.lock().unwrap().get_mut(str_arg(req, "h")?) {
                     held.written = Some(written);
+                    held.fence = fence;
                 }
                 Ok(match op {
                     "handle_stdin_write" if req["at"].is_null() => json!({ "written": written }),
@@ -1305,10 +1308,10 @@ impl Mcp {
     async fn stdin_write(
         &self,
         h: &Held,
-        at: u64,
+        at: Option<u64>,
         data_b64: &str,
         eof: bool,
-    ) -> Result<(u64, bool), Value> {
+    ) -> Result<(u64, bool, Option<u64>), Value> {
         let r = self
             .tool(
                 "job_write",
@@ -1316,6 +1319,7 @@ impl Mcp {
                     ("scope", json!(h.scope)),
                     ("id", json!(h.id)),
                     ("at", json!(at)),
+                    ("fence", json!(h.fence)),
                     ("content_base64", json!(data_b64)),
                     ("eof", json!(eof)),
                 ]),
@@ -1324,6 +1328,7 @@ impl Mcp {
         Ok((
             r["written"].as_u64().unwrap_or(0),
             r["closed"] == json!(true),
+            r["fence"].as_u64(),
         ))
     }
 

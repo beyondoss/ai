@@ -83,6 +83,7 @@ ErrorCode = Literal[
     "search_busy",
     "session_ended",
     "spawn_failed",
+    "stale_writer",
     "stdin_closed",
     "stdin_timeout",
     "survivors",
@@ -623,6 +624,34 @@ class StdinGapError(ConflictError):
         super().__init__(message, code=code, status=status, retry_after=retry_after)
 
 
+class StdinTakenError(ConflictError):
+    """Another writer took the job's stdin. Nothing more of this write lands.
+
+    Another handle or process wrote to it after losing track of an earlier write. The next ``write``
+    of this handle takes the stream back.
+
+    Attributes:
+        written: How many bytes of this write the job is known to have taken.
+        position: How much the job has taken in all, the other writer's included, or ``None``.
+    """
+
+    default_code = "stale_writer"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        written: int = 0,
+        position: int | None = None,
+        code: str | None = None,
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        self.written: Final = written
+        self.position: Final = position
+        super().__init__(message, code=code, status=status, retry_after=retry_after)
+
+
 class TerminalStalledError(ExecdError):
     """The terminal is not being read. The bytes past ``written`` may still land.
 
@@ -794,6 +823,7 @@ CODES: Final[Mapping[str, type[ExecdError]]] = {
     "retiring": BusyError,
     "search_busy": SearchBusyError,
     "spawn_failed": SpawnFailedError,
+    "stale_writer": StdinTakenError,
     "stdin_closed": StdinClosedError,
     "survivors": SurvivorsError,
     "terminal_has_no_eof": InvalidRequestError,
@@ -825,6 +855,7 @@ _HINTS: Final[Mapping[str, str]] = {
     "retain_over_budget": "Ask for fewer retain_bytes, or remove running jobs.",
     "retiring": "Wait for retry_after, then send it again.",
     "search_busy": "Another log search is running: try again.",
+    "stale_writer": "Stop, or write again to take the stream back.",
     "stdin_closed": "Start the job with stdin open, and write before closing it.",
     "too_large": "The command ran. Narrow its output instead of running it again.",
     "too_many_writes": "Wait for earlier writes, then send it again.",
@@ -909,6 +940,8 @@ def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = 
         )
     if cls is StdinClosedError:
         return StdinClosedError(message, written=said.written, code=code, status=status)
+    if cls is StdinTakenError:
+        return StdinTakenError(message, position=said.written, code=code, status=status)
     if cls is StdinGapError:
         return StdinGapError(message, written=said.written, code=code, status=status)
     if cls is TerminalStalledError:

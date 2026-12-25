@@ -491,7 +491,7 @@ would exceed it, so an alternating writer cannot grow an answer), and a job stre
 the answer echoes `stdin: true`. The job holds a `JobStdin`: the pipe behind an async (FIFO) mutex, `written` (a `watch`), a
 cancel token and a waiter count. `write` is positional (`at`): bytes below `written` are skipped, a write ahead waits on the
 `watch` without holding the pipe (so the write that fills the gap can run), then applies under the mutex, advancing `written`
-after every `write(2)`. So writes are ordered, idempotent and exact when cut off. Every decision of the write is the job kernel's (`execd_jobs::stdin_plan`: wait, refuse, already applied, or apply from `written`; `admit_waiter`; `advance`), proven in Verus: bytes below `written` are never applied again (W2a), `written` only grows (W2b) and an apply starts exactly at `written` (W2c); EOF closes only after every byte landed (`remaining`, `closes`), nothing lands on an ended job (W3) or after EOF (W4), a write ahead waits rather than applies (W5), the 17th waiter is refused (W1), and a refused or waiting write is always answered within `stdin_rank` steps (W1-live, `lemma_stdin_progress`). The shell only does the pipe's I/O, the `watch` and the mutex. There is no queue and no polling: a full pipe
+after every `write(2)`. So writes are ordered, idempotent and exact when cut off. Every decision of the write is the job kernel's (`execd_jobs::stdin_plan`: wait, refuse, already applied, or apply from `written`; `admit_waiter`; `advance`), proven in Verus: bytes below `written` are never applied again (W2a), `written` only grows (W2b) and an apply starts exactly at `written` (W2c); EOF closes only after every byte landed (`remaining`, `closes`), nothing lands on an ended job (W3) or after EOF (W4), a write ahead waits rather than applies (W5), the 17th waiter is refused (W1), and a refused or waiting write is always answered within `stdin_rank` steps (W1-live, `lemma_stdin_progress`). The shell only does the pipe's I/O, the `watch` and the mutex. **The fence** (`?take=true`, `?fence=`): execd picks the number. A take raises it (`fence_take`, strictly above, under the `watch`'s lock, so no two takers share one), and `fence_admit` lets a write start only if it names the current one (none only where none was ever given). It is asked again at every wait and before every byte goes to the pipe, so an older waiting write ends as `409 stale_writer`. One writer has the pipe at a time, so what lands never goes back to an older fence (`door_step`), and the take, answering only once it has had the pipe, reads an exact `written`. A pipe job's fence lives beside `written` in execd and goes with its stdin at a restart. There is no queue and no polling: a full pipe
 parks the request on the reactor, `timeout_ms` bounds the wait (short write), a dropped connection cancels it. `WRITE_MAX`
 128 KiB, `WAITERS_MAX` 16 per job (429). The token cancels and the pipe is dropped when the job ends or is removed, so no fd
 outlives the job. The std `Mutex<Job>` is never held across an await.
@@ -512,7 +512,8 @@ timeout, so an idle terminal costs no wakeups, and holds one 64 KiB buffer and a
 The keeper owns the **input count** (`written`): execd sends `Write{at, bytes}`, the keeper plans it with the kernel's
 `stdin_plan` (bytes below `written` are skipped) and answers `Written{n}`, so a write retried across a restart of execd lands
 once. The keeper tries the write on the master as soon as the frame arrives (the master is almost always writable) and
-answers once, with the count that landed; a master that cannot take it yet is written when `poll` says it can. On the shell's exit the keeper drains the master, writes `<spool>/status` (aside and renamed) and sends `Exit`, then ends
+answers once, with the count that landed; a master that cannot take it yet is written when `poll` says it can.
+The stdin fence is the keeper's too: a take sends `Fence{n}` behind every input the older writers sent, and the keeper answers `Fenced{n, written}` once it holds no earlier input (it still types what it was handed), says it again in `Ready`, and a restart of execd reads it there. A take is answered only after `Fenced`, so a number handed out is in the keeper. One not answered may be given again after a restart: the keeper never had it (frames of the old connection are dropped with it), and no `200` carried it, so no writer names it. A keeper older than the fence answers neither, so a take of its terminal is `503` and no number is handed out. On the shell's exit the keeper drains the master, writes `<spool>/status` (aside and renamed) and sends `Exit`, then ends
 when the master reads `EIO` (no slave open anywhere). A restarted execd asks each saved terminal's keeper (`recover`: the
 ledger entry has the keeper's pid and the size): an answer is adopted open at the keeper's size; none is hung up
 (`pty.open: false`; input and resize 409), and a dead keeper's `status` is the shell's real code where a plain job's is lost.
@@ -1512,11 +1513,13 @@ process's resident memory.
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
 that is not there is one: its bytes are gone.
 
-**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so code that sits between
-the functions a busy sandbox runs is paid for whether or not it is called. The code only the two counting routes call
-(`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked into one section after the rest
-(`cold.ld`, passed by `build.rs` on Linux). The names are matched by glob: code renamed out of them costs memory, which
-the `execd memory` check measures, and nothing else.
+**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so where the linker puts
+a function decides what an idle sandbox holds. The functions a start runs, about 0.5 MiB of them, are linked together
+at the front (`start.ld`; left where the compiler put them they held 4 MiB of code idle). It is a list of names, written
+from a traced run by `scripts/start-layout.py` (`mise run execd:start-layout`), never by hand. The code only the two
+counting routes call (`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked after the rest
+(`cold.ld`), by glob. `build.rs` passes both on Linux. A name no longer matched costs memory, which the `execd memory`
+check measures, and nothing else.
 
 **Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one read of a log takes the reader's share over its
 runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such

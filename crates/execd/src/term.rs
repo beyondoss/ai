@@ -52,10 +52,14 @@ const FRAME_MAX: usize = 128 * 1024 + 64;
 const READY: u8 = 1;
 const WRITTEN: u8 = 2;
 const EXIT: u8 = 3;
+/// The keeper to execd: it has the fence, and holds no input of an earlier writer (fence u64, written u64).
+const FENCED: u8 = 4;
 const WRITE: u8 = 16;
 const RESIZE: u8 = 17;
 /// Execd to the keeper: the bytes of output to keep from now on (u64).
 const LIMIT: u8 = 18;
+/// Execd to the keeper: the stdin fence of the writes that follow (u64).
+const FENCE: u8 = 19;
 
 /// A frame, encoded.
 pub(crate) fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -75,6 +79,10 @@ pub(crate) fn write_frame(at: u64, data: &[u8]) -> Vec<u8> {
     p.extend_from_slice(&at.to_le_bytes());
     p.extend_from_slice(data);
     frame(WRITE, &p)
+}
+
+pub(crate) fn fence_frame(fence: u64) -> Vec<u8> {
+    frame(FENCE, &fence.to_le_bytes())
 }
 
 #[allow(
@@ -130,8 +138,13 @@ pub(crate) enum Said {
         pgid: i32,
         written: u64,
         size: Size,
+        fence: Option<u64>,
     },
     Written(u64),
+    Fenced {
+        fence: u64,
+        written: u64,
+    },
     Exit {
         code: i32,
         signal: Option<i32>,
@@ -143,7 +156,7 @@ pub(crate) fn parse_said(tag: u8, p: &[u8]) -> Option<Said> {
     let i32_at = |i: usize| Some(i32::from_le_bytes(p.get(i..i + 4)?.try_into().ok()?));
     let u16_at = |i: usize| Some(u16::from_le_bytes(p.get(i..i + 2)?.try_into().ok()?));
     match tag {
-        READY if p.len() == 17 => Some(Said::Ready {
+        READY if p.len() == 17 || p.len() == 25 => Some(Said::Ready {
             version: p[0],
             pgid: i32_at(1)?,
             written: u64_at(5)?,
@@ -151,6 +164,11 @@ pub(crate) fn parse_said(tag: u8, p: &[u8]) -> Option<Said> {
                 cols: u16_at(13)?,
                 rows: u16_at(15)?,
             },
+            fence: u64_at(17),
+        }),
+        FENCED if p.len() == 16 => Some(Said::Fenced {
+            fence: u64_at(0)?,
+            written: u64_at(8)?,
         }),
         WRITTEN if p.len() == 8 => Some(Said::Written(u64_at(0)?)),
         EXIT if p.len() == 8 => Some(Said::Exit {
@@ -167,6 +185,10 @@ fn ready_frame(pgid: i32, k: &K) -> Vec<u8> {
     p.extend_from_slice(&k.written.to_le_bytes());
     p.extend_from_slice(&k.size.cols.to_le_bytes());
     p.extend_from_slice(&k.size.rows.to_le_bytes());
+    // Only once one was named: a terminal nobody fenced says what it always did.
+    if let Some(fence) = k.fence {
+        p.extend_from_slice(&fence.to_le_bytes());
+    }
     frame(READY, &p)
 }
 
@@ -317,6 +339,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     let mut ready = false;
     let mut want_ready = false;
     let mut pending: Option<(Vec<u8>, usize)> = None;
+    // A `FENCE` not answered yet: input of the writer before it is still on its way to the master.
+    let mut fence_owed = false;
     // A read of the master lands behind the room for its record's header.
     let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let me = rustix::process::getuid();
@@ -411,6 +435,14 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     }
 
     loop {
+        if fence_owed && (pending.is_none() || k.eio) {
+            fence_owed = false;
+            if let Some(fence) = k.fence {
+                let mut p = fence.to_le_bytes().to_vec();
+                p.extend_from_slice(&k.written.to_le_bytes());
+                send(&mut conn, &frame(FENCED, &p));
+            }
+        }
         // What to wait for. A fd with nothing to say costs nothing: there is no timeout but while a delete the
         // disk refused is owed. The master
         // is read once the session holds the slave (before that it may report a hangup), and not once
@@ -630,6 +662,15 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         if before == k.written {
                             send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
                         }
+                    }
+                    Ok(Some((FENCE, p))) if p.len() == 8 => {
+                        let fence = u64::from_le_bytes(p[..8].try_into().unwrap_or([0; 8]));
+                        if event!(KEv::Fence { fence }, &[]) {
+                            return finish();
+                        }
+                        fence_owed = true;
+                        // Answered at once, so a wait for the input ahead of it is not read as a stall.
+                        send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
                     }
                     Ok(Some((LIMIT, p))) if p.len() == 8 => {
                         let limit = u64::from_le_bytes(p[..8].try_into().unwrap_or([0; 8]));
@@ -1132,6 +1173,7 @@ mod tests {
                 version: KEEPER_VERSION,
                 pgid: 1234,
                 written: 0,
+                fence: None,
                 size: Size { cols: 80, rows: 24 }
             })
         );

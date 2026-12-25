@@ -31,7 +31,7 @@ from .errors import UNREADABLE, ProtocolError
 from .models import JobEnd, JobExited, JobKilled, JobLost
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 9
+ABI_VERSION = 10
 #: Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 96
@@ -76,8 +76,10 @@ WRITE_FAULTS = (
     "sandbox_gone",
     "session_ended",
     "cancelled",
+    "stale",
+    "not_offered",
 )
-_WSTATE = 29
+_WSTATE = 40
 
 _LIB_NAMES = {
     "linux": "libjob_client_ffi.so",
@@ -87,6 +89,10 @@ _LIB_NAMES = {
 
 
 # ---- what the kernel is told ------------------------------------------------------------------------
+
+
+def _optional(n: int | None) -> bytes:
+    return b"\0" if n is None else b"\1" + struct.pack("<Q", n)
 
 
 def _mark(hex_: str) -> bytes:
@@ -171,7 +177,13 @@ class WriteEvent:
 
     @staticmethod
     def answered(
-        status: int, retry_after_s: int, *, closed: bool, written: int | None, error: str
+        status: int,
+        retry_after_s: int,
+        *,
+        closed: bool = False,
+        written: int | None = None,
+        fence: int | None = None,
+        error: str = "",
     ) -> bytes:
         """An answer.
 
@@ -183,15 +195,20 @@ class WriteEvent:
             The event, encoded for the kernel.
         """
         head = struct.pack("<BHIBB", 1, status, retry_after_s, 0, closed)
-        found = b"\0" if written is None else b"\1" + struct.pack("<Q", written)
-        return head + found + error.encode("utf-8")[:64]
+        return head + _optional(written) + _optional(fence) + error.encode("utf-8")[:64]
 
 
 @dataclass(frozen=True, slots=True)
 class WriteSend:
-    """Send the write's data from stream position ``at`` to its end."""
+    """Send the write's data from stream position ``at`` to its end, naming ``fence``."""
 
     at: int
+    fence: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class WriteTake:
+    """Take the stream: ask for its next fence and its position."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +229,7 @@ class WriteFail:
     held: int | None
 
 
-WriteAction = Union[WriteSend, WriteSleep, WriteDone, WriteFail]
+WriteAction = Union[WriteSend, WriteTake, WriteSleep, WriteDone, WriteFail]
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,9 +538,20 @@ class Kernel:
         r.o = _STATE
         return next_state, [_action(r) for _ in range(r.u8())]
 
-    def write_state(self, at: int, end: int) -> bytes:
-        """A stdin write of the stream positions ``at`` to ``end``, not yet sent."""
-        return self._call("jc_write_state", struct.pack("<QQ", at, end))
+    def write_state(self, at: int | None, length: int, *, take: bool, fence: int | None) -> bytes:
+        """A stdin write of ``length`` bytes, not yet sent.
+
+        Args:
+            at: Its stream position; ``None``: where the take says the stream stands.
+            length: How many bytes.
+            take: The stream is taken first.
+            fence: What the handle's last take was given.
+
+        Returns:
+            The write's state.
+        """
+        write = _optional(at) + struct.pack("<QB", length, take) + _optional(fence)
+        return self._call("jc_write_state", write)
 
     def write_step(
         self, state: bytes, event: bytes, now_ms: int, draw: int
@@ -535,7 +563,8 @@ class Kernel:
         for _ in range(r.u8()):
             tag = r.u8()
             if tag == 0:
-                actions.append(WriteSend(r.take("<Q")))
+                at, named, fence = r.take("<Q"), r.u8(), r.take("<Q")
+                actions.append(WriteSend(at, fence if named else None))
             elif tag == 1:
                 actions.append(WriteSleep(r.take("<Q")))
             elif tag == 2:
@@ -546,6 +575,8 @@ class Kernel:
                 has = r.u8()
                 held = r.take("<Q")
                 actions.append(WriteFail(fault, status, held if has else None))
+            elif tag == 4:
+                actions.append(WriteTake())
             else:
                 raise ProtocolError(f"kernel: unknown write action {tag}")
         return next_state, actions

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use beyond_sandbox::exec_endpoint::HttpExecRunner;
 use beyond_sandbox::exec_endpoint::jobs::{
-    JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, PtySize, SandboxJobs, TermSize,
+    JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, PtySize, SandboxJobs, StdinWrite,
+    TermSize,
 };
 use beyond_sandbox::exec_endpoint::jobs_native::NativeJobs;
 use beyond_test_support::job_front::{JobFront, Reply, Script};
@@ -278,9 +279,10 @@ async fn write(
         .write_stdin(
             &JobScope::named("s1").unwrap(),
             &JobId::parse("j1").unwrap(),
-            at,
-            data,
-            eof,
+            StdinWrite {
+                eof,
+                ..StdinWrite::at(at, data)
+            },
         )
         .await
 }

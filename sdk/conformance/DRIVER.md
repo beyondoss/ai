@@ -180,6 +180,7 @@ reports `code` only for these, and a scenario may expect it:
 | `stdin_never_opened` | `conflict`    | `job_write` to a job started without `stdin_open`                                                                    |
 | `stdin_closed`       | `conflict`    | `job_write` after EOF, or to a job that ended: retrying cannot succeed                                               |
 | `stdin_gap`          | `conflict`    | `job_write` ahead of the stream whose earlier bytes never came (after 30 s)                                          |
+| `stdin_taken`        | `conflict`    | a stdin write of a handle whose stream another writer took                                                           |
 | `sandbox_gone`       | `not_found`   | a handle's stream got the backend's own answer that the sandbox no longer exists (the client kernel's `SandboxGone`) |
 | `session_ended`      | `not_found`   | a handle's stream got the front's own answer that the session has ended (`SessionEnded`)                             |
 

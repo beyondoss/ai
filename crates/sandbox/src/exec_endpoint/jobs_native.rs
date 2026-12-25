@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::HttpExecRunner;
 use super::jobs::{
     EventSink, JOB_SIGNALS, JobEnd, JobError, JobId, JobInfo, JobNotify, JobOp, JobScope, JobSpec,
-    JobStatus, PtyInfo, PtySize, ReadChunk, Removal, SandboxJobs, Started, StdinWritten, Stream,
-    TermSize,
+    JobStatus, PtyInfo, PtySize, ReadChunk, Removal, SandboxJobs, Started, StdinWrite,
+    StdinWritten, Stream, TermSize,
 };
 use job_client::step::{Mark, Mode, State};
 
@@ -174,11 +174,9 @@ impl SandboxJobs for HttpJobs {
         &self,
         scope: &JobScope,
         id: &JobId,
-        at: u64,
-        data: &[u8],
-        eof: bool,
+        write: StdinWrite<'_>,
     ) -> std::io::Result<StdinWritten> {
-        dispatch!(self, write_stdin(scope, id, at, data, eof))
+        dispatch!(self, write_stdin(scope, id, write))
     }
 
     async fn resize(
@@ -244,25 +242,29 @@ impl<'a> NativeJobs<'a> {
         Self::op("start", scope, extra)
     }
 
-    /// One send of a stdin write, from stream position `at`: the kernel's event for what came back, and the
+    /// One request of a stdin write, a send or (`None`) a take of the stream: the kernel's event for what came back, and the
     /// body a refusal carried. A request that can never be made is the error.
     async fn write_once(
         &self,
         scope: &JobScope,
         id: &JobId,
-        at: u64,
-        data: &[u8],
-        eof: bool,
+        send: Option<StdinWrite<'_>>,
     ) -> std::io::Result<(job_client::write::WEvent, String)> {
         use job_client::write::{WEvent, body_of};
-        let job = Self::op(
-            "write",
-            scope,
-            json!({
-                "id": id.as_str(), "at": at, "eof": eof,
-                "data": base64::engine::general_purpose::STANDARD.encode(data),
-            }),
-        );
+        let fields = match send {
+            None => json!({ "id": id.as_str(), "take": true }),
+            Some(w) => {
+                let mut v = json!({
+                    "id": id.as_str(), "at": w.at, "eof": w.eof,
+                    "data": base64::engine::general_purpose::STANDARD.encode(w.data),
+                });
+                if let Some(f) = w.fence {
+                    v["fence"] = json!(f);
+                }
+                v
+            }
+        };
+        let job = Self::op("write", scope, fields);
         let sent = self
             .runner
             .send_job(INERT, &[], None, OP_TIMEOUT, None, false, Some(&job))
@@ -299,6 +301,7 @@ impl<'a> NativeJobs<'a> {
                 ),
                 written: said.get("written").and_then(Value::as_u64),
                 closed: said.get("closed").and_then(Value::as_bool) == Some(true),
+                fence: said.get("fence").and_then(Value::as_u64),
             },
             body,
         ))
@@ -327,9 +330,15 @@ impl<'a> NativeJobs<'a> {
 }
 
 /// The error a stdin write ended with: the job condition the kernel named, else the caller's own kind.
-fn write_error(fault: job_client::write::WFault, status: u16, body: &str) -> std::io::Error {
+fn write_error(
+    fault: job_client::write::WFault,
+    status: u16,
+    body: &str,
+    landed: u64,
+    held: Option<u64>,
+) -> std::io::Error {
     use job_client::write::WFault;
-    if let Some(j) = JobError::of_write(fault, body) {
+    if let Some(j) = JobError::of_write(fault, body, landed, held) {
         return j.into_io();
     }
     let body = match (fault, body) {
@@ -346,6 +355,10 @@ fn write_error(fault: job_client::write::WFault, status: u16, body: &str) -> std
             std::io::Error::new(std::io::ErrorKind::NotFound, text)
         }
         WFault::Cancelled => std::io::Error::new(std::io::ErrorKind::Interrupted, text),
+        WFault::NotOffered => std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "job stdin: this execd cannot hand the stream over, so nothing was sent",
+        ),
         _ => std::io::Error::other(format!("{text} (status {status})")),
     }
 }
@@ -702,36 +715,41 @@ impl SandboxJobs for NativeJobs<'_> {
         &self,
         scope: &JobScope,
         id: &JobId,
-        at: u64,
-        data: &[u8],
-        eof: bool,
+        write: StdinWrite<'_>,
     ) -> std::io::Result<StdinWritten> {
         use job_client::write::{WAction, WEvent, WState, wstep};
         let bad =
             |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_string());
-        let len = u64::try_from(data.len()).map_err(|_| bad("a write that long"))?;
-        let end = at
-            .checked_add(len)
+        let len = u64::try_from(write.data.len()).map_err(|_| bad("a write that long"))?;
+        let mut state = WState::new(write.at, len, write.take, write.fence)
             .ok_or_else(|| bad("the write runs past the end of the stream's positions"))?;
-        let mut state = WState::new(at, end).ok_or_else(|| bad("a write ends before it starts"))?;
         let clock = std::time::Instant::now();
         let now = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut ev = WEvent::Go;
         let mut refusal = String::new();
+        // Where the first byte goes, how many bytes landed for certain, and the fence of the last send.
+        let (mut first, mut landed, mut fence) = (None, 0, write.fence);
         loop {
             let (next, actions) = wstep(state, ev, now(), handle::draw());
             state = next;
             for action in actions {
                 match action {
-                    WAction::Send { at: from } => {
-                        // The bytes from `from`: the kernel never names a position outside the write.
-                        let rest = usize::try_from(from - at)
+                    WAction::Take => (ev, refusal) = self.write_once(scope, id, None).await?,
+                    WAction::Send { at, fence: under } => {
+                        landed = at - *first.get_or_insert(at);
+                        fence = under;
+                        // The bytes from `at`: the kernel never names a position outside the write.
+                        let data = usize::try_from(landed)
                             .ok()
-                            .and_then(|skip| data.get(skip..))
+                            .and_then(|skip| write.data.get(skip..))
                             .unwrap_or_default();
-                        let (sent, said) = self.write_once(scope, id, from, rest, eof).await?;
-                        ev = sent;
-                        refusal = said;
+                        let send = StdinWrite {
+                            at: Some(at),
+                            data,
+                            fence,
+                            ..write
+                        };
+                        (ev, refusal) = self.write_once(scope, id, Some(send)).await?;
                     }
                     WAction::Sleep { until_ms } => {
                         let wait = until_ms.saturating_sub(now()).saturating_add(1);
@@ -739,10 +757,18 @@ impl SandboxJobs for NativeJobs<'_> {
                         ev = WEvent::Tick;
                     }
                     WAction::Done { written, closed } => {
-                        return Ok(StdinWritten { written, closed });
+                        return Ok(StdinWritten {
+                            written,
+                            closed,
+                            fence,
+                        });
                     }
-                    WAction::Fail { fault, status, .. } => {
-                        return Err(write_error(fault, status, &refusal));
+                    WAction::Fail {
+                        fault,
+                        status,
+                        held,
+                    } => {
+                        return Err(write_error(fault, status, &refusal, landed, held));
                     }
                 }
             }
@@ -1066,6 +1092,7 @@ pub fn parse_written(v: &Value) -> std::io::Result<StdinWritten> {
             .and_then(Value::as_u64)
             .ok_or_else(|| bad("write", v))?,
         closed: v.get("closed").and_then(Value::as_bool).unwrap_or(false),
+        fence: v.get("fence").and_then(Value::as_u64),
     })
 }
 
@@ -1246,7 +1273,7 @@ mod tests {
         use super::super::jobs::StdinClosedReason::{Closed, HungUp, NeverOpened};
         use job_client::write::WFault;
         use std::io::ErrorKind::{BrokenPipe, InvalidInput, NotFound, TimedOut};
-        let of = |f, body| JobError::of_write(f, body);
+        let of = |f, body| JobError::of_write(f, body, 2, Some(9));
         assert!(matches!(
             of(WFault::JobGone, "x"),
             Some(JobError::Gone { .. })
@@ -1270,6 +1297,14 @@ mod tests {
             of(WFault::Gap, "x"),
             Some(JobError::StdinGap { .. })
         ));
+        assert!(matches!(
+            of(WFault::Stale, "x"),
+            Some(JobError::StdinTaken {
+                landed: 2,
+                position: Some(9),
+                ..
+            })
+        ));
         assert!(of(WFault::TooLarge, "x").is_none() && of(WFault::Protocol, "x").is_none());
         // Each keeps the ErrorKind this client has always reported.
         let kind = |f| of(f, "").unwrap().io_kind();
@@ -1277,7 +1312,10 @@ mod tests {
         assert_eq!(kind(WFault::NoStdin), InvalidInput);
         assert_eq!(kind(WFault::Gap), TimedOut);
         assert_eq!(kind(WFault::Closed), BrokenPipe);
-        assert_eq!(write_error(WFault::TooLarge, 413, "x").kind(), InvalidInput);
+        assert_eq!(
+            write_error(WFault::TooLarge, 413, "x", 0, None).kind(),
+            InvalidInput
+        );
     }
 
     #[test]
