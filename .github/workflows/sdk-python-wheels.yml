@@ -8,7 +8,9 @@ name: Python SDK wheels
 # crates/job-client-ffi/toolchain, as for the WASM module) and tested there: the smoke test imports the
 # *installed* wheel, loads the library and follows a job over a cut loopback stream.
 #
-# Platforms: linux x86_64 and aarch64 (manylinux and musllinux), macOS x86_64 and arm64, windows x86_64.
+# Platforms: linux x86_64 and aarch64 (manylinux and musllinux), macOS x86_64 and arm64, windows x86_64 and arm64.
+# The whole pytest suite runs on each Python the package claims, free-threaded 3.14 included, on a tag and by
+# hand: not on a pull request.
 # A tag `sdk/python/vX.Y.Z` publishes them to PyPI (trusted publishing, no token stored); the tag is the version.
 on:
   pull_request:
@@ -41,6 +43,7 @@ jobs:
           - {name: macos x86_64, runner: macos-15-intel, build: cp312-macosx_x86_64}
           - {name: macos arm64, runner: macos-15, build: cp312-macosx_arm64}
           - {name: windows x86_64, runner: windows-2022, build: cp312-win_amd64}
+          - {name: windows arm64, runner: windows-11-arm, build: cp312-win_arm64}
     steps:
       - uses: actions/checkout@v7
       - name: Set the version from the tag
@@ -79,9 +82,35 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: test "${{ needs.wheel.result }}" = success
+  test:
+    name: test (Python ${{ matrix.python }})
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - run: rustup toolchain install "$(cat crates/job-client-ffi/toolchain)" --profile minimal
+      # The loopback tests run a real execd.
+      - run: cargo build -p beyond-execd --locked
+      - run: mise run install:py
+      - run: .venv/bin/python -c 'import sys; print(sys.version)' && .venv/bin/pytest
+        working-directory: sdk/python/execd
+        env:
+          EXECD_BIN: ${{ github.workspace }}/target/debug/execd
   publish:
     name: publish beyond-execd
-    needs: wheels
+    needs: [wheels, test]
     if: startsWith(github.ref, 'refs/tags/sdk/python/v')
     runs-on: ubuntu-24.04
     environment: pypi
