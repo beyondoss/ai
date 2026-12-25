@@ -1,7 +1,8 @@
 //! The HTTP surface: hyper (HTTP/1.1, plus prior-knowledge HTTP/2) in front of the exec handlers.
 //!
 //! **Bounds.** One task and one socket per open connection: freed when the client closes, when
-//! hyper's header-read timeout closes an idle or stalled one, or when its peer is lost ([`peer_lost`]). The number of connections is not capped by
+//! hyper's header-read timeout closes an idle or stalled one, or when its peer is lost ([`peer_lost`]). One closed
+//! with a request body still arriving (an early refusal) reads and drops it first ([`LINGER_TIME`], [`LINGER_BYTES`]). The number of connections is not capped by
 //! execd; the file-descriptor limit ends it. Out of descriptors, the accept loop answers the waiting
 //! connections `503` with a spare descriptor and closes them (see [`accept_loop`]), and any other
 //! accept error pauses the loop briefly instead of spinning. HTTP/2 concurrent streams per connection are hyper's default (200). One request holds
@@ -15,7 +16,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -643,19 +644,40 @@ async fn peer_lost(
     }
 }
 
+/// The most time, and the most bytes, a closing connection spends reading what its client is still sending
+/// ([`Counted::poll_shutdown`]).
+const LINGER_TIME: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a connection's task and its socket tell each other.
+#[derive(Default)]
+struct Flags {
+    /// Its peer is lost: close with a reset, so the kernel holds nothing for it.
+    gone: AtomicBool,
+    /// The last HTTP/1.1 request had a body, so bytes of it may still be on their way when the connection closes.
+    body: AtomicBool,
+}
+
+/// A read-and-drop in progress: what is left of the two bounds.
+struct Linger {
+    until: Pin<Box<tokio::time::Sleep>>,
+    bytes: usize,
+}
+
 /// A socket that counts what it accepts ([`Transport`]) and says that it was written ([`peer_lost`]).
 struct Counted {
     /// Locked by the connection's task alone, but for [`Transport::left`].
     sock: Arc<Mutex<tokio::net::TcpStream>>,
     accepted: Arc<AtomicU64>,
     wrote: Arc<Notify>,
-    /// Its peer is lost: close with a reset, so the kernel holds nothing for it.
-    gone: Arc<AtomicBool>,
+    flags: Arc<Flags>,
+    /// `None` until a shutdown that lingers.
+    linger: Option<Linger>,
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        if self.gone.load(Ordering::Acquire) {
+        if self.flags.gone.load(Ordering::Acquire) {
             let reset = nix::libc::linger {
                 l_onoff: 1,
                 l_linger: 0,
@@ -720,8 +742,34 @@ impl AsyncWrite for Counted {
         Pin::new(&mut *self.sock()).poll_flush(cx)
     }
 
+    /// Closing a socket with unread bytes in it sends a reset, and the client then loses the answer it was
+    /// sent: an early refusal of an upload. So after a request with a body, end our side first, then read and
+    /// drop until the peer ends its own, within [`LINGER_TIME`] and [`LINGER_BYTES`].
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.sock()).poll_shutdown(cx)
+        let me = self.get_mut();
+        if me.linger.is_none() {
+            ready!(Pin::new(&mut *me.sock()).poll_shutdown(cx))?;
+            if !me.flags.body.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        let linger = me.linger.get_or_insert_with(|| Linger {
+            until: Box::pin(tokio::time::sleep(LINGER_TIME)),
+            bytes: LINGER_BYTES,
+        });
+        let mut scratch = [0; 8 * 1024];
+        while linger.until.as_mut().poll(cx).is_pending() {
+            let mut buf = ReadBuf::new(&mut scratch);
+            let mut sock = me.sock.lock().unwrap_or_else(PoisonError::into_inner);
+            match ready!(Pin::new(&mut *sock).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() && buf.filled().len() < linger.bytes => {
+                    linger.bytes -= buf.filled().len();
+                }
+                // Its end, an error, or the bytes' bound.
+                _ => break,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -736,7 +784,8 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let accepted = Arc::new(AtomicU64::new(0));
     let counted = accepted.clone();
     let accepted_so_far = accepted.clone();
-    let (wrote, gone) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+    let (wrote, flags) = (Arc::new(Notify::new()), Arc::new(Flags::default()));
+    let requests = flags.clone();
     let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
     let sock = Arc::new(Mutex::new(sock));
     let peer = Arc::downgrade(&sock);
@@ -744,6 +793,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
         let http1 = req.version() < hyper::Version::HTTP_2;
+        requests
+            .body
+            .store(http1 && !req.body().is_end_stream(), Ordering::Release);
         req.extensions_mut().insert(Transport {
             cut: http1.then(|| cut_by_a_request.clone()),
             accepted: counted.clone(),
@@ -826,7 +878,8 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             sock,
             accepted,
             wrote: wrote.clone(),
-            gone: gone.clone(),
+            flags: flags.clone(),
+            linger: None,
         }),
         svc,
     );
@@ -868,13 +921,15 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                         crate::log_warn!("connection kind=peer_idle seconds={}", bound.as_secs());
                     }
                 }
-                gone.store(true, Ordering::Release);
+                flags.gone.store(true, Ordering::Release);
                 return;
             }
             // Idle: HTTP/1.1 closes once nothing is in flight, h2 sends GOAWAY and closes when its
             // last stream ends. The connection then completes on its own.
             () = &mut idle, if !closing => {
                 closing = true;
+                // Nothing is in flight: a pooled client is not waited for.
+                flags.body.store(false, Ordering::Release);
                 conn.as_mut().graceful_shutdown();
             }
         }
