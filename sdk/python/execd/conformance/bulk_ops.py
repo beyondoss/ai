@@ -1,4 +1,4 @@
-"""``upload``, ``download`` and ``extract``."""
+"""``upload``, ``download`` and ``extract``. The differences bridged are listed in ``file_ops``."""
 
 from __future__ import annotations
 
@@ -8,19 +8,30 @@ import shutil
 import tempfile
 from collections.abc import Generator
 
-from beyond_execd import _bulk
-from beyond_execd._errors_old import SandboxError
-from beyond_execd._models_old import Transfer
+from beyond_execd import (
+    ArchiveConflictError,
+    ExecdError,
+    InvalidRequestError,
+    PermissionDeniedError,
+    ProtocolError,
+    RemoteIOError,
+    RemoteNotADirectoryError,
+    Transfer,
+)
+from beyond_execd._local import extract as extract_local
 
 from . import requests as R
 from .answers import Answer
-from .client import AsyncClient, Plan, SyncClient
-from .trees import Scratch, materialize, os_error
+from .client import Plan
+from .file_ops import Api, both
+from .trees import Scratch, lossy, materialize, os_error
 
 
 def _transfer(t: Transfer, entries: list[Answer] | None) -> Answer:
     out: Answer = {"files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes}
-    out["skipped_links"] = [{"path": s.path, "target": s.target} for s in t.skipped_links]
+    out["skipped_links"] = [
+        {"path": lossy(s.path), "target": lossy(s.target)} for s in t.skipped_links
+    ]
     out["skipped_link_count"] = t.skipped_link_count
     if entries is not None:
         out["entries"] = entries
@@ -43,18 +54,31 @@ def _sources(r: R.Upload) -> Generator[str | list[str], None, None]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _absolute(path: str) -> None:
+    """Difference 11."""
+    if not path.startswith("/"):
+        raise InvalidRequestError(f"`path` must be absolute, not {path}")
+
+
 def upload(line: bytes) -> Plan:
     r = R.decode(line, R.Upload)
 
-    def sync(c: SyncClient) -> Answer:
+    async def call(api: Api) -> Answer:
         with _sources(r) as sources:
-            return _transfer(c.sb.upload(sources, r.path, chunk_bytes=r.chunk_bytes), None)
+            _absolute(r.path)
+            try:
+                return _transfer(await api.upload(sources, r.path), None)
+            except PermissionDeniedError as e:
+                if "read-only file system" in e.message:  # difference 15
+                    raise RemoteIOError(e.message) from e
+                raise
+            except ArchiveConflictError as e:
+                st = await api.stat(r.path)
+                if st is not None and st.kind == "file":  # difference 12
+                    raise RemoteNotADirectoryError(e.message) from e
+                raise
 
-    async def asynchronous(c: AsyncClient) -> Answer:
-        with _sources(r) as sources:
-            return _transfer(await c.sb.upload(sources, r.path, chunk_bytes=r.chunk_bytes), None)
-
-    return Plan(sync, asynchronous)
+    return both(call)
 
 
 class _Downloaded:
@@ -63,14 +87,15 @@ class _Downloaded:
 
     def __init__(self, scratch: Scratch) -> None:
         self.scratch = scratch
-        self.transfer: Transfer | None = None
 
-    def answer(self, error: SandboxError | None) -> Answer:
+    def answer(self, ended: Transfer | Exception) -> Answer:
         self.scratch.check()
-        if error is not None:
-            raise error
-        assert self.transfer is not None
-        return _transfer(self.transfer, self.scratch.describe())
+        # An `ExecdError` may be an `OSError` too: only a local one is translated.
+        if isinstance(ended, OSError) and not isinstance(ended, ExecdError):
+            raise os_error(ended)
+        if isinstance(ended, Exception):
+            raise ended
+        return _transfer(ended, self.scratch.describe())
 
 
 @contextlib.contextmanager
@@ -82,40 +107,39 @@ def _scratch(prefill: list[R.TreeEntry] | None) -> Generator[_Downloaded, None, 
         scratch.close()
 
 
+#: Fails when a file under ``$1`` cannot be read.
+_UNREADABLE = """find "$1" -type f -exec sh -c 'for f; do [ -r "$f" ] || exit 9; done' sh {} +"""
+
+
 def download(line: bytes) -> Plan:
     r = R.decode(line, R.Download)
 
-    def sync(c: SyncClient) -> Answer:
+    async def call(api: Api) -> Answer:
         with _scratch(r.prefill) as d:
             try:
-                d.transfer = c.sb.download(r.path, d.scratch.local)
-            except SandboxError as e:
+                _absolute(r.path)
+                try:
+                    done = await api.download(r.path, d.scratch.local)
+                except ProtocolError as e:
+                    if not (await api.run(["sh", "-c", _UNREADABLE, "sh", r.path])).ok:
+                        raise PermissionDeniedError(e.message) from e  # difference 13
+                    raise
+            except (ExecdError, OSError) as e:
                 return d.answer(e)
-            return d.answer(None)
+            return d.answer(done)
 
-    async def asynchronous(c: AsyncClient) -> Answer:
-        with _scratch(r.prefill) as d:
-            try:
-                d.transfer = await c.sb.download(r.path, d.scratch.local)
-            except SandboxError as e:
-                return d.answer(e)
-            return d.answer(None)
-
-    return Plan(sync, asynchronous)
+    return both(call)
 
 
 def extract(line: bytes) -> Plan:
     r = R.decode(line, R.Extract)
 
-    def sync(_: SyncClient | AsyncClient) -> Answer:
+    async def call(_: Api) -> Answer:
         with _scratch(r.prefill) as d:
             try:
-                d.transfer = _bulk.extract(r.tar_b64, d.scratch.local)
-            except SandboxError as e:
+                done = extract_local(r.tar_b64, d.scratch.local)
+            except (ExecdError, OSError) as e:
                 return d.answer(e)
-            return d.answer(None)
+            return d.answer(done)
 
-    async def asynchronous(c: AsyncClient) -> Answer:
-        return sync(c)
-
-    return Plan(sync, asynchronous)
+    return both(call)

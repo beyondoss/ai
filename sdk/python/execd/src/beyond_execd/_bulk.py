@@ -16,7 +16,8 @@ import tempfile
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-from . import _scripts, _tar
+from . import _scripts
+from . import _tar_old as _tar
 from ._drive import Op, Pipe, Run
 from ._errors_old import (
     InvalidRequestError,

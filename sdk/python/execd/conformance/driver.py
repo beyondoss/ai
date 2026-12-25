@@ -17,6 +17,7 @@ from beyond_execd import (
     AsyncSandbox,
     AuthError,
     BusyError,
+    ConflictError,
     ConnectError,
     EndpointError,
     ExecdError,
@@ -47,7 +48,6 @@ from beyond_execd._errors_old import (
     StdinGapError,
 )
 from beyond_execd._jobcalls import AsyncJobCalls, JobCalls
-from beyond_execd._models_old import Capabilities
 from beyond_execd._sync.transport import Transport
 from beyond_execd.atransport import AsyncHttpTransport
 from beyond_execd.files import CapsOverride
@@ -71,6 +71,7 @@ FEATURES = [
 ]  # fmt: skip
 
 PLANS: dict[str, Callable[[bytes], Plan]] = {
+    "capabilities": file_ops.capabilities,
     "exec": exec_ops.exec_,
     "exec_stream": exec_ops.exec_stream,
     "job_start": job_ops.start,
@@ -92,13 +93,12 @@ PLANS: dict[str, Callable[[bytes], Plan]] = {
     "write_if_unchanged": file_ops.write_if_unchanged,
     "mkdir": file_ops.mkdir,
     "list": file_ops.list_,
-    "search": file_ops.search,
     "upload": bulk_ops.upload,
     "download": bulk_ops.download,
     "extract": bulk_ops.extract,
 }
 
-OPS = ["hello", "capabilities", *HANDLE_OPS, *PLANS]
+OPS = ["hello", *HANDLE_OPS, *PLANS]
 
 
 class Unsupported(SandboxError):
@@ -145,6 +145,7 @@ _KINDS: tuple[tuple[type[ExecdError], str], ...] = (
     (RemoteNotADirectoryError, "not_a_directory"),
     (PermissionDeniedError, "permission_denied"),
     (RemoteIOError, "io"),
+    (ConflictError, "conflict"),
     (BusyError, "endpoint"),
     (EndpointError, "endpoint"),
 )
@@ -169,14 +170,6 @@ def _failure(e: Exception) -> Answer:
 
 def _line(id_: msgspec.Raw, key: str, value: Answer) -> bytes:
     return msgspec.json.encode({"id": id_, key: value})
-
-
-def _capabilities(c: Capabilities) -> Answer:
-    return {
-        "search_engine": c.search_engine,
-        "find_printf": c.find_printf,
-        "read_window": c.read_window,
-    }
 
 
 def _override() -> CapsOverride | None:
@@ -318,8 +311,6 @@ class Driver:
             op = self._op(envelope)
             if op == "hello":
                 answer = self._hello()
-            elif op == "capabilities":
-                answer = _capabilities(self._sync().sb.capabilities())
             elif op in HANDLE_OPS:
                 answer = self._handles.run(op, raw, self._sync().sb)
             else:
@@ -339,8 +330,6 @@ class Driver:
             op = self._op(envelope)
             if op == "hello":
                 answer = self._hello()
-            elif op == "capabilities":
-                answer = _capabilities(await self._async().sb.capabilities())
             elif op in HANDLE_OPS:
                 answer = await self._ahandles.run(op, raw, self._async().sb)
             else:

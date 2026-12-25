@@ -20,6 +20,11 @@ def os_error(e: OSError, path: object = "") -> SandboxError:
     return _bulk.local_error(path, e)
 
 
+def lossy(name: str) -> str:
+    """A local name as the answer's text: U+FFFD for bytes that are not UTF-8."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 def _fill(path: str, e: TreeEntry) -> None:
     with open(path, "wb") as f:
         if e.pattern_b64 is None:
@@ -83,11 +88,11 @@ def describe(root: str) -> list[Answer]:
     def walk(d: str) -> None:
         for name in sorted(os.listdir(d)):
             p = os.path.join(d, name)
-            rel = os.path.relpath(p, root)
+            rel = lossy(os.path.relpath(p, root))
             st = os.lstat(p)
             m = st.st_mode
             if stat.S_ISLNK(m):
-                out.append({"path": rel, "type": "symlink", "target": os.readlink(p)})
+                out.append({"path": rel, "type": "symlink", "target": lossy(os.readlink(p))})
             elif stat.S_ISDIR(m):
                 mode, mtime = f"{m & 0o7777:04o}", int(st.st_mtime)
                 out.append({"path": rel, "type": "dir", "mode": mode, "mtime": mtime})

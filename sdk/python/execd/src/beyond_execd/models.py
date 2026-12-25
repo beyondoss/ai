@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from .errors import CommandFailedError
 
@@ -111,3 +112,90 @@ class JobLost:
 
 
 JobEnd = JobExited | JobKilled | JobLost
+
+
+# ---- files -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FileStat:
+    """What a path is. A symlink is described by its target."""
+
+    path: str
+    #: ``file``, ``directory`` or ``other``.
+    kind: str
+    size: int
+    #: With its zone. (The sandbox gives nanoseconds; this keeps microseconds.)
+    mtime: datetime
+    #: The permission bits, as ``os.stat`` gives them: ``0o644``.
+    mode: int
+    #: By the identity commands run as.
+    writable: bool
+    #: The link's text, when the path itself is a symlink.
+    symlink: str | None = None
+    #: For ``write(..., if_match=)``. ``stat`` gives it only when asked, ``write`` always.
+    etag: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DirEntry:
+    #: Relative to the directory listed.
+    path: str
+    kind: str
+    size: int
+    symlink: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Listing:
+    """The entries of a directory, sorted by path."""
+
+    entries: tuple[DirEntry, ...]
+    truncated: bool
+    #: ``limit`` or ``scan``, when ``truncated``.
+    truncated_by: str | None
+    #: Files and folders that could not be read, so may be missing.
+    skipped_unreadable: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SearchMatch:
+    """A matching line, or (``is_match`` false) a line of its context."""
+
+    #: Relative to the directory searched; the path as given when it is a file.
+    path: str
+    #: From 1.
+    line: int
+    text: str
+    is_match: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SearchResult:
+    """The matches, sorted by path and line."""
+
+    matches: tuple[SearchMatch, ...]
+    truncated: bool
+    truncated_by: str | None
+    skipped_unreadable: int
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedLink:
+    """A link a download did not make: its target is absolute or leads out of the folder."""
+
+    path: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Transfer:
+    """What a copy moved: files, directories (not the root), links, and bytes of file content."""
+
+    files: int
+    dirs: int
+    links: int
+    bytes: int
+    #: The first 1,000 links a download left out; ``skipped_link_count`` counts them all.
+    skipped_links: tuple[SkippedLink, ...] = ()
+    skipped_link_count: int = 0

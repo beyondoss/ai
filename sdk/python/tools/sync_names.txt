@@ -13,3 +13,4 @@ AsyncTransferMethods TransferMethods
 AsyncTransport Transport
 aiter_raw iter_raw
 for_async for_sync
+transfer_for_async transfer_for_sync

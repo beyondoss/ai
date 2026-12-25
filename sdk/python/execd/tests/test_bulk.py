@@ -17,7 +17,8 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import _bulk, _tar
+from beyond_execd import _bulk
+from beyond_execd import _tar_old as _tar
 from beyond_execd._errors_old import (
     InvalidRequestError,
     IoError,

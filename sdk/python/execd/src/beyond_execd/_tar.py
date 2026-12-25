@@ -1,33 +1,40 @@
-"""The tar subset of FILES-OVER-EXEC.md section 5.8 on the standard library's ``tarfile``.
+"""The tar subset of FILES-OVER-EXEC.md 5.8: headers for an upload, and a strict reader that is
+pushed a download as it arrives. Pure: no I/O.
 
-Headers are written with ``TarInfo.tobuf`` (GNU format: long names and links use ``L``/``K``, large
-sizes base-256), so the upload can be produced lazily, one piece at a time. A download is read with
-``tarfile`` and each member is handed to the extractor of ``_bulk``, which applies the rules of 5.8;
-``tarfile``'s own extraction filters are not used because ``data`` refuses a symlink whose target
-leaves the destination, which 5.8 allows (a link is never followed), and the rules here are the same
-in every client.
+The standard library's ``tarfile`` writes and decodes each header (``TarInfo``), but it does not
+read the archive: it pulls from a file, and it takes a damaged header for the end of the archive.
+Here a damaged or cut archive is an error, never a shorter success.
 """
 
 from __future__ import annotations
 
 import tarfile
-from dataclasses import dataclass
-from typing import IO, Protocol
+from dataclasses import dataclass, replace
+from typing import Final, Protocol
 
-from ._errors_old import ProtocolError
+from .errors import ProtocolError
 
-BLOCK = 512
-_READ = 64 * 1024
-_ENCODING = "utf-8"
-_ERRORS = "surrogateescape"
+BLOCK: Final = 512
+#: The end of an archive: two blocks of zeros.
+END: Final = bytes(2 * BLOCK)
+#: The most a long name, long link or pax member may be.
+_META_MAX: Final = 1 << 20
+_ENCODING: Final = "utf-8"
+_ERRORS: Final = "surrogateescape"
+_ZERO: Final = bytes(BLOCK)
+
+FILE: Final = tarfile.REGTYPE
+DIRECTORY: Final = tarfile.DIRTYPE
+SYMLINK: Final = tarfile.SYMTYPE
+HARD_LINK: Final = tarfile.LNKTYPE
 
 
-@dataclass(slots=True)
-class Entry:
-    """A member of an archive. ``name`` is the name as the archive gives it, as bytes."""
+@dataclass(frozen=True, slots=True)
+class Member:
+    """One member. Names are bytes, as the archive has them."""
 
     name: bytes
-    kind: bytes  # one byte: b"0" file, b"5" dir, b"2" symlink, b"1" hard link, ...
+    kind: bytes
     mode: int = 0
     size: int = 0
     mtime: int = 0
@@ -35,72 +42,184 @@ class Entry:
 
 
 class Sink(Protocol):
-    def begin(self, entry: Entry) -> None: ...
-    def data(self, chunk: bytes | memoryview) -> None: ...
+    def begin(self, member: Member) -> None: ...
+    def data(self, chunk: memoryview) -> None: ...
     def end(self) -> None: ...
 
 
 def pad(size: int) -> bytes:
-    """The zero bytes that round ``size`` up to a block."""
+    """The zeros that round ``size`` up to a block."""
     return bytes(-size % BLOCK)
 
 
-#: The end of the archive: two zero blocks.
-END = bytes(2 * BLOCK)
+def header(member: Member) -> bytes:
+    """The header of a member, after its ``L``/``K`` members when a name is long. ``name`` is
+    relative, with no trailing slash."""
+    info = tarfile.TarInfo(member.name.decode(_ENCODING, _ERRORS))
+    info.type = member.kind
+    info.mode = member.mode & 0o777
+    info.size = member.size if member.kind == FILE else 0
+    info.mtime = member.mtime
+    info.linkname = member.link.decode(_ENCODING, _ERRORS)
+    return info.tobuf(tarfile.GNU_FORMAT, _ENCODING, _ERRORS)
 
 
-def header(e: Entry) -> bytes:
-    """The header of one member, preceded by its GNU ``L``/``K`` members when its name or link
-    target is long. ``e.name`` is relative with no trailing slash; a directory gets one."""
-    ti = tarfile.TarInfo(e.name.decode(_ENCODING, _ERRORS))
-    ti.type = e.kind
-    ti.mode = e.mode & 0o777
-    ti.size = e.size if e.kind == b"0" else 0
-    ti.mtime = e.mtime
-    ti.linkname = e.link.decode(_ENCODING, _ERRORS)
-    ti.uid = ti.gid = 0
-    ti.uname = ti.gname = ""
-    return ti.tobuf(tarfile.GNU_FORMAT, _ENCODING, _ERRORS)
+def _damaged(why: str) -> ProtocolError:
+    return ProtocolError(f"damaged tar archive: {why}")
 
 
-def _kind(ti: tarfile.TarInfo) -> bytes:
-    return b"0" if ti.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE) else ti.type
+@dataclass(slots=True)
+class _Overrides:
+    """What long-name and pax members say of a later member."""
+
+    name: bytes | None = None
+    link: bytes | None = None
+    size: int | None = None
 
 
-def read_archive(f: IO[bytes], sink: Sink) -> None:
-    """Read the archive in ``f`` (seekable) and hand each member to ``sink``.
+def _pax(text: bytes, into: _Overrides) -> None:
+    """``LEN KEY=VALUE\\n`` records."""
+    at = 0
+    while at < len(text):
+        space = text.find(b" ", at)
+        digits = text[at:space] if space > at else b""
+        length = int(digits) if digits.isdigit() else 0
+        if length <= space - at + 1 or at + length > len(text):
+            raise _damaged("bad pax record")
+        key, equals, value = text[space + 1 : at + length].removesuffix(b"\n").partition(b"=")
+        if equals:
+            if key == b"path":
+                into.name = value
+            elif key == b"linkpath":
+                into.link = value
+            elif key == b"size":
+                if not value.isdigit():
+                    raise _damaged("bad pax size")
+                into.size = int(value)
+        at += length
 
-    A malformed or truncated archive, or one that lacks its end-of-archive block, is a
-    :class:`~beyond_execd.ProtocolError`.
-    """
-    f.seek(0, 2)
-    total = f.tell()
-    f.seek(0)
-    try:
-        # An empty file is not an archive: `tarfile` calls it "empty file".
-        with tarfile.open(fileobj=f, mode="r:", encoding=_ENCODING, errors=_ERRORS) as tf:
-            for ti in tf:
-                sink.begin(
-                    Entry(
-                        ti.name.encode(_ENCODING, _ERRORS),
-                        _kind(ti),
-                        ti.mode,
-                        ti.size,
-                        max(int(ti.mtime), 0),
-                        ti.linkname.encode(_ENCODING, _ERRORS),
-                    )
-                )
-                if _kind(ti) == b"0":
-                    src = tf.extractfile(ti)
-                    if src is not None:
-                        while True:
-                            chunk = src.read(_READ)
-                            if not chunk:
-                                break
-                            sink.data(chunk)
-                sink.end()
-            ended = total - tf.offset >= BLOCK
-    except tarfile.TarError as e:
-        raise ProtocolError(f"malformed tar archive: {e}") from None
-    if not ended:
-        raise ProtocolError("the archive ended before its end-of-archive block")
+
+class Reader:
+    """An archive, fed in pieces of any size. ``finish`` says whether it was whole."""
+
+    def __init__(self, sink: Sink) -> None:
+        self._sink = sink
+        self._header = bytearray()
+        #: Content of the current member still to come, and its padding.
+        self._left = 0
+        self._pad = 0
+        #: The text of a long-name or pax member being read, and its type.
+        self._meta: bytearray | None = None
+        self._meta_kind = b""
+        self._open = False
+        self._zeros = 0
+        #: ``g`` records hold for every later member, the others for the next.
+        self._global = _Overrides()
+        self._next = _Overrides()
+
+    def feed(self, data: bytes) -> None:
+        view = memoryview(data)
+        at = 0
+        while at < len(view):
+            if self._left:
+                take = view[at : at + self._left]
+                at += len(take)
+                self._left -= len(take)
+                if self._meta is not None:
+                    self._meta += take
+                else:
+                    self._sink.data(take)
+                if not self._left:
+                    self._close()
+            elif self._pad:
+                skipped = min(self._pad, len(view) - at)
+                at += skipped
+                self._pad -= skipped
+            elif self._zeros >= 2:
+                # Only the zeros that fill the last record may follow the end.
+                if any(view[at:]):
+                    raise _damaged("data after its end")
+                return
+            else:
+                take = view[at : at + BLOCK - len(self._header)]
+                at += len(take)
+                self._header += take
+                if len(self._header) == BLOCK:
+                    block = bytes(self._header)
+                    self._header.clear()
+                    self._block(block)
+
+    def finish(self) -> None:
+        if self._zeros < 2:
+            raise _damaged("it ended before its end-of-archive blocks")
+
+    def _close(self) -> None:
+        if self._meta is None:
+            if self._open:
+                self._open = False
+                self._sink.end()
+            return
+        text, self._meta = bytes(self._meta), None
+        if self._meta_kind == tarfile.GNUTYPE_LONGNAME:
+            self._next.name = text.partition(b"\0")[0]
+        elif self._meta_kind == tarfile.GNUTYPE_LONGLINK:
+            self._next.link = text.partition(b"\0")[0]
+        else:
+            _pax(text, self._global if self._meta_kind == tarfile.XGLTYPE else self._next)
+
+    def _block(self, block: bytes) -> None:
+        if block == _ZERO:
+            self._zeros += 1
+            return
+        if self._zeros:
+            raise _damaged("a zero block before a header")
+        try:
+            info = tarfile.TarInfo.frombuf(block, _ENCODING, _ERRORS)
+        except tarfile.HeaderError as e:
+            raise _damaged(f"bad header: {e}") from None
+        # The raw type: `frombuf` calls an old-style file with a trailing slash a directory.
+        kind = block[156:157]
+        if kind in (b"\0", tarfile.CONTTYPE):
+            kind = FILE
+        if info.size < 0:
+            raise _damaged("a negative size")
+        if kind in (
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+        ):
+            if info.size > _META_MAX:
+                raise _damaged(f"a {info.size}-byte extension member")
+            self._meta, self._meta_kind = bytearray(), kind
+            self._left, self._pad = info.size, len(pad(info.size))
+            if not info.size:
+                self._close()
+            return
+        # `prefix` is a POSIX field: a GNU header keeps other things there.
+        name = block[:100].partition(b"\0")[0]
+        if block[257:263] == b"ustar\0" and (prefix := block[345:500].partition(b"\0")[0]):
+            name = prefix + b"/" + name
+        member = Member(
+            name,
+            kind,
+            info.mode,
+            info.size,
+            max(int(info.mtime), 0),
+            block[157:257].partition(b"\0")[0],
+        )
+        for said in (self._global, self._next):
+            if said.name is not None:
+                member = replace(member, name=said.name)
+            if said.link is not None:
+                member = replace(member, link=said.link)
+            if said.size is not None:
+                member = replace(member, size=said.size)
+        self._next = _Overrides()
+        # Only a file has content: a link or a directory with a size has none.
+        content = member.size if kind == FILE else 0
+        self._left, self._pad = content, len(pad(content))
+        self._open = True
+        self._sink.begin(member)
+        if not content:
+            self._close()

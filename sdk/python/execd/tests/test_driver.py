@@ -35,11 +35,11 @@ def d(monkeypatch: pytest.MonkeyPatch) -> Driver:
 def test_hello_does_not_reach_the_endpoint(d: Driver) -> None:
     out = ask(d, id=1, op="hello")
     assert out["id"] == 1 and out["ok"]["driver"] == "python" and out["ok"]["protocol"] == 1
-    assert "exec" in out["ok"]["ops"] and "search" in out["ok"]["ops"]
+    assert "exec" in out["ok"]["ops"] and "upload" in out["ok"]["ops"]
 
 
 def test_an_unknown_op_is_unsupported_never_a_silent_pass(d: Driver) -> None:
-    for op in ("upload_tar", "remove", "frobnicate", ""):
+    for op in ("upload_tar", "remove", "search", "frobnicate", ""):
         assert ask(d, id="x", op=op)["error"]["kind"] == "unsupported", op
 
 
@@ -58,7 +58,6 @@ def test_an_unknown_op_is_unsupported_never_a_silent_pass(d: Driver) -> None:
         {"op": "exec", "command": "true", "args": "x"},
         {"op": "exec", "command": "true", "args": [1]},
         {"op": "list", "path": "/x", "include_hidden": "yes"},
-        {"op": "search", "pattern": "x"},
         {"op": "job_start", "scope": "s", "job": "UPPER", "command": "true"},
         {"op": "job_start", "scope": "s", "job": "../x", "command": "true"},
         {"op": "job_read", "scope": "s", "job": ""},

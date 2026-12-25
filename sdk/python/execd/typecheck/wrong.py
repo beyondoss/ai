@@ -1,6 +1,10 @@
 """Programs that must not type-check. A line marked ``# wrong`` has to be an error for pyright and for
 mypy, and every other line has to be clean: ``run.py`` checks both. Nothing here is ever run."""
 
+import io
+from collections.abc import AsyncIterator
+from pathlib import Path
+
 from beyond_execd import AsyncSandbox, Exit, Frame, PermissionDeniedError, Sandbox, Stdout
 
 URL = "http://sandbox.invalid/"
@@ -72,3 +76,65 @@ async def every_await_is_written(sb: AsyncSandbox) -> None:
         pass
     with AsyncSandbox.connect(URL):  # wrong
         pass
+
+
+def right_files(sb: Sandbox) -> None:
+    sb.files.read("a").upper()
+    sb.files.read_bytes("a", offset=1, length=2).decode()
+    with sb.files.open("a") as chunks:
+        for chunk in chunks:
+            chunk.decode()
+    etag = sb.files.write("a", "text").etag
+    sb.files.write("a", b"bytes", if_match=etag)
+    sb.files.write("a", io.BytesIO(), create_only=True)
+    with open("a", "rb") as f:
+        sb.files.write("a", f)
+    sb.files.write("a", [b"one", b"two"])
+    found = sb.files.stat("a")
+    if found is not None:
+        found.mtime.year.bit_length()
+    sb.files.list("a", depth=2).entries[0].path.upper()
+    sb.files.search("a", "x").matches[0].line.bit_length()
+    sb.files.delete("a", recursive=True)
+    sb.upload("dir", "/w").files.bit_length()
+    sb.upload([Path("a"), Path("b")], "/w")
+    len(sb.download("/w", Path("out")).skipped_links)
+
+
+async def right_files_async(sb: AsyncSandbox) -> None:
+    async def pieces() -> AsyncIterator[bytes]:
+        yield b"x"
+
+    await sb.files.write("a", pieces())
+    async with sb.files.open("a") as chunks:
+        async for chunk in chunks:
+            chunk.decode()
+    (await sb.upload("dir", "/w")).bytes.bit_length()
+    (await sb.files.read("a")).upper()
+
+
+def files_are_typed(sb: Sandbox) -> None:
+    sb.files.write("a", 1)  # wrong
+    sb.files.write("a", ["text"])  # wrong
+    sb.files.write("a", io.StringIO())  # wrong
+    _ = sb.files.stat("a").size  # wrong
+    sb.files.read_bytes("a", 1)  # wrong
+    sb.files.list("a").sort()  # wrong
+    sb.files.read("a").decode()  # wrong
+    sb.files.open("a").read()  # wrong
+    sb.upload(b"dir", "/w")  # wrong
+    sb.download("/w")  # wrong
+
+
+async def files_are_awaited(sb: AsyncSandbox) -> None:
+    sb.files.read("a").upper()  # wrong
+    _ = sb.upload("a", "/w").files  # wrong
+    with sb.files.open("a"):  # wrong
+        pass
+
+
+async def the_sync_client_takes_no_async_source(sb: Sandbox) -> None:
+    async def pieces() -> AsyncIterator[bytes]:
+        yield b"x"
+
+    sb.files.write("a", pieces())  # wrong
