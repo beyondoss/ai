@@ -11,6 +11,7 @@ What the rest of the package calls:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sys
@@ -20,7 +21,6 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
-    Mapping,
 )
 from dataclasses import dataclass
 from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
@@ -30,11 +30,11 @@ import httpx2
 
 from .. import _api
 from .._compat import for_sync as compat
-from .._endpoint import Endpoint, Secret, checked_headers, sendable
+from .._endpoint import LOOPBACKS, Secret
+from .._front import Outgoing, OwnAddress, Reach, Refused
 from .._weakly import Weakly
 from ..errors import (
     UNREADABLE,
-    AuthError,
     ConnectError,
     ExecdError,
     InvalidRequestError,
@@ -45,6 +45,7 @@ from ..errors import (
     TransportError,
     refusal,
 )
+from .front import Direct, Front
 
 A = TypeVar("A")
 F = TypeVar("F")
@@ -70,6 +71,8 @@ _KEEP_IDLE: Final = 64
 _IDLE_EXPIRY: Final = 5.0
 #: The longest ``Retry-After`` taken as said.
 _DAY: Final = 86_400
+#: The refusals a front is asked about: each can be about the way to the sandbox.
+_ASKED: Final = frozenset({401, 403, 409, 503})
 
 
 def _retry_after(value: str) -> float | None:
@@ -83,6 +86,17 @@ def _retry_after(value: str) -> float | None:
 
 def _passed(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
+
+
+@contextlib.contextmanager
+def _in_time(label: str, deadline: float | None) -> Generator[None]:
+    """What a front takes past ``deadline`` is a request's time limit. Its own errors pass."""
+    try:
+        yield
+    except TimeoutError as e:
+        if isinstance(e, ExecdError) or not _passed(deadline):
+            raise
+        raise RequestTimeoutError(f"{label}: no address in time") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,11 +116,10 @@ class _Filed(Protocol):
     def fileno(self) -> int: ...
 
 
-class _Bearer(httpx2.Auth):
-    """Adds the caller's headers inside the library, so no frame of ours holds them."""
+class _Headers(httpx2.Auth):
+    """Adds the address's headers inside the library, so no frame of ours holds them."""
 
-    def __init__(self, token: Secret | None, headers: tuple[tuple[str, Secret], ...]) -> None:
-        self._token = token
+    def __init__(self, headers: tuple[tuple[str, Secret], ...]) -> None:
         self._headers = headers
 
     def auth_flow(
@@ -114,8 +127,6 @@ class _Bearer(httpx2.Auth):
     ) -> Generator[httpx2.Request, httpx2.Response, None]:
         for name, value in self._headers:
             request.headers[name] = value.reveal()
-        if self._token is not None:
-            request.headers["authorization"] = f"Bearer {self._token.reveal()}"
         yield request
 
 
@@ -340,55 +351,34 @@ class Stream(Generic[F]):
 
 
 class Transport:
-    """HTTP to one sandbox's execd.
+    """HTTP to one sandbox's execd, through what stands in front of it.
 
-    Connections are kept and reused; a request that could have run is never sent again, but for the
-    one retry of a ``401`` with a fresh token.
+    Connections are kept and reused; a request that could have run is never sent again, unless the
+    front says that it did not.
     """
 
-    def __init__(
-        self,
-        url: str,
-        *,
-        token: str | compat.TokenFn | None = None,
-        headers: Mapping[str, str] | None = None,
-        sandbox_id: str | None = None,
-    ) -> None:
-        fixed = token if isinstance(token, str) else None
-        source = None if isinstance(token, str) else token
-        token = None
-        usable = fixed is None or (bool(fixed.strip()) and sendable(fixed))
-        held = None if fixed is None else Secret(fixed)
-        fixed = None
-        given, headers = headers, None
-        try:
-            self._endpoint = Endpoint(url)
-            self._headers = checked_headers(given)
-        finally:
-            url, given = "", None
-        if not usable:
-            raise InvalidRequestError("the token is empty or has a character a header cannot carry")
+    def __init__(self, front: Front, *, sandbox_id: str | None = None) -> None:
+        self._front = front
+        own = front.endpoint if isinstance(front, Direct) else None
+        #: The URL last sent to, as errors name it: no query.
+        self.label: str = "the sandbox" if own is None else own.label
         #: The id of the sandbox this endpoint serves, for a front whose answer names it when it is gone.
         self.sandbox_id = sandbox_id
-        self._source = source
-        self._token = held
-        self._proven = False
+        # A front knows the sandbox it stands for: it is asked nothing to prove what it runs.
+        self._proven = own is None
         self._closed = False
         self._open: Weakly[_Forgets] = Weakly()
-        if self._endpoint.query:
-            _HIDE.queries.add(self._endpoint.query.encode())
+        # A loopback URL is this machine: a proxy would be sent the token, in clear for http.
+        self._no_proxy = LOOPBACKS
+        if own is not None and own.loopback is not None:
+            self._no_proxy |= {own.loopback}
+        if own is not None and own.query:
+            _HIDE.queries.add(own.query.encode())
         self._clients = compat.Clients(self._new_client)
         _transports.add(self)
 
-    @property
-    def label(self) -> str:
-        """The URL as errors name it: no query."""
-        return self._endpoint.label
-
     def __repr__(self) -> str:
-        # A crash reporter can see one that refused its URL, and has none.
-        label = repr(self.label) if hasattr(self, "_endpoint") else ""
-        return f"{type(self).__name__}({label})"
+        return f"{type(self).__name__}({self.label!r})"
 
     def _new_client(self) -> httpx2.Client:
         # No `transport=`: with one, the environment's proxies are silently dropped.
@@ -402,8 +392,7 @@ class Transport:
                 keepalive_expiry=_IDLE_EXPIRY,
             ),
             headers={"accept-encoding": "identity"},
-            # A loopback URL is this machine: a proxy would be sent the token, in clear for http.
-            mounts=None if self._endpoint.loopback is None else {self._endpoint.loopback: None},
+            mounts=dict.fromkeys(self._no_proxy),
         )
 
     def let_go(self, stream: _Forgets) -> None:
@@ -426,26 +415,6 @@ class Transport:
         self._open = Weakly()
         self._clients.forget()
 
-    # ---- the token -----------------------------------------------------------------------------
-
-    def _renew(self, deadline: float | None) -> None:
-        source = self._source
-        if source is None:
-            return
-        try:
-            given = compat.before(deadline, compat.fetch_token(source))
-        except ExecdError:
-            raise
-        except Exception as e:
-            if isinstance(e, TimeoutError) and _passed(deadline):
-                raise RequestTimeoutError(f"{self.label}: no token in time") from None
-            raise AuthError(f"the token function failed: {type(e).__name__}") from e
-        usable = isinstance(given, str) and bool(given.strip()) and sendable(given)
-        self._token = Secret(given) if usable and isinstance(given, str) else None
-        given = None
-        if not usable:
-            raise AuthError("the token function gave no token that can be sent")
-
     # ---- one exchange --------------------------------------------------------------------------
 
     def _lease(self) -> compat.Lease[httpx2.Client]:
@@ -456,6 +425,7 @@ class Transport:
     def _request(
         self,
         client: httpx2.Client,
+        reach: Reach,
         op: _api.Request,
         content: Iterable[bytes] | None,
         timeouts: dict[str, float | None],
@@ -467,7 +437,7 @@ class Transport:
             headers.append(("content-type", "application/json"))
         return client.build_request(
             op.method,
-            self._endpoint.url(op.target),
+            reach.endpoint.url(op.target),
             headers=headers,
             content=op.body if content is None else content,
             extensions={"timeout": timeouts},
@@ -476,6 +446,7 @@ class Transport:
     def _exchange(
         self,
         lease: compat.Lease[httpx2.Client],
+        reach: Reach,
         op: _api.Request,
         content: Iterable[bytes] | None,
         silence: float,
@@ -503,8 +474,8 @@ class Transport:
                 response = compat.before(
                     deadline,
                     lease.client.send(
-                        self._request(lease.client, op, content, timeouts),
-                        auth=_Bearer(self._token, self._headers),
+                        self._request(lease.client, reach, op, content, timeouts),
+                        auth=_Headers(reach.headers),
                         stream=True,
                     ),
                 )
@@ -518,26 +489,6 @@ class Transport:
         except httpx2.HTTPError as e:
             raise TransportError(f"{self.label}: {type(e).__name__}: {e}") from _bare(e)
         timeouts["read"] = silence
-        return response
-
-    def _answered(
-        self,
-        lease: compat.Lease[httpx2.Client],
-        op: _api.Request,
-        content: Iterable[bytes] | None,
-        silence: float,
-        deadline: float | None,
-    ) -> httpx2.Response:
-        """The answer's head, with the one retry: a ``401`` asks the token function again."""
-        once = content is not None
-        # A streamed body cannot be sent twice, so its token is asked for before.
-        if once or self._token is None:
-            self._renew(deadline)
-        response = self._exchange(lease, op, content, silence, deadline)
-        if response.status_code == 401 and self._source is not None and not once:
-            response.close()
-            self._renew(deadline)
-            response = self._exchange(lease, op, content, silence, deadline)
         return response
 
     def try_open(
@@ -573,7 +524,38 @@ class Transport:
         silence: float,
         deadline: float | None,
     ) -> Stream[F] | Refusal:
-        response = self._answered(lease, op, content, silence, deadline)
+        key = next((v for name, v in op.headers if name.lower() == "idempotency-key"), None)
+        # A streamed body cannot be sent twice.
+        asked = Outgoing(op.method, op.path, key, content is not None, time.monotonic())
+        attempt = 0
+        while True:
+            attempt += 1
+            with _in_time(self.label, deadline):
+                address = compat.before(deadline, self._front.address(asked, deadline))
+            reach = OwnAddress.reach(address)
+            self.label = reach.endpoint.label
+            got = self._sent(lease, reach, op, content, silence, deadline)
+            if isinstance(got, Stream) or asked.once or got.status not in _ASKED:
+                return got
+            refused = Refused(got.status, got.error.api_code, got.retry_after, attempt)
+            with _in_time(self.label, deadline):
+                again = compat.before(
+                    deadline, self._front.answered(asked, refused, address, deadline)
+                )
+            if not again:
+                return got
+
+    def _sent(
+        self,
+        lease: compat.Lease[httpx2.Client],
+        reach: Reach,
+        op: _api.Operation[A, F],
+        content: Iterable[bytes] | None,
+        silence: float,
+        deadline: float | None,
+    ) -> Stream[F] | Refusal:
+        """One attempt."""
+        response = self._exchange(lease, reach, op, content, silence, deadline)
         try:
             encoding = response.headers.get("content-encoding", "identity")
             if encoding.lower() != "identity":

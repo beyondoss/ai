@@ -41,7 +41,9 @@ from beyond_execd import (
     TransportError,
     _api,
 )
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 T = "2026-12-22T17:00:00.000000000Z"
@@ -232,7 +234,7 @@ def serve() -> Iterator[Serve]:
         entries = [line(i) for i in range(n)] if isinstance(n, int) else n
         s = Server(entries, list(script))
         made.append(s)
-        opened.append(Sandbox(Transport(s.url)))
+        opened.append(Sandbox(Transport(Direct(s.url))))
         return opened[-1], s
 
     yield make
@@ -391,7 +393,7 @@ def test_a_server_that_only_sends_a_heartbeat_is_called_less_and_less_often(serv
 
     async def run() -> None:
         async def read() -> None:
-            async for _ in AsyncSandbox(AsyncTransport(s.url)).logs(follow=True):
+            async for _ in AsyncSandbox(AsyncTransport(AsyncDirect(s.url))).logs(follow=True):
                 pass
 
         with contextlib.suppress(asyncio.TimeoutError):
@@ -413,7 +415,7 @@ def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:
 
 def test_never_reached_fails_at_once() -> None:
     with pytest.raises(TransportError):
-        list(Sandbox(Transport("http://127.0.0.1:1/exec")).logs(follow=True))
+        list(Sandbox(Transport(Direct("http://127.0.0.1:1/exec"))).logs(follow=True))
 
 
 def test_a_follow_ends_when_the_sandbox_says_the_range_is_over(serve: Serve) -> None:
@@ -510,7 +512,7 @@ def test_leaving_a_full_async_follow_returns_at_once(serve: Serve) -> None:
     _, s = serve(20_000)
 
     async def run() -> None:
-        async with AsyncSandbox(AsyncTransport(s.url)) as sb, asyncio.timeout(10):
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(s.url))) as sb, asyncio.timeout(10):
             async with sb.logs(follow=True) as logs:
                 async for _ in logs:
                     break
@@ -525,7 +527,7 @@ def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> Non
     _, s = serve(8, Conn(), Conn(), Conn(), Conn(cut=200))
 
     async def run() -> None:
-        async with AsyncSandbox(AsyncTransport(s.url)) as sb:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(s.url))) as sb:
             paged = sb.logs()
             assert offsets([e async for e in paged]) == list(range(8))
             assert paged.cursor == "c.8.."
@@ -561,7 +563,10 @@ def test_a_cancelled_read_is_not_taken_for_the_end(serve: Serve) -> None:
     _, s = serve(3)
 
     async def run() -> None:
-        async with AsyncSandbox(AsyncTransport(s.url)) as sb, sb.logs(follow=True) as logs:
+        async with (
+            AsyncSandbox(AsyncTransport(AsyncDirect(s.url))) as sb,
+            sb.logs(follow=True) as logs,
+        ):
             assert offsets([await anext(logs) for _ in range(3)]) == [0, 1, 2]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(logs), 0.2)
@@ -612,7 +617,7 @@ COUNTS: dict[str, object] = {
 
 def test_fields_and_counts_are_frozen_values_with_datetimes() -> None:
     server = answering(FIELDS)
-    with Sandbox(Transport(server.url), scope="a") as sb:
+    with Sandbox(Transport(Direct(server.url)), scope="a") as sb:
         fields = sb.log_fields(job="web", since=timedelta(seconds=90))
     assert fields.reaches_from == datetime(2026, 12, 22, 17, tzinfo=UTC)
     assert (fields.fields[0].name, fields.fields[0].values[0].count) == ("status", 3)
@@ -623,7 +628,7 @@ def test_fields_and_counts_are_frozen_values_with_datetimes() -> None:
     server.close()
 
     server = answering(COUNTS)
-    with Sandbox(Transport(server.url), scope="a") as sb:
+    with Sandbox(Transport(Direct(server.url)), scope="a") as sb:
         counts = sb.count_logs(
             since=datetime(2026, 12, 22, 17, tzinfo=UTC),
             until=datetime(2026, 12, 22, 18, tzinfo=UTC),
@@ -642,7 +647,7 @@ def test_fields_and_counts_are_frozen_values_with_datetimes() -> None:
 
 def test_an_empty_list_of_calculations_or_breakdowns_is_refused_before_anything_is_sent() -> None:
     server = answering({}, 500)
-    with Sandbox(Transport(server.url)) as sb:
+    with Sandbox(Transport(Direct(server.url))) as sb:
         with pytest.raises(InvalidRequestError, match="calculations"):
             sb.count_logs(since=timedelta(hours=1), calculations=[])
         with pytest.raises(InvalidRequestError, match="breakdowns"):
@@ -653,14 +658,14 @@ def test_an_empty_list_of_calculations_or_breakdowns_is_refused_before_anything_
 
 def test_a_busy_count_is_waited_out_then_raised() -> None:
     server = answering({"error": {"code": "search_busy", "message": "busy"}}, 503)
-    with Sandbox(Transport(server.url)) as sb, pytest.raises(SearchBusyError):
+    with Sandbox(Transport(Direct(server.url))) as sb, pytest.raises(SearchBusyError):
         sb.log_fields(busy_timeout=0.1)
     server.close()
 
 
 def test_a_sandbox_without_the_routes_is_not_offered() -> None:
     server = answering({"error": {"code": "not_found", "message": "no"}}, 404)
-    with Sandbox(Transport(server.url)) as sb, pytest.raises(NotOfferedError):
+    with Sandbox(Transport(Direct(server.url))) as sb, pytest.raises(NotOfferedError):
         sb.count_logs(since=timedelta(hours=1))
     server.close()
 

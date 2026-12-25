@@ -21,11 +21,12 @@ from beyond_execd import (
     Sandbox,
     SearchBusyError,
 )
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 
 def client(url: str) -> Sandbox:
-    return Sandbox(Transport(url, token="s3cret"))
+    return Sandbox(Transport(Direct(url, token="s3cret")))
 
 
 # ---- left out, and no limit --------------------------------------------------------------------

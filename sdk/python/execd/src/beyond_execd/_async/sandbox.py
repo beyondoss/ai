@@ -26,6 +26,7 @@ from . import bulk, logs
 from . import exec as commands
 from .files import AsyncFiles
 from .follow import OnReconnecting
+from .front import AsyncDirect, AsyncFront
 from .jobs import AsyncJobs
 from .logs import AsyncLogStream, When
 from .reading import AsyncReading
@@ -90,10 +91,29 @@ class AsyncSandbox:
             NotOfferedError: The sandbox's execd is too old.
         """
         try:
-            transport = AsyncTransport(url, token=token, headers=headers, sandbox_id=sandbox_id)
+            front = AsyncDirect(url, token=token, headers=headers)
         finally:
             url, token, headers = "", None, None
-        return compat.connecting(cls._open(transport, scope))
+        return compat.connecting(cls._open(AsyncTransport(front, sandbox_id=sandbox_id), scope))
+
+    @classmethod
+    def behind(
+        cls, front: AsyncFront, *, sandbox_id: str | None = None, scope: str = "default"
+    ) -> AsyncSandbox:
+        """Make a client whose address and tokens come from ``front``. Nothing is sent.
+
+        For a sandbox that moves, sleeps or changes its tokens while the client lives.
+
+        Args:
+            front: Says where each request goes, and what a refusal means.
+            sandbox_id: The id of the sandbox, for an answer that names it when it is gone.
+                Left out, such an answer is not ``SandboxGoneError``.
+            scope: Keeps one caller's jobs and logs from another's. Left out, ``default``.
+
+        Returns:
+            The client, to be closed.
+        """
+        return cls(AsyncTransport(front, sandbox_id=sandbox_id), scope=scope)
 
     @classmethod
     async def _open(cls, transport: AsyncTransport, scope: str) -> AsyncSandbox:
