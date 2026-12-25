@@ -4,6 +4,7 @@ proxies, secrets in ``repr`` and leftovers at exit. Sync and async."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -65,9 +66,18 @@ def both(handler: Handler, sync: Callable[[Sandbox], object], kind: type[BaseExc
         sync(sb)
 
 
+def waits(handler: Handler, kind: type[BaseException]) -> None:
+    with fake(handler) as server:
+        transport = Transport(server.url)
+        with Sandbox(transport), pytest.raises(kind):
+            Job(transport, "default", "j", mark="ab12").wait(timeout=5)
+    both_async(handler, "wait", kind)
+
+
 def both_async(handler: Handler, call: str, kind: type[BaseException]) -> None:
     async def run(url: str) -> None:
-        async with AsyncSandbox(AsyncTransport(url)) as sb:
+        transport = AsyncTransport(url)
+        async with AsyncSandbox(transport) as sb:
             if call == "exec":
                 await sb.exec(["x"])
             elif call == "stream":
@@ -77,7 +87,7 @@ def both_async(handler: Handler, call: str, kind: type[BaseException]) -> None:
             elif call == "info":
                 await (await sb.jobs.get("j")).info()
             else:
-                await AsyncJob(sb._transport, "default", "j", mark="ab12").wait(timeout=5)
+                await AsyncJob(transport, "default", "j", mark="ab12").wait(timeout=5)
 
     with fake(handler) as server, pytest.raises(kind):
         asyncio.run(run(server.url))
@@ -102,19 +112,9 @@ def test_retry_after_is_ascii_digits_capped_at_a_day(said: str, taken: float | N
 # ---- 2: hostile bodies ---------------------------------------------------------------------------
 
 
-def _stream(sb: Sandbox) -> None:
-    with sb.stream(["x"]) as frames:
-        list(frames)
-
-
 def test_a_deeply_nested_refusal_of_a_job_is_still_the_refusal() -> None:
     handler = answers(b'{"error":{"code":"nope"},"message":' + DEEP + b"}", 404)
-    both(
-        handler,
-        lambda sb: Job(sb._transport, "default", "j", mark="ab12").wait(timeout=5),
-        ExecdError,
-    )
-    both_async(handler, "wait", ExecdError)
+    waits(handler, ExecdError)
 
 
 def _row(**over: object) -> bytes:
@@ -151,12 +151,7 @@ def test_a_time_past_datetime_is_a_protocol_error(member: str) -> None:
 
 def test_a_jobs_end_past_datetime_is_a_protocol_error() -> None:
     handler = lines(b'{"attached":{"mark":"ab12","from":0}}', b'{"exit_code":0,"ended":%d}' % LATE)
-    both(
-        handler,
-        lambda sb: Job(sb._transport, "default", "j", mark="ab12").wait(timeout=5),
-        ProtocolError,
-    )
-    both_async(handler, "wait", ProtocolError)
+    waits(handler, ProtocolError)
 
 
 # ---- 3: a deadline covers what comes before the request ------------------------------------------
@@ -218,20 +213,22 @@ def test_a_start_and_a_write_do_not_wait_past_their_time_for_the_proof() -> None
     """The one request that proves ``/v1`` is never answered."""
 
     async def run(url: str) -> None:
-        async with AsyncSandbox(AsyncTransport(url)) as sb:
+        transport = AsyncTransport(url)
+        async with AsyncSandbox(transport) as sb:
             with pytest.raises(RequestTimeoutError):
                 await sb.jobs.start(["x"], timeout=0.5)
-            job = AsyncJob(sb._transport, "default", "j", mark="ab12", fresh_stdin=True)
+            job = AsyncJob(transport, "default", "j", mark="ab12", fresh_stdin=True)
             with pytest.raises(StdinTimeoutError) as e:
                 await job.stdin.write(b"abc", timeout=0.5)
             assert e.value.written == 0
 
     with fake(_mute) as server:
         began = time.monotonic()
-        with Sandbox(Transport(server.url)) as sb:
+        transport = Transport(server.url)
+        with Sandbox(transport) as sb:
             with pytest.raises(RequestTimeoutError):
                 sb.jobs.start(["x"], timeout=0.5)
-            job = Job(sb._transport, "default", "j", mark="ab12", fresh_stdin=True)
+            job = Job(transport, "default", "j", mark="ab12", fresh_stdin=True)
             with pytest.raises(StdinTimeoutError) as e:
                 job.stdin.write(b"abc", timeout=0.5)
             assert e.value.written == 0
@@ -269,8 +266,8 @@ def test_a_forked_child_finds_stdin_free() -> None:
             conn.answer(b'{"written":1,"closed":false}')
         return True
 
-    with fake(writes) as server, Sandbox(Transport(server.url)) as sb:
-        job = Job(sb._transport, "default", "j", mark="ab12", fresh_stdin=True)
+    with fake(writes) as server, contextlib.closing(Transport(server.url)) as transport:
+        job = Job(transport, "default", "j", mark="ab12", fresh_stdin=True)
 
         def held() -> None:
             with pytest.raises(ExecdError):
@@ -292,9 +289,9 @@ def _waits(conn: Conn, seen: Seen) -> bool:
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_a_child_reading_the_parents_stream_is_not_told_it_ended() -> None:
-    with fake(_waits) as server, Sandbox(Transport(server.url)) as sb:
+    with fake(_waits) as server, contextlib.closing(Transport(server.url)) as transport:
         op = _api.exec_(_api.ExecRequest(command="x", stream=True))
-        with sb._transport.stream(op) as stream:
+        with transport.stream(op) as stream:
             assert stream.next_frame() is not None
 
             def read() -> None:

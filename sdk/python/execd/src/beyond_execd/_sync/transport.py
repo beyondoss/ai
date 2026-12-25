@@ -182,7 +182,7 @@ class Stream(Generic[F]):
         sock: object = None
         if isinstance(network, httpcore2.NetworkStream):
             sock = network.get_extra_info("socket")
-        self.status = response.status_code
+        self.status: int = response.status_code
         self._transport = transport
         self._response = response
         self._frame = frame
@@ -240,7 +240,7 @@ class Stream(Generic[F]):
         size = 0
         if (
             declared is None
-            or not declared.isascii()
+            or not (declared.isascii() and declared.isdigit())
             or (len(declared) <= 18 and int(declared) <= cap)
         ):
             while (chunk := self.read()) is not None:

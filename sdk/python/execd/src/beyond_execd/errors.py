@@ -39,11 +39,11 @@ class ExecdError(Exception):
         super().__init__(message)
         self.message = message
         #: A stable name of what went wrong, to branch on.
-        self.code = self.default_code if code is None else code
+        self.code: str = self.default_code if code is None else code
         #: The HTTP status of the answer that refused, when one did.
         self.status = status
         #: What to do next, when there is something to say.
-        self.hint = _HINTS.get(self.code) if hint is None else hint
+        self.hint: str | None = _HINTS.get(self.code) if hint is None else hint
         #: Seconds the sandbox asked to wait.
         self.retry_after = retry_after
         #: A streamed body never left whole, so the sandbox cannot have applied it.
