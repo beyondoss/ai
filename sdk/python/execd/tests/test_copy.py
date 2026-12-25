@@ -25,6 +25,7 @@ from beyond_execd import (
     RemoteIOError,
     Sandbox,
     Transfer,
+    _local,
     _tar,
 )
 from beyond_execd._local import Download, extract
@@ -116,6 +117,22 @@ def test_a_hostile_member_is_refused(
     with pytest.raises(ProtocolError, match=f"unsafe archive member.*{why}"):
         extract(archive(members), tmp_path / "local")
     assert os.listdir(tmp_path) == ["local"]
+
+
+@pytest.mark.parametrize(
+    "name", ["..\\up", "C:evil", "a/C:\\evil", "f:stream", "a./b", ".. /b", "b ", "NUL", "com1.txt"]
+)
+def test_a_name_windows_reads_otherwise_is_refused_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(_local, "_WINDOWS", True)
+    with pytest.raises(ProtocolError, match="Windows"):
+        extract(archive([file(name)]), tmp_path)
+    assert os.listdir(tmp_path) == []
+    link = extract(archive([("l", _tar.SYMLINK, b"", name)]), tmp_path)
+    assert (link.links, link.skipped_link_count) == (0, 1)
+    plain = extract(archive([file("console/.env"), file("com10")]), tmp_path)
+    assert plain.files == 2
 
 
 def test_nothing_is_written_through_a_link_already_there(tmp_path: Path) -> None:

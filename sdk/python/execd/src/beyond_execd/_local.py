@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import stat
 import sys
 from collections.abc import Generator, Sequence
@@ -29,6 +30,13 @@ _SKIPPED_LISTED: Final = 1000
 _SKIPPED_REMEMBERED: Final = 10_000
 #: The bytes of a skipped link's path or target that are kept: Linux makes nothing longer.
 _PATH_MAX: Final = 4096
+_WINDOWS: Final = os.name == "nt"
+#: What Windows takes for something other than a file of that name: ``\\`` is a separator, ``:`` a
+#: drive or a stream, a trailing dot or space is dropped, and a device's name is the device.
+_NOT_WINDOWS_NAME: Final = re.compile(
+    rb'[\x00-\x1f<>:"|?*\\]|[. ]\Z|\A(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9])[ ]*(\.|\Z)',
+    re.IGNORECASE,
+)
 
 
 # ---- upload ------------------------------------------------------------------------------------
@@ -132,6 +140,11 @@ def _split(path: bytes) -> list[bytes]:
     return [c for c in path.split(b"/") if c not in (b"", b".")]
 
 
+def _nameable(parts: list[bytes]) -> bool:
+    """Whether each part names what it says on this system."""
+    return not _WINDOWS or not any(_NOT_WINDOWS_NAME.search(p) for p in parts if p != b"..")
+
+
 def _components(name: bytes, member: bytes, what: str = "") -> list[bytes]:
     """A name or link target as its components below the root."""
     if b"\0" in name:
@@ -141,6 +154,8 @@ def _components(name: bytes, member: bytes, what: str = "") -> list[bytes]:
     parts = _split(name)
     if b".." in parts:
         raise _unsafe(member, f'{what}it has a ".." component')
+    if not _nameable(parts):
+        raise _unsafe(member, f"{what}Windows has no such name")
     return parts
 
 
@@ -230,8 +245,11 @@ class Download:
         """
         if target.startswith(b"/"):
             return True
+        parts = _split(target)
+        if not _nameable(parts):
+            return True
         here = list(at)
-        for part in _split(target):
+        for part in parts:
             if part != b"..":
                 here.append(part)
                 continue
