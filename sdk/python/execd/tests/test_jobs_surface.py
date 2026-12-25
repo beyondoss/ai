@@ -144,7 +144,7 @@ def test_every_call_of_a_handle_carries_its_mark() -> None:
         elif seen.method == "PATCH":
             conn.answer(json.dumps(row()).encode())
         elif path(seen).endswith("/stdin"):
-            conn.answer(b'{"written":1}')
+            conn.answer(b'{"written":1,"fence":1}')
         else:
             conn.answer(b"", 204)
         return True
@@ -158,7 +158,7 @@ def test_every_call_of_a_handle_carries_its_mark() -> None:
         job.stdin.write_at(0, b"x")
         job.remove()
     changed = [s for s in server.requests if s.method != "GET"]
-    assert len(changed) == 6
+    assert len(changed) == 7  # the write takes the stream first
     for s in changed:
         said = query(s).get("mark") or json.loads(s.body or b"{}").get("mark")
         assert said == MARK, f"{s.method} {s.target} carries no mark"

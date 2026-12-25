@@ -534,6 +534,8 @@ class _Wrote:
 
     event: bytes
     refused: Refusal | None = None
+    #: The request left, or may have.
+    sent: bool = True
 
 
 async def _write_once(
@@ -545,7 +547,7 @@ async def _write_once(
     try:
         await transport.prove(limit.at)
     except (TransportError, RequestTimeoutError):
-        return _Wrote(K.WriteEvent.BROKE)
+        return _Wrote(K.WriteEvent.BROKE, sent=False)
     try:
         got = await transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
@@ -628,7 +630,7 @@ async def write_stdin(
                             job, scope=scope, take=True, timeout_ms=wait, mark=mark
                         )
                     else:
-                        start = out.start = a.at if out.start is None else out.start
+                        start = a.at if out.start is None else out.start
                         out.landed, out.fence = a.at - start, a.fence
                         op = replace(
                             _api.write_job_stdin(
@@ -644,6 +646,8 @@ async def write_stdin(
                         )
                     wrote = await _write_once(transport, op, job, limit)
                     event, refused = wrote.event, wrote.refused
+                    if isinstance(a, K.WriteSend) and wrote.sent and out.start is None:
+                        out.start = a.at
                 elif isinstance(a, K.WriteSleep):
                     await compat.sleep(K.wait_s(a.until_ms, limit.ends_ms))
                     event = K.WriteEvent.CLOSE if limit.passed() else K.WriteEvent.TICK

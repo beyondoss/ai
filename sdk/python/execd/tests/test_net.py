@@ -265,7 +265,7 @@ def test_a_forked_child_finds_stdin_free() -> None:
             conn.wait_closed(30)
             return False
         else:
-            conn.answer(b'{"written":1,"closed":false}')
+            conn.answer(b'{"written":1,"closed":false,"fence":1}')
         return True
 
     with fake(writes) as server, contextlib.closing(Transport(Direct(server.url))) as transport:
