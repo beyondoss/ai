@@ -1694,8 +1694,10 @@ struct JobReq {
     /// the job's stdin after them.
     at: u64,
     eof: bool,
-    /// `write`: the writer's stdin fence.
+    /// `write`: the fence the writer's take was given.
     fence: Option<u64>,
+    /// `write`: take the stream instead of writing to it.
+    take: bool,
     /// `start`: a terminal of this size (`{cols, rows}`), the job's stdin, stdout and stderr in one.
     pty: Option<Value>,
     /// `resize`: the terminal's new size.
@@ -1733,9 +1735,9 @@ pub(crate) struct JobStdin {
     /// writes that are in position apply in the order they asked.
     pipe: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     written: watch::Sender<u64>,
-    /// The highest fence a write has named (`kernel::fence_admit`); a change wakes every waiting write.
+    /// The fence the last take was given (`kernel::fence_take`); a change wakes every waiting write.
     fence: watch::Sender<Option<u64>>,
-    /// The highest fence a terminal's keeper has said it has, with no earlier writer's input left.
+    /// The highest fence a terminal's keeper has said it has, with no older writer's input left.
     fenced: watch::Sender<Option<u64>>,
     /// Cancelled when the job ends or is removed: pending writes stop, the pipe is dropped.
     dead: CancellationToken,
@@ -1771,39 +1773,33 @@ impl JobStdin {
         })
     }
 
-    /// Whether a write naming `asked` may start; if so it is now the highest.
-    fn admit(&self, asked: Option<u64>) -> bool {
-        let mut admitted = false;
+    /// The next fence, to one taker: every older writer is superseded from here. `None`: none is left.
+    fn take(&self) -> Option<u64> {
+        let mut given = None;
         self.fence.send_if_modified(|current| {
-            admitted = kernel::fence_admit(*current, asked);
-            let raised = admitted && *current != asked;
-            if raised {
-                *current = asked;
+            given = kernel::fence_take(*current);
+            if given.is_some() {
+                *current = given;
             }
-            raised
+            given.is_some()
         });
-        admitted
+        given
     }
 
-    /// Whether the write that named `mine` still has the stream.
-    fn holds(&self, mine: Option<u64>) -> bool {
-        kernel::fence_holds(*self.fence.borrow(), mine)
+    /// Whether the write that named `mine` has the stream: asked at the door and again wherever it waited.
+    fn admits(&self, mine: Option<u64>) -> bool {
+        kernel::fence_admit(*self.fence.borrow(), mine)
     }
 
-    /// Where the stream is, and whose it is.
-    fn position(&self) -> (u64, Option<u64>) {
-        (*self.written.borrow(), *self.fence.borrow())
+    fn written(&self) -> u64 {
+        *self.written.borrow()
     }
 
     /// The `200` of a write.
     fn answer(&self, closed: bool) -> Resp {
-        let (written, fence) = self.position();
-        let mut b = json!({ "written": written });
+        let mut b = json!({ "written": self.written() });
         if closed {
             b["closed"] = json!(true);
-        }
-        if let Some(fence) = fence {
-            b["fence"] = json!(fence);
         }
         http::json_response(200, &b)
     }
@@ -1898,7 +1894,7 @@ impl Drop for Waiter<'_> {
 
 /// Completes once a fence other than `mine` has the stream.
 async fn superseded(fence: &mut watch::Receiver<Option<u64>>, mine: Option<u64>) {
-    while kernel::fence_holds(*fence.borrow_and_update(), mine) {
+    while kernel::fence_admit(*fence.borrow_and_update(), mine) {
         if fence.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -1926,18 +1922,23 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             return Refused::NoEnd.resp();
         }
         Gate::HungUp => {
-            let (written, fence) = stdin.as_ref().map_or((0, None), |s| s.position());
-            return hung_up((written, fence));
+            let written = stdin.as_ref().map_or(0, |s| s.written());
+            return hung_up(written);
         }
         Gate::Go => {}
     }
     let Some(stdin) = stdin else {
         return Refused::NoStdin.resp();
     };
-    // Before the waiter is counted: a higher fence ends the older writes, whose places it may need.
+    let deadline = req
+        .timeout_ms
+        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+    if job.take {
+        return take_stdin(&stdin, deadline).await;
+    }
     let mine = job.fence;
-    if !stdin.admit(mine) {
-        return stale(stdin.position());
+    if !stdin.admits(mine) {
+        return stale(stdin.written());
     }
     let mut fence = stdin.fence.subscribe();
     if !kernel::admit_waiter(stdin.waiters.fetch_add(1, Ordering::Relaxed)) {
@@ -1946,9 +1947,6 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     }
     let _waiting = Waiter(&stdin.waiters);
     let len = data.len() as u64;
-    let deadline = req
-        .timeout_ms
-        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     // Earlier bytes first: wait (without holding the pipe) until the stream reaches `at`.
     let mut rx = stdin.written.subscribe();
     let gap_by = deadline.unwrap_or_else(|| tokio::time::Instant::now() + GAP_WAIT);
@@ -1960,35 +1958,34 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
         true,
         stdin.dead.is_cancelled(),
     ) == kernel::Plan::Wait
-        && stdin.holds(mine)
+        && stdin.admits(mine)
     {
         tokio::select! {
             _ = rx.changed() => {}
             () = superseded(&mut fence, mine) => {}
             () = stdin.dead.cancelled() => break,
             () = tokio::time::sleep_until(gap_by) => {
-                let (written, fence) = stdin.position();
-                return Refused::Gap { written, fence }.resp();
+                return Refused::Gap { written: stdin.written() }.resp();
             }
         }
     }
     let mut pipe = tokio::select! {
         p = stdin.pipe.lock() => p,
-        () = superseded(&mut fence, mine) => return stale(stdin.position()),
+        () = superseded(&mut fence, mine) => return stale(stdin.written()),
         () = stdin.dead.cancelled() => {
             if stdin.term.is_some() {
-                return hung_up(stdin.position());
+                return hung_up(stdin.written());
             }
             // Over: bytes already applied are idempotent, anything else is refused.
             let plan = kernel::stdin_plan(*stdin.written.borrow(), job.at, len, job.eof, false, true);
             return match plan {
                 kernel::Plan::Done { .. } => stdin.answer(true),
-                _ => closed(stdin.position()),
+                _ => closed(stdin.written()),
             };
         }
     };
-    if !stdin.holds(mine) {
-        return stale(stdin.position());
+    if !stdin.admits(mine) {
+        return stale(stdin.written());
     }
     if let Some(link) = stdin.term.clone() {
         return write_term(&stdin, &link, job, &data, deadline).await;
@@ -2005,7 +2002,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let (skip, take, close) = match plan {
         // `Wait` cannot be asked here: the loop above left only with the bytes before `at`
         // applied or the job over.
-        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(stdin.position()),
+        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(stdin.written()),
         kernel::Plan::Done { close } => {
             if close {
                 pipe.take();
@@ -2021,8 +2018,8 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     while kernel::remaining(take, landed) > 0 {
         let Some(p) = pipe.as_mut() else { break };
         // A higher fence's write waits for this pipe: nothing more of ours goes into it.
-        if !stdin.holds(mine) {
-            return stale(stdin.position());
+        if !stdin.admits(mine) {
+            return stale(stdin.written());
         }
         let step = async {
             tokio::select! {
@@ -2049,14 +2046,14 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             // The reader is gone (EPIPE) or the pipe broke: nothing more can land.
             Some(_) => {
                 pipe.take();
-                return closed(stdin.position());
+                return closed(stdin.written());
             }
             // Cancelled, superseded or out of time: a short write, exact `written`.
             None => {
                 return if stdin.dead.is_cancelled() {
-                    closed(stdin.position())
-                } else if !stdin.holds(mine) {
-                    stale(stdin.position())
+                    closed(stdin.written())
+                } else if !stdin.admits(mine) {
+                    stale(stdin.written())
                 } else {
                     stdin.answer(false)
                 };
@@ -2069,32 +2066,92 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     stdin.answer(pipe.is_none())
 }
 
-/// `409` for a write whose fence is not the stdin's.
-fn stale((written, fence): (u64, Option<u64>)) -> Resp {
-    Refused::StaleWriter { written, fence }.resp()
+/// `409` for a write that does not name the stdin's fence, and for a take a later one overtook.
+fn stale(written: u64) -> Resp {
+    Refused::StaleWriter { written }.resp()
+}
+
+/// `take`: give the caller the next fence, and answer once nothing of an older writer's can land, so that
+/// `written` is exact and only the caller moves it.
+async fn take_stdin(stdin: &Arc<JobStdin>, deadline: Option<tokio::time::Instant>) -> Resp {
+    let Some(given) = stdin.take() else {
+        return stale(stdin.written());
+    };
+    let mine = Some(given);
+    let mut fence = stdin.fence.subscribe();
+    // Not counted as a waiter: the older writes it ends may hold every place.
+    let pipe = tokio::select! {
+        p = stdin.pipe.lock() => p,
+        () = superseded(&mut fence, mine) => return stale(stdin.written()),
+    };
+    if let Some(link) = &stdin.term
+        && let Err(refused) = fence_term(stdin, link, given, deadline).await
+    {
+        return refused;
+    }
+    if !stdin.admits(mine) {
+        return stale(stdin.written());
+    }
+    let mut b = json!({ "written": stdin.written(), "fence": given });
+    if stdin.term.is_none() && (pipe.is_none() || stdin.dead.is_cancelled()) {
+        b["closed"] = json!(true);
+    }
+    http::json_response(200, &b)
+}
+
+/// Hand a terminal's keeper the fence, behind every input the older writers sent it, and wait until it holds
+/// none of it.
+async fn fence_term(
+    stdin: &Arc<JobStdin>,
+    link: &Arc<term::Link>,
+    given: u64,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), Resp> {
+    let mine = Some(given);
+    if stdin.dead.is_cancelled() {
+        return Err(hung_up(stdin.written()));
+    }
+    let mut fence = stdin.fence.subscribe();
+    let mut fenced = stdin.fenced.subscribe();
+    let mut rx = stdin.written.subscribe();
+    match link.send(term::fence_frame(given)).await {
+        term::Sent::Queued => {}
+        term::Sent::Gone => return Err(hung_up(stdin.written())),
+        term::Sent::Stalled => return Err(stalled(Some(stdin.written()))),
+    }
+    let silent = tokio::time::Instant::now() + term::KEEPER_STALL;
+    let by = deadline.unwrap_or_else(|| tokio::time::Instant::now() + GAP_WAIT);
+    let mut heard = false;
+    while *fenced.borrow_and_update() < mine {
+        tokio::select! {
+            _ = fenced.changed() => {}
+            _ = rx.changed() => heard = true,
+            () = superseded(&mut fence, mine) => return Err(stale(stdin.written())),
+            () = stdin.dead.cancelled() => return Err(hung_up(stdin.written())),
+            () = tokio::time::sleep_until(silent), if !heard => return Err(stalled(Some(stdin.written()))),
+            // The program has not taken the older writer's bytes: `written` could still move.
+            () = tokio::time::sleep_until(by) => return Err(stalled(Some(stdin.written()))),
+        }
+    }
+    Ok(())
 }
 
 /// `409` for a terminal that hung up, with how much of the stream landed.
-fn hung_up((written, fence): (u64, Option<u64>)) -> Resp {
+fn hung_up(written: u64) -> Resp {
     Refused::HungUp {
         written: Some(written),
-        fence,
     }
     .resp()
 }
 
 /// `503` for a terminal whose keeper is not reading. The write or resize may still be applied when it reads
 /// again; a retry of a write at the same position lands once.
-fn stalled(at: Option<(u64, Option<u64>)>) -> Resp {
+fn stalled(written: Option<u64>) -> Resp {
     crate::log_error!(
         "a terminal's keeper is not reading: nothing from it for {} s",
         term::KEEPER_STALL.as_secs()
     );
-    Refused::Stalled {
-        written: at.map(|(written, _)| written),
-        fence: at.and_then(|(_, fence)| fence),
-    }
-    .resp()
+    Refused::Stalled { written }.resp()
 }
 
 /// A write to a terminal: the keeper applies it (and counts it, so a retry across a restart of
@@ -2112,33 +2169,6 @@ async fn write_term(
     let written = || *stdin.written.borrow();
     let mine = job.fence;
     let mut fence = stdin.fence.subscribe();
-    // The keeper keeps the fence, and answers once it holds no earlier writer's input: from then `written`
-    // moves only by this writer's. Asked before the first byte, so no write lands under a fence it has not.
-    if let Some(named) = mine
-        && *stdin.fenced.borrow() < mine
-    {
-        let mut fenced = stdin.fenced.subscribe();
-        let mut rx = stdin.written.subscribe();
-        match link.send(term::fence_frame(named)).await {
-            term::Sent::Queued => {}
-            term::Sent::Gone => return hung_up(stdin.position()),
-            term::Sent::Stalled => return stalled(Some(stdin.position())),
-        }
-        let silent = tokio::time::Instant::now() + term::KEEPER_STALL;
-        let by = deadline.unwrap_or_else(|| tokio::time::Instant::now() + GAP_WAIT);
-        let mut heard = false;
-        while *fenced.borrow_and_update() < mine {
-            tokio::select! {
-                _ = fenced.changed() => {}
-                _ = rx.changed() => heard = true,
-                () = superseded(&mut fence, mine) => return stale(stdin.position()),
-                () = stdin.dead.cancelled() => return hung_up(stdin.position()),
-                () = tokio::time::sleep_until(silent), if !heard => return stalled(Some(stdin.position())),
-                // The program has not taken the earlier writer's bytes: `written` could still move.
-                () = tokio::time::sleep_until(by) => return stalled(Some(stdin.position())),
-            }
-        }
-    }
     let plan = kernel::stdin_plan(
         written(),
         job.at,
@@ -2149,14 +2179,14 @@ async fn write_term(
     );
     match plan {
         kernel::Plan::Done { .. } => return stdin.answer(false),
-        kernel::Plan::Wait | kernel::Plan::Refuse => return hung_up(stdin.position()),
+        kernel::Plan::Wait | kernel::Plan::Refuse => return hung_up(stdin.written()),
         kernel::Plan::Apply { .. } => {}
     }
     let mut rx = stdin.written.subscribe();
     match link.send(term::write_frame(job.at, data)).await {
         term::Sent::Queued => {}
-        term::Sent::Gone => return hung_up(stdin.position()),
-        term::Sent::Stalled => return stalled(Some(stdin.position())),
+        term::Sent::Gone => return hung_up(stdin.written()),
+        term::Sent::Stalled => return stalled(Some(stdin.written())),
     }
     // The keeper answers every write frame at once, landed or not: silence is a keeper that is not reading,
     // which no wait for the bytes to land (the program's to decide) would tell apart.
@@ -2170,20 +2200,20 @@ async fn write_term(
         tokio::select! {
             r = rx.changed() => {
                 if r.is_err() {
-                    return hung_up(stdin.position());
+                    return hung_up(stdin.written());
                 }
                 heard = true;
             }
             // The keeper still types what it was handed; the higher writer's answer counts it.
-            () = superseded(&mut fence, mine) => return stale(stdin.position()),
+            () = superseded(&mut fence, mine) => return stale(stdin.written()),
             () = tokio::time::sleep_until(silent), if !heard => {
-                return stalled(Some(stdin.position()));
+                return stalled(Some(stdin.written()));
             }
             () = stdin.dead.cancelled() => {
                 return if written() >= target {
                     stdin.answer(false)
                 } else {
-                    hung_up(stdin.position())
+                    hung_up(stdin.written())
                 };
             }
             () = async {
@@ -2196,8 +2226,8 @@ async fn write_term(
     }
 }
 
-fn closed((written, fence): (u64, Option<u64>)) -> Resp {
-    Refused::StdinClosed { written, fence }.resp()
+fn closed(written: u64) -> Resp {
+    Refused::StdinClosed { written }.resp()
 }
 
 /// Answer a request carrying a `job` object.
@@ -2731,11 +2761,7 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         Resizable::NoTerminal => return Refused::NoTerminal.resp(),
         Resizable::Ended => return Refused::Ended.resp(),
         Resizable::HungUp => {
-            return Refused::HungUp {
-                written: None,
-                fence: None,
-            }
-            .resp();
+            return Refused::HungUp { written: None }.resp();
         }
         Resizable::Yes => {}
     }
@@ -2743,11 +2769,7 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         match link.send(term::resize_frame(size)).await {
             term::Sent::Queued => {}
             term::Sent::Gone => {
-                return Refused::HungUp {
-                    written: None,
-                    fence: None,
-                }
-                .resp();
+                return Refused::HungUp { written: None }.resp();
             }
             term::Sent::Stalled => return stalled(None),
         }
