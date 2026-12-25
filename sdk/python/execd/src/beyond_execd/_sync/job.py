@@ -12,7 +12,7 @@ import os
 import re
 from collections.abc import Generator
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Final, Literal, Self, TypeVar, overload
 
 from .. import _api, _text
@@ -116,7 +116,7 @@ def grace_ms(grace: Duration | None) -> int:
 
 
 def _when(epoch: int) -> datetime | None:
-    return datetime.fromtimestamp(epoch, tz=UTC) if epoch else None
+    return K.instant(epoch) if epoch else None
 
 
 _STATES: Final[dict[str, JobState]] = {
@@ -150,7 +150,7 @@ def info_of(row: _api.Job) -> JobInfo:
         if pty is None or pty.cols is None or pty.rows is None
         else PtyInfo(pty.cols, pty.rows, pty.open is not False),
         end=end,
-        started_at=datetime.fromtimestamp(row.started, tz=UTC),
+        started_at=K.instant(row.started),
         ended_at=_when(row.ended),
         kept=row.kept,
         num=row.num,
@@ -239,7 +239,7 @@ class JobStdin:
             self._lock.release()
 
     def _take(self, limit: K.Limit) -> None:
-        if not compat.acquire(self._lock, limit.at):
+        if not self._lock.acquire(limit.at):
             raise StdinTimeoutError(
                 f"job {self._job.id} stdin: the time limit passed waiting for the writes before",
                 written=0,
@@ -286,7 +286,12 @@ class JobStdin:
         if not out.unknown:
             self._written = out.written
         if out.expired:
-            if self._written is None:
+            if not out.sent:
+                raise StdinTimeoutError(
+                    f"job {job.id} stdin: the time limit passed before anything was sent",
+                    written=0,
+                )
+            if self._written is None and (length or eof):
                 self._written = self._learn()
             if self._written is None:
                 raise StdinTimeoutError(

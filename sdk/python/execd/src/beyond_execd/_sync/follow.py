@@ -15,12 +15,11 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, replace
 from typing import Never, TypeVar
 
-import msgspec
-
 from .. import _api
 from .. import _kernel as K
 from .._compat import for_sync as compat
 from ..errors import (
+    UNREADABLE,
     AuthError,
     ConnectError,
     DiskFullError,
@@ -246,10 +245,12 @@ def _open(
         return _Answer(K.Event.BROKE)
 
 
-def _remove(transport: Transport, scope: str, job: str, mark: str) -> _Answer:
+def _remove(
+    transport: Transport, scope: str, job: str, mark: str, deadline: float | None
+) -> _Answer:
     """Remove the incarnation ``mark``, and what came back as an event."""
     try:
-        transport.send(_api.delete_job(job, scope=scope, mark=mark))
+        transport.send(_api.delete_job(job, scope=scope, mark=mark), deadline=deadline)
     except ConnectError:
         return _Answer(K.Event.UNREACHED)
     except (TransportError, RequestTimeoutError):
@@ -369,7 +370,7 @@ def follow(
                     batch = []
                 answer: _Answer | None = None
                 if isinstance(a, K.Start) and launch:
-                    transport.prove()
+                    transport.prove(limit.at)
                     answer = _open(
                         transport, k, launch.op, a.silence_ms, limit.at, whole=not launch.hold
                     )
@@ -385,7 +386,7 @@ def follow(
                     )
                     answer = _open(transport, k, op, a.silence_ms, limit.at, whole=False)
                 elif isinstance(a, K.Remove):
-                    answer = _remove(transport, scope, job, a.mark)
+                    answer = _remove(transport, scope, job, a.mark, limit.at)
                 elif isinstance(a, K.CloseStream):
                     if stream:
                         stream.close()
@@ -412,7 +413,7 @@ def follow(
                     # hung up shows on the stream.
                     patch = _api.JobPatch(pty=_api.Pty(cols=a.cols, rows=a.rows), mark=mark)
                     with contextlib.suppress(ExecdError):
-                        transport.send(_api.patch_job(job, patch, scope=scope))
+                        transport.send(_api.patch_job(job, patch, scope=scope), deadline=limit.at)
                 elif isinstance(a, K.Fail):
                     note = line.note if from_stream else ""
                     raise _fault(
@@ -455,6 +456,8 @@ class Write:
     unknown: bool = False
     #: The caller's time limit passed.
     expired: bool = False
+    #: A write request left, or may have.
+    sent: bool = False
     error: ExecdError | None = None
 
 
@@ -495,6 +498,7 @@ class _Wrote:
     event: bytes
     written: int | None = None
     cut: bool = False
+    sent: bool = True
     refused: Refusal | None = None
 
 
@@ -505,7 +509,10 @@ def _write_once(
     limit: K.Limit,
 ) -> _Wrote:
     try:
-        transport.prove()
+        transport.prove(limit.at)
+    except (TransportError, RequestTimeoutError):
+        return _Wrote(K.WriteEvent.BROKE, sent=False)
+    try:
         got = transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
             said = got.code
@@ -535,7 +542,7 @@ def _write_once(
         return _Wrote(K.WriteEvent.BROKE, cut=True)
     try:
         result = op.answer(data)
-    except msgspec.MsgspecError:
+    except UNREADABLE:
         return _Wrote(K.WriteEvent.answered(got.status, 0, False, None, ""), cut=True)
     closed = result.closed is True
     return _Wrote(
@@ -587,6 +594,7 @@ def write_stdin(
                     if wrote.written is not None:
                         out.written, out.unknown = wrote.written, False
                     out.unknown = out.unknown or wrote.cut
+                    out.sent = out.sent or wrote.sent
                 elif isinstance(a, K.WriteSleep):
                     compat.sleep(K.wait_s(a.until_ms, limit.ends_ms))
                     event = K.WriteEvent.CLOSE if limit.passed() else K.WriteEvent.TICK

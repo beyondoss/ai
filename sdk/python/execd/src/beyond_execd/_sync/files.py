@@ -62,7 +62,7 @@ def _stat(answer: _api.Stat) -> FileStat:
     try:
         mtime = datetime.fromisoformat(answer.mtime)
         mode = int(answer.mode, 8)
-    except ValueError as e:
+    except (ValueError, OverflowError) as e:
         raise ProtocolError(f"a stat with a bad time or mode: {e}") from e
     return FileStat(
         path=answer.path,

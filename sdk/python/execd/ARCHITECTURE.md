@@ -15,9 +15,22 @@ For maintainers. Users read [README.md](README.md).
 | `_match.py`, `_text.py` | pure helpers: a search in output, UTF-8 cut across reads |
 | `_kernel.py` | the job client's kernel (`crates/job-client`), a native library loaded with `ctypes` |
 
-Only `_async/transport.py` touches `httpx2`. It keeps one client per sandbox, refuses redirects and
-compressed answers, honours proxy variables, and gives a forked child connections of its own. A
-request that could have run is never sent again, except once after a `401` with a fresh token.
+Only `_async/transport.py` touches `httpx2`. It refuses redirects and compressed answers, honours
+proxy variables (never for a loopback URL, which would hand a proxy the token), and gives a forked
+child connections and locks of its own. A request that could have run is never sent again, except
+once after a `401` with a fresh token.
+
+Clients: blocking code has one for the main thread and one for the others; async code has one for
+each event loop, closed by the loop's `shutdown_asyncgens` (which `asyncio.run` calls). A client that
+was never closed is closed when it is collected or the process ends.
+
+A call's deadline covers the token function (cut when async, only counted when blocking), the `/v1`
+proof and the wait for a lock. One thing it cannot cover: blocking code, while an answer's head
+arrives, has `httpx2`'s limit for each read, and neither its `trace` extension nor its network stream
+gives the socket of a reused connection. A server that drips its head outlasts the deadline.
+
+Hostile answers: what reading one can raise (`errors.UNREADABLE`) becomes `ProtocolError`. Generated
+types hide secrets from `repr`; `tools/wiregen/hidden.py` names them.
 
 No stream has a queue or a task: the caller's own `next` reads the connection, so leaving a loop is
 closing the response.

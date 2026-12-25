@@ -14,12 +14,11 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Never, TypeVar
 
-import msgspec
-
 from .. import _api
 from .. import _kernel as K
 from .._compat import for_async as compat
 from ..errors import (
+    UNREADABLE,
     AuthError,
     ConnectError,
     DiskFullError,
@@ -245,10 +244,12 @@ async def _open(
         return _Answer(K.Event.BROKE)
 
 
-async def _remove(transport: AsyncTransport, scope: str, job: str, mark: str) -> _Answer:
+async def _remove(
+    transport: AsyncTransport, scope: str, job: str, mark: str, deadline: float | None
+) -> _Answer:
     """Remove the incarnation ``mark``, and what came back as an event."""
     try:
-        await transport.send(_api.delete_job(job, scope=scope, mark=mark))
+        await transport.send(_api.delete_job(job, scope=scope, mark=mark), deadline=deadline)
     except ConnectError:
         return _Answer(K.Event.UNREACHED)
     except (TransportError, RequestTimeoutError):
@@ -368,7 +369,7 @@ async def follow(
                     batch = []
                 answer: _Answer | None = None
                 if isinstance(a, K.Start) and launch:
-                    await transport.prove()
+                    await transport.prove(limit.at)
                     answer = await _open(
                         transport, k, launch.op, a.silence_ms, limit.at, whole=not launch.hold
                     )
@@ -384,7 +385,7 @@ async def follow(
                     )
                     answer = await _open(transport, k, op, a.silence_ms, limit.at, whole=False)
                 elif isinstance(a, K.Remove):
-                    answer = await _remove(transport, scope, job, a.mark)
+                    answer = await _remove(transport, scope, job, a.mark, limit.at)
                 elif isinstance(a, K.CloseStream):
                     if stream:
                         await stream.aclose()
@@ -413,7 +414,9 @@ async def follow(
                     # hung up shows on the stream.
                     patch = _api.JobPatch(pty=_api.Pty(cols=a.cols, rows=a.rows), mark=mark)
                     with contextlib.suppress(ExecdError):
-                        await transport.send(_api.patch_job(job, patch, scope=scope))
+                        await transport.send(
+                            _api.patch_job(job, patch, scope=scope), deadline=limit.at
+                        )
                 elif isinstance(a, K.Fail):
                     note = line.note if from_stream else ""
                     raise _fault(
@@ -456,6 +459,8 @@ class Write:
     unknown: bool = False
     #: The caller's time limit passed.
     expired: bool = False
+    #: A write request left, or may have.
+    sent: bool = False
     error: ExecdError | None = None
 
 
@@ -496,6 +501,7 @@ class _Wrote:
     event: bytes
     written: int | None = None
     cut: bool = False
+    sent: bool = True
     refused: Refusal | None = None
 
 
@@ -506,7 +512,10 @@ async def _write_once(
     limit: K.Limit,
 ) -> _Wrote:
     try:
-        await transport.prove()
+        await transport.prove(limit.at)
+    except (TransportError, RequestTimeoutError):
+        return _Wrote(K.WriteEvent.BROKE, sent=False)
+    try:
         got = await transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
             said = got.code
@@ -536,7 +545,7 @@ async def _write_once(
         return _Wrote(K.WriteEvent.BROKE, cut=True)
     try:
         result = op.answer(data)
-    except msgspec.MsgspecError:
+    except UNREADABLE:
         return _Wrote(K.WriteEvent.answered(got.status, 0, False, None, ""), cut=True)
     closed = result.closed is True
     return _Wrote(
@@ -588,6 +597,7 @@ async def write_stdin(
                     if wrote.written is not None:
                         out.written, out.unknown = wrote.written, False
                     out.unknown = out.unknown or wrote.cut
+                    out.sent = out.sent or wrote.sent
                 elif isinstance(a, K.WriteSleep):
                     await compat.sleep(K.wait_s(a.until_ms, limit.ends_ms))
                     event = K.WriteEvent.CLOSE if limit.passed() else K.WriteEvent.TICK

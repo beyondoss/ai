@@ -27,13 +27,13 @@ from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
 
 import httpcore2
 import httpx2
-import msgspec
 
 from .. import _api
 from .._compat import for_async as compat
 from .._endpoint import Endpoint, Secret, checked_headers, sendable
 from .._weakly import Weakly
 from ..errors import (
+    UNREADABLE,
     AuthError,
     ConnectError,
     ExecdError,
@@ -68,6 +68,21 @@ _WRITE_LIMIT: Final = 600.0
 _KEEP_IDLE: Final = 64
 #: Shorter than a server or a proxy keeps an idle connection.
 _IDLE_EXPIRY: Final = 5.0
+#: The longest ``Retry-After`` taken as said.
+_DAY: Final = 86_400
+
+
+def _retry_after(value: str) -> float | None:
+    """``Retry-After`` in seconds, at most a day; anything but ASCII digits is ``None``."""
+    if not (value.isascii() and value.isdigit()):
+        return None
+    digits = value.lstrip("0")
+    # ``int`` refuses a few thousand digits.
+    return float(min(int(digits or "0"), _DAY) if len(digits) <= 5 else _DAY)
+
+
+def _passed(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +190,7 @@ class AsyncStream(Generic[F]):
         self._lease = lease
         self._reader = compat.Reader(aiter(body), sock, deadline, lease)
         self._over = False
+        self._inherited = False
         self._pieces: list[bytes] = []
         self._lines: list[bytes] = []
         self._next = 0
@@ -190,6 +206,9 @@ class AsyncStream(Generic[F]):
     async def read(self) -> bytes | None:
         """The next bytes of the body as they arrive, or ``None`` at its end."""
         if self._over:
+            if self._inherited:
+                # An end here would pass for the whole answer.
+                raise TransportError(f"{self._transport.label}: the parent process has this answer")
             return None
         try:
             chunk = await self._reader.next()
@@ -219,7 +238,11 @@ class AsyncStream(Generic[F]):
         declared = self.header("content-length")
         parts: list[bytes] = []
         size = 0
-        if declared is None or not declared.isdigit() or int(declared) <= cap:
+        if (
+            declared is None
+            or not declared.isascii()
+            or (len(declared) <= 18 and int(declared) <= cap)
+        ):
             while (chunk := await self.read()) is not None:
                 if not parts:
                     chunk = chunk.lstrip()
@@ -246,6 +269,9 @@ class AsyncStream(Generic[F]):
                         f"{self._transport.label}: the stream ended in the middle of a line"
                     )
                 return None
+            # A read that is one whole line, which a chatty job's mostly are.
+            if not self._pieces and chunk.find(b"\n") == len(chunk) - 1 >= 0:
+                return chunk[:-1]
             if b"\n" in chunk:
                 lines = chunk.split(b"\n")
                 if self._pieces:
@@ -280,7 +306,7 @@ class AsyncStream(Generic[F]):
             return None
         try:
             return self._frame(line)
-        except (msgspec.MsgspecError, UnicodeError) as e:
+        except UNREADABLE as e:
             await self.aclose()
             raise ProtocolError(f"{self._transport.label}: a frame that is not one: {e}") from e
 
@@ -299,7 +325,8 @@ class AsyncStream(Generic[F]):
             await self._response.aclose()
 
     def forked(self) -> None:
-        self._over = True
+        self._over = self._inherited = True
+        self._reader.forked()
         _sever(self._sock)
 
 
@@ -363,6 +390,8 @@ class AsyncTransport:
                 keepalive_expiry=_IDLE_EXPIRY,
             ),
             headers={"accept-encoding": "identity"},
+            # A loopback URL is this machine: a proxy would be sent the token, in clear for http.
+            mounts=None if self._endpoint.loopback is None else {self._endpoint.loopback: None},
         )
 
     def let_go(self, stream: _Forgets) -> None:
@@ -373,8 +402,7 @@ class AsyncTransport:
         """Close the connections. One that an interrupted call may have left locked is dropped, not
         closed, so this never blocks."""
         self._closed = True
-        for client in self._clients.take():
-            await client.aclose()
+        await self._clients.close()
 
     def forked(self) -> None:
         """In a forked child: a client of its own. The parent's connections are not touched."""
@@ -385,15 +413,17 @@ class AsyncTransport:
 
     # ---- the token -----------------------------------------------------------------------------
 
-    async def _renew(self) -> None:
+    async def _renew(self, deadline: float | None) -> None:
         source = self._source
         if source is None:
             return
         try:
-            given = await compat.fetch_token(source)
+            given = await compat.before(deadline, compat.fetch_token(source))
         except ExecdError:
             raise
         except Exception as e:
+            if isinstance(e, TimeoutError) and _passed(deadline):
+                raise RequestTimeoutError(f"{self.label}: no token in time") from None
             raise AuthError(f"the token function failed: {type(e).__name__}") from e
         usable = isinstance(given, str) and bool(given.strip()) and sendable(given)
         self._token = Secret(given) if usable and isinstance(given, str) else None
@@ -441,7 +471,11 @@ class AsyncTransport:
             limit = UPLOAD_HEAD_LIMIT
         limit = max(limit, silence)
         if deadline is not None:
-            limit = max(0.001, min(limit, deadline - time.monotonic()))
+            left = deadline - time.monotonic()
+            # What came before (a token, a lock) used it up: nothing is sent.
+            if left <= 0:
+                raise RequestTimeoutError(f"{self.label}: no answer in time")
+            limit = min(limit, left)
         # The library reads this dict again when the body begins: then it holds the silence limit.
         timeouts: dict[str, float | None] = {
             "connect": limit,
@@ -483,11 +517,11 @@ class AsyncTransport:
         once = content is not None
         # A streamed body cannot be sent twice, so its token is asked for before.
         if once or self._token is None:
-            await self._renew()
+            await self._renew(deadline)
         response = await self._exchange(lease, op, content, silence, deadline)
         if response.status_code == 401 and self._source is not None and not once:
             await response.aclose()
-            await self._renew()
+            await self._renew(deadline)
             response = await self._exchange(lease, op, content, silence, deadline)
         return response
 
@@ -502,7 +536,10 @@ class AsyncTransport:
         """``op``'s answer, open. A status that is not a success is a ``Refusal``, not an exception;
         no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
         long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
-        The caller closes the stream."""
+        The caller closes the stream.
+
+        One limit is not exact: blocking code, while the head arrives, has ``httpx2``'s limit for
+        each read, so a server that sends its head a little at a time outlasts ``deadline``."""
         lease = self._lease()
         # Marked until the stream is made: interrupted before then, nothing would close it.
         with lease.call():
@@ -532,8 +569,7 @@ class AsyncTransport:
             said = await stream.read_all(_MAX_REFUSAL)
         finally:
             await stream.aclose()
-        after = response.headers.get("retry-after", "")
-        retry_after = float(after) if after.isdigit() else None
+        retry_after = _retry_after(response.headers.get("retry-after", ""))
         error = refusal(
             stream.status,
             said,
@@ -653,7 +689,7 @@ class AsyncTransport:
             if len(data) > LARGE:
                 return await compat.run_in_thread(op.answer, data)
             return op.answer(data)
-        except msgspec.MsgspecError as e:
+        except UNREADABLE as e:
             # A long command's status is sent before its end, so a refusal arrives as the body.
             if data.lstrip().startswith(b'{"error"'):
                 raise refusal(status, data, what=f"{self.label}: {op.method} {op.path}") from None
@@ -661,13 +697,13 @@ class AsyncTransport:
                 f"{self.label}: {op.method} {op.path} answered something else: {e}"
             ) from e
 
-    async def prove(self) -> None:
+    async def prove(self, deadline: float | None = None) -> None:
         """One request that only an execd with ``/v1`` answers, with this token. An older one takes a
         ``POST`` to any path as a command of its own and ignores what it does not know."""
         if self._proven:
             return
         try:
-            await self.send(_api.list_jobs(scope=""))
+            await self.send(_api.list_jobs(scope=""), deadline=deadline)
         except ProtocolError as e:
             raise NotOfferedError(
                 f"{self.label}: the sandbox's execd predates the /v1 routes this client uses"

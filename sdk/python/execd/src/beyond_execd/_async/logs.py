@@ -24,6 +24,7 @@ from .. import _api, _kernel
 from .._args import Duration, seconds
 from .._compat import for_async as compat
 from ..errors import (
+    UNREADABLE,
     ConflictError,
     EndpointError,
     ExecdError,
@@ -209,7 +210,7 @@ def _page(op: _api.Operation[_api.LogsPage, bytes], body: bytes) -> _Page:
     try:
         page = op.answer(body)
         entries = [_entry(raw, _KIND.decode(raw).type) for raw in page.entries]
-    except (msgspec.MsgspecError, UnicodeError, RecursionError) as e:
+    except UNREADABLE as e:
         raise _unreadable(e) from None
     return _Page(
         entries, page.cursor, page.before, page.more, len(body), page.skipped_long_lines or 0
@@ -530,7 +531,7 @@ class _Reader:
                             if which.cursor is UNSET:
                                 continue  # a heartbeat
                             frame = _CURSOR.decode(raw)
-                        except (msgspec.MsgspecError, UnicodeError, RecursionError) as e:
+                        except UNREADABLE as e:
                             raise _unreadable(e) from None
                         busy.through()
                         self._place.skipped_long_lines += frame.skipped_long_lines or 0
@@ -604,7 +605,7 @@ def _fields(op: _api.Operation[_api.LogFields, Never], body: bytes) -> LogFields
             skipped_long_lines=v.skipped_long_lines or 0,
             unread_long_lines=v.unread_long_lines or 0,
         )
-    except (msgspec.MsgspecError, UnicodeError, RecursionError) as e:
+    except UNREADABLE as e:
         raise _unreadable(e) from None
 
 
@@ -638,7 +639,7 @@ def _counts(op: _api.Operation[_api.LogAggregation, Never], body: bytes) -> LogC
             skipped_long_lines=v.skipped_long_lines or 0,
             unread_long_lines=v.unread_long_lines or 0,
         )
-    except (msgspec.MsgspecError, UnicodeError, RecursionError, OverflowError) as e:
+    except UNREADABLE as e:
         raise _unreadable(e) from None
 
 
