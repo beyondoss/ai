@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from hidden import hidden
 from names import BUILTINS, camel, safe, snake
 from schemas import RESERVED, Class, Schemas, Type, Union, of, split_union
 from spec import Body, Operation, Parameter, PathItem, Schema, Spec, ref_name
@@ -71,6 +72,14 @@ def _pairs(*items: tuple[str, _Value]) -> tuple[tuple[str, str], ...]:
         else:
             out.extend((name, str(v)) for v in value)
     return tuple(out)
+"""
+
+#: For the classes whose ``repr`` hides a field: that it is there, and never what it is.
+_HIDE = """
+def _hide(value: object) -> str:
+    if value is None:
+        return "None"
+    return "UNSET" if value is UNSET else "***"
 """
 
 _HELPERS = {
@@ -359,9 +368,16 @@ class Renderer:
         used = {word for f in fields for word in re.findall(r"\w+", f.type.expr)}
         taken: set[str] = set(used)
         lines: list[str] = []
+        shown: list[str] = []
+        hides = False
         for f in fields:
             attr = safe(snake(f.key), taken)
             taken.add(attr)
+            if hidden(c.name, f.key, snake(f.key), f.doc):
+                hides = True
+                shown.append(f"{attr}={{_hide(self.{attr})}}")
+            else:
+                shown.append(f"{attr}={{self.{attr}!r}}")
             expr, default = f.type.expr, ""
             if not f.required:
                 if c.sent and f.nullable:
@@ -380,6 +396,11 @@ class Renderer:
                 + docstring(f.doc, "    ")
             )
         body = docstring(c.doc, "    ") + "".join(lines)
+        if hides:
+            body += (
+                "\n    def __repr__(self) -> str:\n"
+                f'        return f"{c.name}({", ".join(shown)})"\n'
+            )
         return f"class {c.name}(Struct, {options}):\n{body or '    pass' + chr(10)}"
 
     def aliases(self) -> list[str]:
@@ -457,6 +478,8 @@ class Renderer:
             for name, text in _HELPERS.items()
             if re.search(rf"\b{name}\b", written)
         ]
+        if any("_hide(" in c for c in classes):
+            helpers.append(_HIDE)
         if "_pairs(" in written:
             helpers.append(_PAIRS)
         if not functions:

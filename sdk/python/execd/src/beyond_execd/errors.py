@@ -16,6 +16,9 @@ E = TypeVar("E", bound="ExecdError")
 if TYPE_CHECKING:
     from .models import ExecResult, JobEnd
 
+#: What reading a hostile answer can raise: each is a ``ProtocolError``, never itself.
+UNREADABLE: Final = (msgspec.MsgspecError, UnicodeError, RecursionError, OverflowError)
+
 
 class ExecdError(Exception):
     """Base class."""
@@ -45,6 +48,9 @@ class ExecdError(Exception):
         self.retry_after = retry_after
         #: A streamed body never left whole, so the sandbox cannot have applied it.
         self.nothing_written = nothing_written
+        if self.hint:
+            # A traceback that nobody caught says what to do.
+            self.add_note(f"hint: {self.hint}")
 
     @property
     def retryable(self) -> bool:
@@ -587,7 +593,7 @@ def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = 
     """The error of an answer that refused. ``what`` names the request."""
     try:
         said = _BODY.decode(body).error
-    except msgspec.MsgspecError:
+    except UNREADABLE:
         # A proxy's own page.
         said = _Said(code="", message=body[:400].decode("utf-8", "replace").strip())
     code = said.code

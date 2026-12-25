@@ -211,6 +211,8 @@ Times are seconds as a `float`, or a `timedelta`. `None` is no limit.
 - `wait(timeout=...)` stops waiting. It does not stop the job.
 - A connection that says nothing for 30 seconds is treated as dead.
 - An answer must begin within 60 seconds, or 10 minutes for a large upload.
+- In `Sandbox` (not `AsyncSandbox`), these two limits on the start of an answer count the time since
+  its last byte. A server that sends the start a little at a time can outlast `timeout`.
 - A log search waits up to `busy_timeout` (30 seconds) for its turn.
 
 ## Async
@@ -235,12 +237,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A client belongs to one event loop. Cancelling a task closes its connection.
+A client works under any event loop, one after another or several at once. Cancelling a task closes
+its connection.
 
 ## Connecting
 
 `token` is a string, or a function that returns one; it is asked again after a `401`. `headers` go
 with every request. `scope` (default `"default"`) separates one caller's jobs and logs from
-another's. Proxy settings in the environment are used. Redirects are refused.
+another's. Proxy settings in the environment are used, but never for `localhost`, `127.0.0.0/8` or
+`::1`. Redirects are refused.
 
 How the package is built: [ARCHITECTURE.md](ARCHITECTURE.md). MIT.

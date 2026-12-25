@@ -7,14 +7,18 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import os
 import socket
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from types import TracebackType
-from typing import Annotated, Generic, TypeAlias, TypeVar, TypeVarTuple
+from typing import Annotated, Generic, Protocol, TypeAlias, TypeVar, TypeVarTuple
+
+from .._weakly import Weakly
 
 __all__ = [
     "AbstractContextManager",
@@ -25,7 +29,6 @@ __all__ = [
     "Lock",
     "Reader",
     "TokenFn",
-    "acquire",
     "background",
     "before",
     "connecting",
@@ -39,11 +42,18 @@ R = TypeVar("R")
 C = TypeVar("C")
 Ts = TypeVarTuple("Ts")
 
+
+class _Shuts(Protocol):
+    def close(self) -> None: ...
+
+
+S = TypeVar("S", bound=_Shuts)
+#: A parent's clients, never finalised in a child: that could speak on the parent's sockets.
+_kept: list[object] = []
+
 #: A function that gives a bearer token.
 TokenFn: TypeAlias = Callable[[], str]
 
-#: One holder at a time: ``with lock:``.
-Lock = threading.Lock
 
 #: What ``connect`` returns: the connected object itself. (The async one has a ``Connecting``.)
 Connecting: TypeAlias = Annotated[C, "connected"]
@@ -67,11 +77,38 @@ def before(deadline: float | None, waited: R) -> R:
     return waited
 
 
-def acquire(lock: threading.Lock, deadline: float | None) -> bool:
-    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. The caller releases it."""
-    if deadline is None:
-        return lock.acquire()
-    return lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+class Lock:
+    """One holder at a time. A forked child finds it free: its holder is not there."""
+
+    __slots__ = ("__weakref__", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        _locks.add(self)
+
+    def acquire(self, deadline: float | None) -> bool:
+        """Take it by ``deadline``; ``False`` if it was not free in time."""
+        if deadline is None:
+            return self._lock.acquire()
+        return self._lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def forked(self) -> None:
+        self._lock = threading.Lock()
+
+
+_locks: Weakly[Lock] = Weakly()
+
+
+def _after_fork() -> None:
+    for lock in _locks.alive():
+        lock.forked()
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def connecting(opened: C) -> C:
@@ -140,16 +177,28 @@ class Lease(Generic[C]):
         return self._owner not in (None, threading.get_ident()) and self.marked()
 
 
-class Clients(Generic[C]):
+def _close_all(held: dict[bool, Lease[S]]) -> None:
+    """Close the clients that are safe to close, and hold none."""
+    while held:
+        _, lease = held.popitem()
+        if lease.marked():
+            lease.retired = True
+        else:
+            lease.client.close()
+
+
+class Clients(Generic[S]):
     """``KeyboardInterrupt`` lands only in the main thread, so the main thread has a client of its
     own, and all other threads share one. Each is made on first use. One that a call was
     interrupted in is dropped for a new one."""
 
-    def __init__(self, make: Callable[[], C]) -> None:
+    def __init__(self, make: Callable[[], S]) -> None:
         self._make = make
-        self._held: dict[bool, Lease[C]] = {}
+        self._held: dict[bool, Lease[S]] = {}
+        # A client never closed: its sockets are, when it is collected or the process ends.
+        weakref.finalize(self, _close_all, self._held)
 
-    def lease(self) -> Lease[C]:
+    def lease(self) -> Lease[S]:
         """The client for a call that is about to start."""
         main = threading.main_thread().ident
         mine = threading.get_ident() == main
@@ -163,22 +212,15 @@ class Clients(Generic[C]):
             lease = self._held.setdefault(mine, Lease(self._make(), main if mine else None))
         return lease
 
-    def take(self) -> list[C]:
-        """The clients that are safe to close. No client is held after."""
-        held, self._held = self._held, {}
-        safe: list[C] = []
-        for lease in held.values():
-            if lease.marked():
-                lease.retired = True
-            else:
-                safe.append(lease.client)
-        return safe
+    def close(self) -> None:
+        _close_all(self._held)
 
     def forget(self) -> None:
         """In a forked child: the parent's clients are not this process's."""
         for lease in self._held.values():
             lease.retired = True
-        self._held = {}
+            _kept.append(lease)
+        self._held.clear()
 
 
 class Reader:
@@ -242,6 +284,10 @@ class Reader:
         if self._expired:
             raise TimeoutError
         return chunk
+
+    def forked(self) -> None:
+        """In a forked child: the deadline's thread is not here, and may have held the lock."""
+        self._lock = threading.Lock()
 
     def close(self) -> None:
         """No more reads: the connection may be given to another request, so the deadline must not

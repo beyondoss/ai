@@ -27,7 +27,7 @@ from typing import Union
 import msgspec
 
 from . import _api
-from .errors import ProtocolError
+from .errors import UNREADABLE, ProtocolError
 from .models import JobEnd, JobExited, JobKilled, JobLost
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
@@ -666,9 +666,17 @@ def seconds(ms: int) -> float:
 # ---- what the sandbox said, as the kernel's bytes ----------------------------------------------
 
 
+def instant(epoch: int) -> datetime:
+    """The wire's epoch seconds as a time. One past what ``datetime`` holds is a ``ProtocolError``."""
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    except (OverflowError, ValueError, OSError):
+        raise ProtocolError("the sandbox sent a time that is none") from None
+
+
 def end_of(code: int, signal: int | None, ended: int | None) -> JobEnd:
     """How a job ended, from the wire's status. execd's status for an end nobody saw is -1."""
-    when = datetime.fromtimestamp(ended, tz=UTC) if ended else None
+    when = instant(ended) if ended else None
     if signal is not None:
         return JobKilled(signal, when)
     return JobLost(when) if code < 0 else JobExited(code, when)
@@ -679,7 +687,7 @@ def authority_of(k: Kernel, status: int, body: bytes, ours: str) -> str:
     field that is not there."""
     try:
         said = msgspec.json.decode(body, type=dict[str, object])
-    except msgspec.MsgspecError:
+    except UNREADABLE:
         said = {}
     message, code, sandbox = said.get("message"), said.get("code"), said.get("sandboxId")
     return k.authority(
@@ -721,7 +729,7 @@ def read_line(line: bytes, decode: Callable[[bytes], _api.Frame], sent_key: str)
         return Line(Frame.HEARTBEAT)
     try:
         return _read_frame(decode(line), sent_key)
-    except (msgspec.MsgspecError, UnicodeError, struct.error, ProtocolError) as e:
+    except (*UNREADABLE, struct.error, ProtocolError) as e:
         return bad_line(f"a line that is not a job frame: {e}")
 
 

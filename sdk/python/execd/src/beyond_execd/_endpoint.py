@@ -5,6 +5,7 @@ Nothing here is shown by ``repr`` or quoted by an error: not the token, not the 
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Mapping
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -31,13 +32,29 @@ def sendable(value: str) -> bool:
     return all(c == "\t" or " " <= c <= "~" for c in value)
 
 
+def _loopback(host: str) -> str | None:
+    """The ``httpx2`` URL pattern of ``host`` when it is this machine."""
+    if host != "localhost":
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return None
+        if not address.is_loopback:
+            return None
+        if address.version == 6:
+            return f"all://[{host}]"
+    return f"all://{host}"
+
+
 class Endpoint:
     """The sandbox's exec URL. The routes are beside it."""
 
-    __slots__ = ("_base", "label", "query")
+    __slots__ = ("_base", "label", "loopback", "query")
 
     #: ``scheme://host:port/path``: what errors name.
     label: str
+    #: The URL pattern of a loopback host, which never goes through a proxy.
+    loopback: str | None
     #: The URL's own query, sent with every request.
     query: str
 
@@ -63,6 +80,7 @@ class Endpoint:
             query = ""
             raise InvalidRequestError(refused)
         self.query = query
+        self.loopback = _loopback(parts.hostname or "")
         self._base = urlunsplit(parts)
         self.label = self._base
 
