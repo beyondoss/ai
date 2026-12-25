@@ -201,8 +201,8 @@ class FileStat:
         kind: ``file``, ``directory``, ``other``, or ``unknown``.
         api_kind: The sandbox's word for ``kind``.
         size: In bytes.
-        mtime: When it was last changed, with its zone. (The sandbox gives nanoseconds; this keeps
-            microseconds.)
+        mtime: When it was last changed, with its zone, to the microsecond.
+        mtime_ns: The same in nanoseconds since 1970, as ``os.stat`` gives it: exact.
         mode: The permission bits, as ``os.stat`` gives them: ``0o644``.
         writable: Whether the identity commands run as may write it.
         symlink: The link's text when the path itself is a symlink, else ``None``.
@@ -214,6 +214,7 @@ class FileStat:
     api_kind: str
     size: int
     mtime: datetime
+    mtime_ns: int
     mode: int
     writable: bool
     symlink: str | None = None

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from calendar import timegm
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime
@@ -49,6 +50,7 @@ _MKDIR_TIMEOUT: Final = 120.0
 _NOT_AN_ENTRY: Final = re.compile(r"^/+\Z|(^|/)\.\.?/*\Z")
 
 
+_FRACTION: Final = re.compile(r"\.([0-9]+)")
 #: The depth that asks for all of it.
 _ALL_DEPTHS: Final = 2**31 - 1
 
@@ -71,9 +73,17 @@ def _not_found(error: RemoteNotADirectoryError) -> RemoteFileNotFoundError:
     )
 
 
+def _nanoseconds(time: datetime, sent: str) -> int:
+    """``time`` in nanoseconds since 1970, with the digits of ``sent`` that ``datetime`` drops."""
+    fraction = _FRACTION.search(sent)
+    digits = fraction[1][:9].ljust(9, "0") if fraction else "0"
+    return timegm(time.utctimetuple()) * 1_000_000_000 + int(digits)
+
+
 def _stat(answer: _api.Stat) -> FileStat:
     try:
         mtime = datetime.fromisoformat(answer.mtime)
+        mtime_ns = _nanoseconds(mtime, answer.mtime)
         mode = int(answer.mode, 8)
     except (ValueError, OverflowError) as e:
         raise ProtocolError(f"a stat with a bad time or mode: {e}") from e
@@ -83,6 +93,7 @@ def _stat(answer: _api.Stat) -> FileStat:
         api_kind=answer.kind,
         size=answer.size,
         mtime=mtime,
+        mtime_ns=mtime_ns,
         mode=mode,
         writable=answer.writable,
         symlink=answer.symlink,
