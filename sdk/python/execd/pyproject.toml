@@ -1,0 +1,198 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "beyond-execd"
+version = "0.1.0.dev0"
+description = "Run commands in a sandbox, and read, write and search its files, over the exec protocol."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Beyond" }]
+keywords = ["sandbox", "exec", "execd"]
+dependencies = [
+  "anyio>=4.14.2",
+  "httpx2>=2.18.1",
+  "msgspec>=0.23",
+]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Typing :: Typed",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Programming Language :: Python :: Free Threading :: 2 - Beta",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+]
+
+[project.urls]
+Repository = "https://github.com/beyondoss/ai"
+Documentation = "https://github.com/beyondoss/ai/tree/main/sdk/python/execd#readme"
+
+[dependency-groups]
+# hatchling: the build hook is type-checked against it.
+dev = [
+  "pytest>=8",
+  "mypy>=2.1",
+  "ruff>=0.17",
+  "pyright[nodejs]==1.1.414",
+  "hatchling>=1.27",
+]
+
+[tool.uv]
+# Nothing published in the last three days, and no source builds of dependencies.
+exclude-newer = "3 days"
+no-build = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/beyond_execd"]
+
+# The wheel carries the job client's kernel as a native library (hatch_build.py), so it is platform-tagged.
+# There is no sdist: a platform without a wheel does not install (see hatch_build.py).
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `conformance` sits beside the tests and is not installed.
+pythonpath = [".", "scripts", "typecheck"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
+
+[tool.mypy]
+strict = true
+files = [
+  "src",
+  "tests",
+  "conformance",
+  "scripts",
+  "typecheck/run.py",
+  "typecheck/readme.py",
+  "hatch_build.py",
+  "../tools/wiregen",
+]
+mypy_path = ["src", "../tools/wiregen", "typecheck", "tests", "scripts"]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.11"
+reportUnnecessaryTypeIgnoreComment = true
+include = [
+  "src",
+  "tests",
+  "conformance",
+  "scripts",
+  "typecheck/run.py",
+  "typecheck/readme.py",
+  "hatch_build.py",
+  "../tools",
+]
+# Not `typecheck/wrong.py`, programs that must not type-check: `typecheck/run.py` reads it.
+exclude = ["**/__pycache__"]
+extraPaths = ["src", ".", "tests", "typecheck", "scripts", "../tools/wiregen"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["README.md"]
+
+[tool.ruff.lint]
+# DOC is a preview family: its codes are named one by one, and no other preview rule comes with it.
+preview = true
+explicit-preview-rules = true
+# Rule 9 of the Python standard, on the checks already here. Left off, though beyond-sdk has them:
+# ASYNC (`timeout=` is this package's public name for a limit), PTH (names are bytes, which `pathlib`
+# does not take), TRY, BLE and S (broad catches and subprocesses here are each deliberate and
+# commented), PLR09 (size is for review), EM (a message at its `raise` reads better than one bound to
+# a name first).
+select = [
+  "E",
+  "F",
+  "W",
+  "I",
+  "B",
+  "UP",
+  "A",
+  "C4",
+  "SIM",
+  "RUF",
+  "D",
+  "D417",
+  "DOC102",
+  "DOC201",
+  "DOC202",
+  "DOC402",
+  "DOC403",
+  "N",
+  "FBT",
+  "RET",
+  "ARG",
+  "PGH",
+  "DTZ",
+  "SLOT",
+  "PERF",
+  "FURB",
+]
+ignore = [
+  # The formatter owns line length.
+  "E501",
+  # `A | B` in an alias is a value the generator writes and reads.
+  "UP007",
+  "UP035",
+  # `_kernel as K` and `requests as R`: the short names the modules are read by.
+  "N812",
+  # A class's docstring says what its `__init__` takes.
+  "D107",
+  # A dunder method does what the language says it does.
+  "D105",
+  # D401 is off with the google convention: the guide takes a summary that says what a call does or
+  # what comes back.
+  # DOC501 and DOC502 are not selected: `Raises:` lists what a caller handles, which includes errors
+  # raised further down and leaves out misuse.
+]
+
+[tool.ruff.lint.pydoclint]
+# A summary that is the whole docstring says what comes back.
+ignore-one-line-docstrings = true
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.flake8-builtins]
+# `id` is the job's id in the public surface, as `handle.id`.
+ignorelist = ["id"]
+
+[tool.ruff.lint.per-file-ignores]
+# Generated from the spec: its names and its prose.
+"src/beyond_execd/_api.py" = ["ARG001", "D", "DOC", "E501"]
+# The two twins keep one signature, so one may not use an argument.
+"src/beyond_execd/_compat/*.py" = ["ARG001", "ARG002"]
+# The sync twin keeps the async shape, where a generator cannot `yield from`.
+"src/beyond_execd/_sync/*" = ["UP028"]
+# Programs that are wrong on purpose.
+"typecheck/wrong.py" = ["FBT001", "D"]
+# A test's handlers have the signature the harness calls, its cases are positional, it asserts, and
+# its names say what it does.
+"tests/*.py" = ["ARG001", "FBT001", "FBT003", "PERF402", "D", "DOC"]
+# Tools and harnesses are not public: the module docstring is the usage.
+"conformance/*.py" = ["D", "DOC"]
+"scripts/*.py" = ["D101", "D102", "D103", "DOC201", "A002", "FBT001"]
+"typecheck/*.py" = ["D101", "D102", "D103", "DOC201"]
+"hatch_build.py" = ["D102"]
+"../tools/**/*.py" = [
+  "D101",
+  "D102",
+  "D103",
+  "DOC201",
+  "FBT001",
+  "FBT003",
+  "FURB167",
+  "PERF401",
+]

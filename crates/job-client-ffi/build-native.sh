@@ -11,7 +11,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
-out=${1:-$root/sdk/python/sandbox/src/beyond_sandbox/_native}
+out=${1:-$root/sdk/python/execd/src/beyond_execd/_native}
 mkdir -p "$out"
 
 export RUSTUP_TOOLCHAIN=$(tr -d '[:space:]' <"$here/toolchain")

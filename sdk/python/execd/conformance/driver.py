@@ -1,0 +1,287 @@
+"""One request line in, one answer line out. Every op is the thinnest mapping from a request to one
+public call of :class:`~beyond_execd.Sandbox` or its async twin; the error vocabulary is the
+``kind`` of the exception. An op this driver does not implement is ``unsupported``."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import traceback
+from collections.abc import Awaitable, Callable
+
+import msgspec
+
+from beyond_execd import (
+    AsyncSandbox,
+    AuthError,
+    BusyError,
+    ConflictError,
+    ConnectError,
+    DiskFullError,
+    EndedBeforeOutputError,
+    EndpointError,
+    ExecdError,
+    InvalidRequestError,
+    JobExistsError,
+    JobGoneError,
+    JobRunningError,
+    KeyConflictError,
+    NotOfferedError,
+    OutputLostError,
+    PermissionDeniedError,
+    ProtocolError,
+    RemoteFileNotFoundError,
+    RemoteIOError,
+    RemoteIsADirectoryError,
+    RemoteNotADirectoryError,
+    RequestTimeoutError,
+    Sandbox,
+    SandboxGoneError,
+    SessionEndedError,
+    StdinClosedError,
+    StdinGapError,
+    StdinTimeoutError,
+    TooLargeError,
+    TransportError,
+    WaitTimeoutError,
+)
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.transport import Transport
+
+from . import bulk_ops, exec_ops, file_ops, job_ops
+from .answers import Answer
+from .client import AsyncClient, Plan, SyncClient
+from .handle_ops import HANDLE_OPS, AsyncHandles, Handles
+from .requests import Envelope, decode
+from .trees import TreeError
+
+# What a scenario's `requires.features` may name (sdk/conformance/DRIVER.md): this client reads the
+# raw stream, so it has all of them.
+FEATURES = [
+    "frames", "unbounded_stream", "exit_signal", "exec_env", "job_streams", "job_stdin",
+    "job_signal_op", "job_errors", "job_options", "job_marks", "job_pty", "job_start_key",
+    "job_handle_cursor", "job_handle_keep", "job_handle_remove_on_exit", "job_handle_gap",
+    "job_handle_hold", "job_handle_notify", "job_handle_times",
+]  # fmt: skip
+
+PLANS: dict[str, Callable[[bytes], Plan]] = {
+    "capabilities": file_ops.capabilities,
+    "exec": exec_ops.exec_,
+    "exec_stream": exec_ops.exec_stream,
+    "job_start": job_ops.start,
+    "job_start_held": job_ops.start_held,
+    "job_keep": job_ops.keep,
+    "job_seen": job_ops.seen,
+    "job_list": job_ops.list_,
+    "job_read": job_ops.read,
+    "job_attach": job_ops.attach,
+    "job_kill": job_ops.kill,
+    "job_remove": job_ops.remove,
+    "job_wipe": job_ops.wipe,
+    "job_write": job_ops.write,
+    "job_signal": job_ops.signal,
+    "job_resize": job_ops.resize,
+    "stat": file_ops.stat,
+    "read": file_ops.read,
+    "write": file_ops.write,
+    "write_if_unchanged": file_ops.write_if_unchanged,
+    "mkdir": file_ops.mkdir,
+    "list": file_ops.list_,
+    "upload": bulk_ops.upload,
+    "download": bulk_ops.download,
+    "extract": bulk_ops.extract,
+}
+
+OPS = ["hello", *HANDLE_OPS, *PLANS]
+
+
+class UnsupportedError(Exception):
+    """An op this driver does not implement."""
+
+
+def _code(e: ExecdError) -> str | None:
+    """The job condition of an error, by its class (DRIVER.md, ``job_errors``)."""
+    if isinstance(e, StdinClosedError):
+        return "stdin_never_opened" if e.code == "no_stdin" else "stdin_closed"
+    return next((code for cls, code in _CODES if isinstance(e, cls)), None)
+
+
+_CODES: tuple[tuple[type[ExecdError], str], ...] = (
+    (JobGoneError, "job_gone"),
+    (SandboxGoneError, "sandbox_gone"),
+    (SessionEndedError, "session_ended"),
+    (JobExistsError, "job_exists"),
+    (KeyConflictError, "key_conflict"),
+    (DiskFullError, "disk_full"),
+    (JobRunningError, "job_running"),
+    (StdinGapError, "stdin_gap"),
+    (OutputLostError, "output_lost"),
+)
+
+
+#: The scenarios' word for each error of the new surface, the narrower class first.
+_KINDS: tuple[tuple[type[ExecdError], str], ...] = (
+    (JobGoneError, "not_found"),
+    (SandboxGoneError, "not_found"),
+    (SessionEndedError, "not_found"),
+    (DiskFullError, "io"),
+    (OutputLostError, "output_lost"),
+    (WaitTimeoutError, "timeout"),
+    (StdinTimeoutError, "timeout"),
+    (EndedBeforeOutputError, "conflict"),
+    (ConflictError, "conflict"),
+    (ConnectError, "transport"),
+    (TransportError, "transport"),
+    (RequestTimeoutError, "timeout"),
+    (AuthError, "auth"),
+    (TooLargeError, "too_large"),
+    (ProtocolError, "protocol"),
+    (NotOfferedError, "not_offered"),
+    (InvalidRequestError, "invalid_request"),
+    (RemoteFileNotFoundError, "not_found"),
+    (RemoteIsADirectoryError, "is_directory"),
+    (RemoteNotADirectoryError, "not_a_directory"),
+    (PermissionDeniedError, "permission_denied"),
+    (RemoteIOError, "io"),
+    (ConflictError, "conflict"),
+    (BusyError, "endpoint"),
+    (EndpointError, "endpoint"),
+)
+
+
+def _failure(e: Exception, op: str) -> Answer:
+    if isinstance(e, ExecdError):
+        kind = next((k for cls, k in _KINDS if isinstance(e, cls)), "endpoint")
+        if op == "exec" and kind == "invalid_request" and e.status is not None:
+            # The scenarios call a command the sandbox refused "endpoint", whatever it said.
+            kind = "endpoint"
+        code = _code(e)
+        written = e.written if isinstance(e, (StdinClosedError, StdinGapError)) else None
+        return {
+            "kind": kind,
+            "detail": e.message,
+            **({} if code is None else {"code": code}),
+            **({} if written is None else {"written": written}),
+        }
+    if isinstance(e, UnsupportedError):
+        return {"kind": "unsupported", "detail": str(e)}
+    if isinstance(e, TreeError):
+        return {"kind": e.kind, "detail": e.detail}
+    traceback.print_exception(e, file=sys.stderr)
+    return {"kind": "io", "detail": f"driver bug: {type(e).__name__}: {e}"}
+
+
+def _line(id_: msgspec.Raw, key: str, value: Answer) -> bytes:
+    return msgspec.json.encode({"id": id_, key: value})
+
+
+def _token_of(code: int | None, out: str, err: str) -> str:
+    """A token command's stdout, trimmed (``CONFORMANCE_TOKEN_CMD``)."""
+    if code != 0:
+        said = err.strip()
+        raise RuntimeError(f"the token command exited with {code}" + (f": {said}" if said else ""))
+    token = out.strip()
+    if not token:
+        raise RuntimeError("the token command printed nothing")
+    return token
+
+
+def _token(cmd: str) -> Callable[[], str]:
+    def token() -> str:
+        done = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+        return _token_of(done.returncode, done.stdout, done.stderr)
+
+    return token
+
+
+def _async_token(cmd: str) -> Callable[[], Awaitable[str]]:
+    async def token() -> str:
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, err = await proc.communicate()
+        return _token_of(proc.returncode, out.decode(), err.decode(errors="replace"))
+
+    return token
+
+
+class Driver:
+    def __init__(self, *, use_async: bool) -> None:
+        self.name = "python-async" if use_async else "python"
+        self._url = os.environ.get("CONFORMANCE_URL", "")
+        self._bearer = os.environ.get("CONFORMANCE_BEARER") or None
+        self._token_cmd = os.environ.get("CONFORMANCE_TOKEN_CMD")
+        self._client: SyncClient | None = None
+        self._aclient: AsyncClient | None = None
+        self._handles = Handles()
+        self._ahandles = AsyncHandles()
+
+    # Construct without probing: a request is decoded and the client validates it before anything
+    # is sent, so a bad job id stays invalid_request instead of racing a transport error. Public
+    # Sandbox.connect still probes.
+    def _sync(self) -> SyncClient:
+        if self._client is None:
+            token = _token(self._token_cmd) if self._token_cmd else self._bearer
+            transport = Transport(self._url, token=token)
+            self._client = SyncClient(Sandbox(transport), transport)
+        return self._client
+
+    def _async(self) -> AsyncClient:
+        if self._aclient is None:
+            token = _async_token(self._token_cmd) if self._token_cmd else self._bearer
+            transport = AsyncTransport(self._url, token=token)
+            self._aclient = AsyncClient(AsyncSandbox(transport), transport)
+        return self._aclient
+
+    async def aclose(self) -> None:
+        if self._aclient is not None:
+            await self._aclient.sb.aclose()
+
+    def _hello(self) -> Answer:
+        return {"driver": self.name, "protocol": 1, "ops": OPS, "features": FEATURES}
+
+    @staticmethod
+    def _op(envelope: Envelope) -> str:
+        op = envelope.op
+        if not isinstance(op, str) or op not in OPS:
+            raise UnsupportedError(f"no such op {op!r}")
+        return op
+
+    def handle(self, line: str) -> bytes:
+        id_, op = msgspec.Raw(b"null"), ""
+        try:
+            raw = line.encode()
+            envelope = decode(raw, Envelope)
+            id_ = envelope.id
+            op = self._op(envelope)
+            if op == "hello":
+                answer = self._hello()
+            elif op in HANDLE_OPS:
+                answer = self._handles.run(op, raw, self._sync().sb)
+            else:
+                # Decoded before connecting, so a bad payload is never a transport error.
+                plan = PLANS[op](raw)
+                answer = plan.run(self._sync())
+            return _line(id_, "ok", answer)
+        except Exception as e:
+            return _line(id_, "error", _failure(e, op))
+
+    async def ahandle(self, line: str) -> bytes:
+        id_, op = msgspec.Raw(b"null"), ""
+        try:
+            raw = line.encode()
+            envelope = decode(raw, Envelope)
+            id_ = envelope.id
+            op = self._op(envelope)
+            if op == "hello":
+                answer = self._hello()
+            elif op in HANDLE_OPS:
+                answer = await self._ahandles.run(op, raw, self._async().sb)
+            else:
+                plan = PLANS[op](raw)
+                answer = await plan.arun(self._async())
+            return _line(id_, "ok", answer)
+        except Exception as e:
+            return _line(id_, "error", _failure(e, op))
