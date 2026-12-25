@@ -167,6 +167,40 @@ export class TransportError extends SandboxError {
 }
 
 /**
+ * A stdin `write`, `writeAt` or `end` whose `signal` aborted. `written` counts the bytes of this call that the sandbox
+ * said it took. With `exact` that is all there is: nothing of the call was sent. Without it `written` is a lower bound:
+ * a request was cut, and the sandbox may have taken more of it than it had said. `job.stdin.position()` asks.
+ */
+export class StdinAbortedError extends TransportError {
+  readonly written: number;
+  readonly exact: boolean;
+
+  constructor(
+    id: string,
+    written: number,
+    exact: boolean,
+    length: number,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      `job ${id}: stdin: aborted; ${
+        exact ? "nothing was sent" : `at least ${written}`
+      } of ${length} bytes${exact ? "" : " got in"}`,
+      options,
+    );
+    this.written = written;
+    this.exact = exact;
+    this.nothingWritten = exact;
+  }
+
+  override get hint(): string {
+    return this.exact
+      ? "Nothing was sent, so it is safe to send again."
+      : "Ask `position()` how far the stream got before sending any of these bytes again.";
+  }
+}
+
+/**
  * The connection was never made: refused, no route, or the name did not resolve. Nothing was sent, so
  * nothing happened. A {@link TransportError}: a catch of that keeps working.
  */

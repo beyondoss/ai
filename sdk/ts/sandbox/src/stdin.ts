@@ -4,6 +4,7 @@ import {
   InvalidRequestError,
   JobGoneError,
   ProtocolError,
+  StdinAbortedError,
   StdinClosedError,
   StdinGapError,
   TransportError,
@@ -89,6 +90,21 @@ function faultClass(
   }
 }
 
+/** `sent`, or nothing as soon as `signal` aborts: the request it was given to closes its own connection. */
+function unlessAborted(
+  sent: Promise<Sent>,
+  signal: AbortSignal | undefined,
+): Promise<Sent | undefined> {
+  if (signal === undefined) return sent;
+  return new Promise((resolve, reject) => {
+    const stop = (): void => resolve(undefined);
+    signal.addEventListener("abort", stop, { once: true });
+    sent.then(resolve, reject).finally(() =>
+      signal.removeEventListener("abort", stop)
+    );
+  });
+}
+
 /**
  * Write `length` bytes at stream position `at`. `send(from)` sends the write's bytes from stream position
  * `from` (`at <= from <= at + length`) to its end, with the caller's `eof`.
@@ -98,29 +114,47 @@ export async function writeStdin(
   at: number,
   length: number,
   send: (from: number) => Promise<Sent>,
+  signal?: AbortSignal,
 ): Promise<StdinWritten> {
   const k = await Kernel.load();
   let st = k.writeState(at, at + length);
   let ev: WEvent = { t: "go" };
   let detail = "";
+  // For an abort: whether any request left, and the first byte the endpoint has not said it holds.
+  let sent = false;
+  let held = at;
   for (;;) {
     const r = k.writeStep(st, ev, Date.now(), randomDraw());
     st = r.state;
     for (const a of r.actions) {
       switch (a.t) {
         case "send": {
-          const s = await send(a.at);
-          ev = s.ev;
-          detail = s.detail;
+          held = a.at;
+          let s: Sent | undefined;
+          if (!signal?.aborted) {
+            sent = true;
+            s = await unlessAborted(send(a.at), signal);
+          }
+          if (s === undefined) ev = { t: "close" };
+          else {
+            ev = s.ev;
+            detail = s.detail;
+          }
           break;
         }
         case "sleep":
-          await pause(a.untilMs - Date.now());
-          ev = { t: "tick" };
+          await pause(a.untilMs - Date.now(), signal);
+          ev = signal?.aborted ? { t: "close" } : { t: "tick" };
           break;
         case "done":
           return { written: a.written, closed: a.closed };
         case "fail":
+          // Only an abort closes a write.
+          if (a.fault === "cancelled") {
+            throw new StdinAbortedError(id, held - at, !sent, length, {
+              cause: signal?.reason,
+            });
+          }
           if (a.fault === "too_large" && a.status === 0) {
             detail =
               `one write is at most ${WRITE_MAX} bytes (128 KiB) and this one is ${length}, so nothing was sent: `

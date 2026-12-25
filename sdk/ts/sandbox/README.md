@@ -154,6 +154,28 @@ that takes a `mark` on `signal` and `stdin`; an older one refuses those calls.
 When one fails, the ones queued behind it fail with `ConflictError` and send nothing. Two handles of one job do not share
 that order, and `writeAt` is at your own position.
 
+A write waits as long as the job takes to read its input. A job that never reads keeps it waiting for as long as it
+lives. To stop waiting, pass `signal` to `write`, `writeAt` or `end`:
+
+```ts
+await job.stdin.write(data, { signal: AbortSignal.timeout(10_000) });
+```
+
+The call ends at once with `StdinAbortedError` (a `TransportError`) and closes its connection. The job runs on.
+
+- `written` counts the bytes of this call that the sandbox said it took.
+- `exact: true` means nothing was sent: `written` is 0.
+- `exact: false` means `written` is a lower bound. The sandbox may have taken more. `position()` asks it.
+
+The next `write` on the handle asks the sandbox where the stream is and goes there. The bytes the stopped call got in
+stay in the stream, ahead of it. This relies on execd seeing the closed connection before the next request, as it does
+over a direct connection.
+
+A terminal keeps taking the bytes it was handed after the call is stopped. Until it has taken all of them, `write` is
+`ConflictError` and sends nothing. The message names the position to wait for.
+If `position()` never gets there, the rest did not arrive. `sb.jobs.get(id)` gives a new handle that writes where the
+terminal is.
+
 | call                                                                                                                                   | what it does                                                                                                                                                                           |
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, name, retainBytes, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
@@ -280,6 +302,7 @@ Every wire op is one level down, under the wire's names, with nothing hidden: `s
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
 `read` of a job that is not there answers
 `state: "gone"`. The calls are execd's `/v1` routes; a many-ids call is one request per job, 16 at a time.
+`writeStdin` takes a `signal` too; a transport of your own must honour it, or `stdin` calls cannot be stopped.
 
 An execd from before `/v1` is refused (`not_offered`) wherever it would do something it was not asked: a job start, or a
 command with `env`. The transport asks once (`GET /v1/jobs`).

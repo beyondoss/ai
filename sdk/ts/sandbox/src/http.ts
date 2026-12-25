@@ -55,6 +55,7 @@ import {
   type RunResult,
   type SearchRouteQuery,
   silenceMs,
+  type StdinOptions,
   type StdinWritten,
   type StoppedProcess,
   type StreamOptions,
@@ -2069,7 +2070,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<StdinWritten> {
     return writeThroughKernel(
       id,
@@ -2077,6 +2078,7 @@ class HttpJobs implements JobOps {
       data.length,
       (from) =>
         this.writeOnce(scope, id, from, data.subarray(from - at), eof, req),
+      req?.signal,
     );
   }
 
@@ -2087,7 +2089,7 @@ class HttpJobs implements JobOps {
     at: number,
     data: Uint8Array,
     eof: boolean,
-    req?: MarkOptions,
+    req?: StdinOptions,
   ): Promise<Sent> {
     const query: Operations["writeJobStdin"]["parameters"]["query"] = {
       scope,
@@ -2104,6 +2106,7 @@ class HttpJobs implements JobOps {
         method: "POST",
         body: data,
         headers: { "content-type": "application/octet-stream" },
+        signal: req?.signal,
         ...this.t.limits(),
         ...headers,
       });
