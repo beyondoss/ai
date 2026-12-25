@@ -59,6 +59,8 @@ struct St {
     /// A write to the spool failed (the environment's fact; the kernel is told by `SpoolFailed`).
     broke: bool,
     bad: u8,
+    /// The highest stdin fence execd sent, 0 for none.
+    named: u64,
 }
 
 const V_K1: u8 = 1;
@@ -78,6 +80,8 @@ enum A {
     Land,
     /// A write of the output to the spool fails.
     SpoolFails,
+    /// execd names a stdin fence.
+    Fence(u64),
 }
 
 struct M;
@@ -118,6 +122,7 @@ impl Model for M {
             kills: 0,
             broke: false,
             bad: 0,
+            named: 0,
         }]
     }
 
@@ -143,6 +148,8 @@ impl Model for M {
         }
         if s.k.conn {
             out.push(A::Lose);
+            out.push(A::Fence(1));
+            out.push(A::Fence(2));
             for at in 0..STREAM {
                 for len in 1..=STREAM - at {
                     out.push(A::Send(at, len));
@@ -208,6 +215,10 @@ impl Model for M {
                     s.pending = (from..from + take).map(|b| b as u8).collect();
                 }
             }
+            A::Fence(fence) => {
+                s.named = s.named.max(fence);
+                s.run(KEv::Fence { fence });
+            }
             A::SpoolFails => {
                 s.broke = true;
                 // The keeper performs the kill the kernel names: the shell dies by `SIGKILL`.
@@ -266,6 +277,10 @@ impl Model for M {
                             || exit_status(&s.k) == Some((SPOOL_FAILED_CODE, None)))
                 },
             ),
+            Property::always(
+                "F5: the keeper keeps the highest fence execd sent, whatever connects or leaves",
+                |_, s: &St| s.k.fence == (s.named > 0).then_some(s.named),
+            ),
             // T5-live, bounded: whenever a write could still be sent and the keeper is up, the bytes
             // the stream owes are fewer than `STREAM + 1`, and what is pending is exactly the next ones.
             Property::always(
@@ -307,6 +322,7 @@ fn faithful_keeper() {
     feature = "mut_keeper_waits_forever",
     feature = "mut_keeper_exits_unasked",
     feature = "mut_keeper_reconnect_resets_written",
+    feature = "mut_keeper_reconnect_resets_fence",
     feature = "mut_spool_failure_silent",
     feature = "mut_spool_failure_keeps_code",
     feature = "mut_stdin_replays",
@@ -324,6 +340,8 @@ fn the_mutation_turns_its_property_red() {
         || cfg!(feature = "mut_spool_failure_keeps_code")
     {
         "Q6: "
+    } else if cfg!(feature = "mut_keeper_reconnect_resets_fence") {
+        "F5: "
     } else {
         "T5: "
     };

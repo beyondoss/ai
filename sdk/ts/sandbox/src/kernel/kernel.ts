@@ -112,7 +112,9 @@ export type WFault =
   | "protocol"
   | "sandbox_gone"
   | "session_ended"
-  | "cancelled";
+  | "cancelled"
+  | "stale"
+  | "not_offered";
 const WFAULTS: readonly WFault[] = [
   "job_gone",
   "no_stdin",
@@ -126,6 +128,8 @@ const WFAULTS: readonly WFault[] = [
   "sandbox_gone",
   "session_ended",
   "cancelled",
+  "stale",
+  "not_offered",
 ];
 
 /**
@@ -140,6 +144,8 @@ export type WEvent =
     retryAfterS: number;
     closed: boolean;
     written?: number;
+    /** A take's `200` has it. */
+    fence?: number;
     error: string;
   }
   | { t: "broke" }
@@ -148,7 +154,8 @@ export type WEvent =
 
 /** What a stdin write's shell does. */
 export type WAction =
-  | { t: "send"; at: number }
+  | { t: "send"; at: number; fence?: number }
+  | { t: "take" }
   | { t: "sleep"; untilMs: number }
   | { t: "done"; written: number; closed: boolean }
   | { t: "fail"; fault: WFault; status: number; held?: number };
@@ -203,11 +210,11 @@ interface Exports {
 type Call = (inp: number, n: number, out: number, cap: number) => number;
 
 /** The ABI `codec.rs` lays out. A change to a layout there bumps `ABI_VERSION`, and this must follow. */
-const ABI_VERSION = 9;
+const ABI_VERSION = 10;
 /** Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor. */
 const BUF = 1024;
 const STATE = 96;
-const WSTATE = 29;
+const WSTATE = 40;
 /** The longest one field of `authority`'s input: four of them and the status fit one call's buffer. */
 const MAX_FIELD = 240;
 
@@ -216,6 +223,12 @@ const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 function safe(v: bigint, what: string): number {
   if (v > MAX_SAFE) throw new ProtocolError(`${what} is past 2^53`);
   return Number(v);
+}
+
+/** A number that may be absent: a flag byte, then the `u64` when it is there. */
+function opt(w: Wr, n: number | undefined): void {
+  if (n === undefined) w.u8(0);
+  else w.u8(1).u64(n);
 }
 
 /** A writer of the codec's little-endian integers. */
@@ -544,12 +557,21 @@ export class Kernel {
     return { state: next, actions };
   }
 
-  /** A stdin write of the stream positions `at` to `end`, not yet sent. */
-  writeState(at: number, end: number): WState {
-    return this.call(
-      this.x.jc_write_state,
-      Uint8Array.from(new Wr().u64(at).u64(end).b),
-    ) as WState;
+  /**
+   * A stdin write of `length` bytes, not yet sent: at stream position `at`, after a take when `take`. With no `at`
+   * the take says where. `fence` is the one the handle's last take was given.
+   */
+  writeState(
+    at: number | undefined,
+    length: number,
+    take: boolean,
+    fence: number | undefined,
+  ): WState {
+    const w = new Wr();
+    opt(w, at);
+    w.u64(length).u8(take ? 1 : 0);
+    opt(w, fence);
+    return this.call(this.x.jc_write_state, Uint8Array.from(w.b)) as WState;
   }
 
   /** One step of a stdin write: its next state and what the shell does. */
@@ -569,8 +591,8 @@ export class Kernel {
         // text the endpoint writes is far shorter, so a longer one is none of them either way).
         const text = new TextEncoder().encode(ev.error).subarray(0, 64);
         w.u8(1).u16(ev.status).u32(ev.retryAfterS).u8(0).u8(ev.closed ? 1 : 0);
-        if (ev.written === undefined) w.u8(0);
-        else w.u8(1).u64(ev.written);
+        opt(w, ev.written);
+        opt(w, ev.fence);
         w.bytes(text);
         break;
       }
@@ -589,8 +611,15 @@ export class Kernel {
     const actions: WAction[] = [];
     for (let n = r.u8(); n > 0; n--) {
       switch (r.u8()) {
-        case 0:
-          actions.push({ t: "send", at: r.u64("position") });
+        case 0: {
+          const at = r.u64("position");
+          const has = r.u8() === 1;
+          const fence = r.u64("fence");
+          actions.push(has ? { t: "send", at, fence } : { t: "send", at });
+          break;
+        }
+        case 4:
+          actions.push({ t: "take" });
           break;
         case 1:
           actions.push({ t: "sleep", untilMs: r.u64("time") });

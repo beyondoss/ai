@@ -1666,6 +1666,7 @@ const STDIN_WORDS: ReadonlyMap<string, string> = new Map([
   ["no_stdin", "the job has no stdin"],
   ["terminal_hung_up", "the terminal hung up"],
   ["stdin_closed", "stdin is closed"],
+  ["stale_writer", "another writer has the job's stdin"],
 ]);
 
 /** `PATCH`'s body. The document types `notify` as never `null`, but `null` is how execd clears it. */
@@ -2067,36 +2068,60 @@ class HttpJobs implements JobOps {
   async writeStdin(
     scope: string,
     id: string,
-    at: number,
+    at: number | undefined,
     data: Uint8Array,
     eof: boolean,
     req?: StdinOptions,
   ): Promise<StdinWritten> {
     return writeThroughKernel(
       id,
-      at,
-      data.length,
-      (from) =>
-        this.writeOnce(scope, id, from, data.subarray(from - at), eof, req),
+      {
+        at,
+        length: data.length,
+        take: req?.take === true,
+        fence: req?.fence,
+      },
+      (request) =>
+        this.writeOnce(
+          scope,
+          id,
+          request === "take" ? undefined : {
+            at: request.at,
+            fence: request.fence,
+            // `skip` bytes of the data are in the stream already.
+            data: data.subarray(request.skip),
+            eof,
+          },
+          req,
+        ),
       req?.signal,
     );
   }
 
-  /** One send of a stdin write: the kernel's event for what came back. */
+  /** One request of a stdin write, a send or (with no `send`) a take: the kernel's event for what came back. */
   private async writeOnce(
     scope: string,
     id: string,
-    at: number,
-    data: Uint8Array,
-    eof: boolean,
+    send:
+      | {
+        at: number;
+        fence: number | undefined;
+        data: Uint8Array;
+        eof: boolean;
+      }
+      | undefined,
     req?: StdinOptions,
   ): Promise<Sent> {
     const query: Operations["writeJobStdin"]["parameters"]["query"] = {
       scope,
-      at,
-      eof,
       timeout_ms: JOB_OP_TIMEOUT_MS,
     };
+    if (send === undefined) query.take = true;
+    else {
+      query.at = send.at;
+      query.eof = send.eof;
+      if (send.fence !== undefined) query.fence = send.fence;
+    }
     if (req?.mark !== undefined) query.mark = req.mark;
     const headers = this.headers(req);
     let ex: Exchange;
@@ -2104,7 +2129,7 @@ class HttpJobs implements JobOps {
       await this.t.proveV1();
       ex = await this.t.call(target("/v1/jobs/{id}/stdin", query, id), {
         method: "POST",
-        body: data,
+        ...(send === undefined ? {} : { body: send.data }),
         headers: { "content-type": "application/octet-stream" },
         signal: req?.signal,
         ...this.t.limits(),
@@ -2137,6 +2162,7 @@ class HttpJobs implements JobOps {
           retryAfterS: retryAfterOf(ex.res),
           closed: v.closed === true || code === "stdin_closed",
           ...(typeof written === "number" ? { written } : {}),
+          ...(typeof v.fence === "number" ? { fence: v.fence } : {}),
           error: STDIN_WORDS.get(code)
             ?? (typeof said.message === "string" ? said.message : ""),
         },

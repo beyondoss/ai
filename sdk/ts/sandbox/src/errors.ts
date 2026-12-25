@@ -549,6 +549,28 @@ export class StdinGapError extends ConflictError {
 }
 
 /**
+ * Another writer took the job's stdin (409 `stale_writer`): another handle, or another process, wrote to it after it
+ * lost track of an earlier write. Nothing more of this call lands. `written` counts the bytes of this call that the
+ * sandbox had said it took (at least that many landed); `position` is the stream position the refusal said, which
+ * may count the other writer's bytes. The handle's next `write` takes the stream back.
+ */
+export class StdinTakenError extends ConflictError {
+  readonly written: number;
+  readonly position: number | undefined;
+
+  constructor(
+    detail: string,
+    written: number,
+    position?: number,
+    options?: { cause?: unknown },
+  ) {
+    super(`${detail}; at least ${written} bytes of this call got in`, options);
+    this.written = written;
+    this.position = position;
+  }
+}
+
+/**
  * The exception class of `kind`, for code that has only the name (and optional HTTP status /
  * cause).
  */

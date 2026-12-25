@@ -50,7 +50,11 @@ function read(
   if (leaf === "stdin") {
     const eof = query.eof === "true";
     const data = raw.toString("base64");
-    return { job: { op: "write", ...at, eof, data } };
+    const fence = {
+      ...(query.take === "true" ? { take: true } : {}),
+      ...(query.fence === undefined ? {} : { fence: Number(query.fence) }),
+    };
+    return { job: { op: "write", ...at, eof, data, ...fence } };
   }
   if (leaf === "signal") return { job: { op: "signal", ...at, ...body } };
   if (leaf === "stop") return { job: { op: "kill", ...at, ...body } };
