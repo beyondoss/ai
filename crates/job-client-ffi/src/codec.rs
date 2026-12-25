@@ -166,7 +166,12 @@ impl Rd<'_> {
             until_ms: self.u64()?,
             take: self.flag()?,
             placed: self.flag()?,
-            fence: self.opt_u64()?,
+            // Nine bytes either way, so that a state has one length (`put_opt_u64`).
+            fence: match (self.u8()?, self.u64()?) {
+                (0, 0) => None,
+                (1, n) => Some(n),
+                _ => return Err(BAD_INPUT),
+            },
         })
     }
 

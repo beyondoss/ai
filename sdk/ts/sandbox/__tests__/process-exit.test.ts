@@ -98,11 +98,13 @@ describe("a program stays up while a call is waiting, and no longer", () => {
 
   it("a connection dropped under stdin.write(): the write completes before the program ends", async () => {
     let dropped = false;
-    const r = await program((_, res, req) => {
+    const r = await program((seen, res, req) => {
+      const { take } = seen.body.job as { take?: boolean };
       if (!dropped) {
         dropped = true;
         req.socket.destroy();
-      } else json(res, 200, { written: 2 });
+        // A handle from `get` takes the stream before it writes.
+      } else json(res, 200, take ? { written: 0, fence: 1 } : { written: 2 });
     }, `await job.stdin.writeAt(0, "hi"); console.log("written");`);
     expect(r).toMatchObject({ code: 0, out: "written" });
     expect(r.ms).toBeLessThan(PROMPT_MS);
