@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { extract } from "../src/bulk.js";
+import { extract, Extractor } from "../src/bulk.js";
 import { concat } from "../src/bytes.js";
 import { SandboxError } from "../src/errors.js";
 import {
@@ -337,6 +337,34 @@ describe("extraction rules", () => {
     refused(rawTar([["../d/", "5", "", "", 0o755]]), /\.\./);
     refused(rawTar([file("/tmp/bulk-ts-abs.txt")]), /absolute/);
     expect(existsSync("/tmp/bulk-ts-abs.txt")).toBe(false);
+  });
+
+  it("refuses a name Windows reads as something else, there", () => {
+    const at = (root: string, archive: Uint8Array) => {
+      const ex = new Extractor(root, true);
+      new TarParser().feed(archive, ex);
+      return ex.counts;
+    };
+    const names = [
+      "..\\up",
+      "C:evil",
+      "a/C:\\evil",
+      "f:stream",
+      "a./b",
+      ".. /b",
+      "b ",
+      "NUL",
+      "com1.txt",
+    ];
+    for (const name of names) {
+      const root = tmp();
+      expect(() => at(root, rawTar([file(name)])), name).toThrow(/Windows/);
+      expect(readdirSync(root), name).toEqual([]);
+      const { links, skippedLinkCount } = at(root, rawTar([link("l", name)]));
+      expect([links, skippedLinkCount], name).toEqual([0, 1]);
+    }
+    expect(at(tmp(), rawTar([file("console/.env"), file("com10")])).files)
+      .toBe(2);
   });
 
   it("checks a name that is not UTF-8 by its bytes", () => {

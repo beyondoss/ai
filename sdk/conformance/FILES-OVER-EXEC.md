@@ -795,7 +795,10 @@ leaving what was already written. `WHY` is one of `it is absolute`,
 1. A member name is split on `/`; empty and `.` components are dropped; a name
    that is absolute, has a `..` component or a NUL, or is not valid UTF-8, is
    refused. A name that is empty after that (`./`, the root) is skipped: it
-   sets no mode or mtime on `local_dir`.
+   sets no mode or mtime on `local_dir`. On Windows a component that Windows
+   reads as anything but a file of that name (`\`, `:`, another character it
+   does not allow, a trailing dot or space, a device such as `NUL`) is refused
+   too, and a link whose target has one is skipped (rule 4).
 2. Every component above a member's last must be a real directory at that
    moment (an `lstat`, not a `stat`); a missing one is created (mode `0o755`);
    a **symbolic link or file there is refused**: nothing is ever written
