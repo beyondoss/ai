@@ -19,7 +19,6 @@ from urllib.parse import urlsplit
 
 import msgspec
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn as FakeConn
 from fake import Fake, Seen
 
@@ -44,6 +43,7 @@ from beyond_execd import (
 )
 from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 T = "2026-12-22T17:00:00.000000000Z"

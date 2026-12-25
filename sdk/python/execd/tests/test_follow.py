@@ -347,15 +347,20 @@ def test_a_busy_or_short_write_is_sent_again_from_the_position_the_job_has() -> 
     answers = [(429, error_body("too_many")), (200, b'{"written":7}'), (200, b'{"written":9}')]
 
     def route(conn: Conn, seen: Seen) -> bool:
+        if query(seen).get("take") == "true":
+            conn.answer(b'{"written":5,"fence":1}')
+            return True
         status, body = answers.pop(0)
         conn.answer(body, status)
         return True
 
     with fake(jobs_endpoint(route)) as server:
         got = client(server.url).jobs.get("j").stdin.write_at(5, b"abcd", eof=True)
-        sent = [(query(s)["at"], s.body) for s in writes(server)]
+        taken, *rest = writes(server)
+        sent = [(query(s)["at"], query(s)["fence"], s.body) for s in rest]
     assert got.written == 9
-    assert sent == [("5", b"abcd"), ("5", b"abcd"), ("7", b"cd")]
+    assert (query(taken).get("take"), taken.body) == ("true", b"")
+    assert sent == [("5", "1", b"abcd"), ("5", "1", b"abcd"), ("7", "1", b"cd")]
 
 
 @pytest.mark.parametrize(

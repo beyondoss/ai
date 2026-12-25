@@ -35,12 +35,12 @@ from types import FrameType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
-from beyond_execd._sync.front import Direct
 from fake import Conn, Fake, Seen
 
 from beyond_execd import AsyncSandbox, Sandbox
 from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 ONE = b'{"exit_code":0,"stdout":"%s","stderr":""}' % base64.b64encode(b"x" * 20000)

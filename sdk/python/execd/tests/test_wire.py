@@ -10,7 +10,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn, Fake, Seen, error_body, fake, ok_exec
 from test_jobs_surface import aclient, client
 
@@ -23,6 +22,7 @@ from beyond_execd import (
     Stdout,
     TransportError,
 )
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 HI = b'{"stdout":"aGk="}\n'

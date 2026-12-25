@@ -36,6 +36,7 @@ from ..errors import (
     SessionEndedError,
     StdinClosedError,
     StdinGapError,
+    StdinTakenError,
     TerminalStalledError,
     TransportError,
     WaitTimeoutError,
@@ -454,6 +455,7 @@ _STDIN_WORDS = {
     "no_stdin": "the job has no stdin",
     "terminal_hung_up": "the terminal hung up",
     "stdin_closed": "stdin is closed",
+    "stale_writer": "another writer has the job's stdin",
 }
 
 
@@ -461,20 +463,32 @@ _STDIN_WORDS = {
 class Write:
     """How a write came out."""
 
-    #: The last stdin position the sandbox reported; ``None``: it reported none.
+    #: Where the stream stands after a write that is done; of one that failed, what the refusal said.
     written: int | None = None
     closed: bool = False
-    #: A request was cut after that report, so the position may be further on.
-    unknown: bool = False
+    #: The fence its bytes were sent under: the handle's, or what a take gave.
+    fence: int | None = None
     #: The caller's time limit passed.
     expired: bool = False
-    #: A write request left, or may have.
-    sent: bool = False
+    #: The stream position its first byte went to; ``None``: no byte left.
+    start: int | None = None
+    #: How many of its bytes the sandbox has said it holds.
+    landed: int = 0
     error: ExecdError | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.error is None and not self.expired
 
 
 def _write_fault(
-    fault: str, status: int, refused: Refusal | None, held: int | None, length: int, job: str
+    fault: str,
+    status: int,
+    refused: Refusal | None,
+    held: int | None,
+    out: Write,
+    length: int,
+    job: str,
 ) -> ExecdError:
     said = refused.error if refused else None
     message = f"job {job} stdin: {said.message if said else fault}"
@@ -490,6 +504,14 @@ def _write_fault(
             return StdinClosedError(message, written=held, code="terminal_hung_up", status=answered)
         case "gap":
             return StdinGapError(message, written=held, status=answered)
+        case "stale":
+            return StdinTakenError(message, written=out.landed, position=held, status=answered)
+        case "not_offered":
+            return NotOfferedError(
+                f"job {job} stdin: the sandbox's execd cannot take a stream over, so a write whose "
+                "position is not known is not sent",
+                status=answered,
+            )
         case "too_large" | "invalid":
             if said:
                 return InvalidRequestError(message, status=answered)
@@ -508,9 +530,6 @@ class _Wrote:
     """What one send of a write saw."""
 
     event: bytes
-    written: int | None = None
-    cut: bool = False
-    sent: bool = True
     refused: Refusal | None = None
 
 
@@ -523,7 +542,7 @@ def _write_once(
     try:
         transport.prove(limit.at)
     except (TransportError, RequestTimeoutError):
-        return _Wrote(K.WriteEvent.BROKE, sent=False)
+        return _Wrote(K.WriteEvent.BROKE)
     try:
         got = transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
@@ -533,11 +552,11 @@ def _write_once(
                     f"job {job}: the id names another job now", job_id=job, code="mark_mismatch"
                 )
             error = got.error
-            written = (
-                error.written
-                if isinstance(error, (StdinClosedError, StdinGapError, TerminalStalledError))
-                else None
-            )
+            written = None
+            if isinstance(error, (StdinClosedError, StdinGapError, TerminalStalledError)):
+                written = error.written
+            elif isinstance(error, StdinTakenError):
+                written = error.position
             event = K.WriteEvent.answered(
                 got.status,
                 int(got.retry_after or 0),
@@ -545,24 +564,22 @@ def _write_once(
                 written=written,
                 error=_STDIN_WORDS.get(said, ""),
             )
-            return _Wrote(event, written=written, refused=got)
+            return _Wrote(event, got)
         try:
             data = got.read_all(MAX_ANSWER)
         finally:
             got.close()
     except (TransportError, RequestTimeoutError):
-        return _Wrote(K.WriteEvent.BROKE, cut=True)
+        return _Wrote(K.WriteEvent.BROKE)
     try:
         result = op.answer(data)
     except UNREADABLE:
-        return _Wrote(
-            K.WriteEvent.answered(got.status, 0, closed=False, written=None, error=""), cut=True
-        )
+        return _Wrote(K.WriteEvent.answered(got.status, 0))
     closed = result.closed is True
-    return _Wrote(
-        K.WriteEvent.answered(got.status, 0, closed=closed, written=result.written, error=""),
-        written=result.written,
+    event = K.WriteEvent.answered(
+        got.status, 0, closed=closed, written=result.written, fence=result.fence
     )
+    return _Wrote(event)
 
 
 def write_stdin(
@@ -570,65 +587,72 @@ def write_stdin(
     scope: str,
     job: str,
     mark: str | None,
-    at: int,
+    at: int | None,
     data: bytes,
     *,
     eof: bool,
     limit: K.Limit,
+    take: bool = False,
+    fence: int | None = None,
 ) -> Write:
-    """Write ``data`` at stdin position ``at``.
+    """Write ``data`` at stdin position ``at``; ``None``: where the stream stands once it is taken.
 
     A busy sandbox, a cut and a short write are waited out and sent again from the first byte the
-    sandbox does not hold.
+    sandbox does not hold. ``take``: first take the stream, so that no earlier write still on its way
+    can land. ``fence`` is what this writer's last take was given.
 
     Returns:
         How the write came out.
     """
-    out = Write()
+    out = Write(fence=fence)
     length = len(data)
     op: _api.Operation[_api.StdinResult, Never] | None = None
     try:
         k = K.load()
-        state = k.write_state(at, at + length)
+        state = k.write_state(at, length, take=take, fence=fence)
         event = K.WriteEvent.GO
         refused: Refusal | None = None
         while True:
             state, actions = k.write_step(state, event, K.now_ms(), K.draw())
             for a in actions:
-                if isinstance(a, K.WriteSend):
+                if isinstance(a, (K.WriteSend, K.WriteTake)):
                     if limit.passed():
                         event = K.WriteEvent.CLOSE
                         continue
-                    op = replace(
-                        _api.write_job_stdin(
-                            job,
-                            scope=scope,
-                            at=a.at,
-                            eof=eof,
-                            timeout_ms=limit.server_wait_ms(),
-                            mark=mark,
-                        ),
-                        body=data[a.at - at :],
-                    )
+                    wait = limit.server_wait_ms()
+                    if isinstance(a, K.WriteTake):
+                        op = _api.write_job_stdin(
+                            job, scope=scope, take=True, timeout_ms=wait, mark=mark
+                        )
+                    else:
+                        start = out.start = a.at if out.start is None else out.start
+                        out.landed, out.fence = a.at - start, a.fence
+                        op = replace(
+                            _api.write_job_stdin(
+                                job,
+                                scope=scope,
+                                at=a.at,
+                                eof=eof,
+                                timeout_ms=wait,
+                                mark=mark,
+                                fence=a.fence,
+                            ),
+                            body=data[a.at - start :],
+                        )
                     wrote = _write_once(transport, op, job, limit)
                     event, refused = wrote.event, wrote.refused
-                    if wrote.written is not None:
-                        out.written, out.unknown = wrote.written, False
-                    out.unknown = out.unknown or wrote.cut
-                    out.sent = out.sent or wrote.sent
                 elif isinstance(a, K.WriteSleep):
                     compat.sleep(K.wait_s(a.until_ms, limit.ends_ms))
                     event = K.WriteEvent.CLOSE if limit.passed() else K.WriteEvent.TICK
                 elif isinstance(a, K.WriteDone):
-                    out.written, out.closed, out.unknown = a.written, a.closed, False
+                    out.written, out.closed = a.written, a.closed
                     return out
                 elif a.fault == "cancelled":
                     out.expired = True
                     return out
                 else:
-                    held = a.held if a.held is not None else out.written
-                    out.written = held
-                    out.error = _write_fault(a.fault, a.status, refused, held, length, job)
+                    out.written = a.held
+                    out.error = _write_fault(a.fault, a.status, refused, a.held, out, length, job)
                     return out
     finally:
         data = b""

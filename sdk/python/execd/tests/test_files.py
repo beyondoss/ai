@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
-from beyond_execd._sync.front import Direct
 from fake import Conn, Seen, error_body, fake
 
 from beyond_execd import (
@@ -30,6 +29,7 @@ from beyond_execd import (
 from beyond_execd._async import transport as async_transport
 from beyond_execd._async.front import AsyncDirect
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 #: Starts with the spaces a long command's keep-alive is made of: a file's own must be kept.
 DATA = b" \n\t " + bytes(range(256)) * 2000

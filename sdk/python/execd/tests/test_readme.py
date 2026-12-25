@@ -8,10 +8,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from beyond_execd._sync.front import Direct
 from readme import PREAMBLE, blocks
 
 from beyond_execd import _api
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"

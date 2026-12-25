@@ -32,6 +32,7 @@ from ..errors import (
     OutputLostError,
     OutputTooLargeError,
     ProtocolError,
+    StdinTakenError,
     StdinTimeoutError,
     SurvivorsError,
     WaitTimeoutError,
@@ -59,6 +60,7 @@ from .follow import (
     OnReconnecting,
     Output,
     Term,
+    Write,
     follow,
     write_stdin,
 )
@@ -191,8 +193,11 @@ class AsyncJobStdin:
 
     Writes go one at a time, in the order they were called. When ``write`` or ``close`` fails,
     those already queued behind it fail with ``ConflictError`` and send nothing: no byte follows a
-    hole. The order is this handle's; two handles of one job still collide. One write is at most
-    128 KiB.
+    hole. One write is at most 128 KiB.
+
+    A handle that does not know where the stream is (one from ``get`` or ``resume``, or one whose last
+    write failed or was stopped) takes the stream before it writes: nothing that an earlier write still
+    has on its way can land after that. The writer it was taken from gets ``StdinTakenError``.
     """
 
     def __init__(
@@ -211,8 +216,10 @@ class AsyncJobStdin:
         self._scope = scope
         self._id = job
         self._mark = mark
-        #: The job's stdin position; ``None``: not known, so it is asked before it is used.
+        #: The job's stdin position; ``None``: not known, so the next write takes the stream.
         self._written: int | None = 0 if fresh else None
+        #: What this handle's last take was given; every write names it.
+        self._fence: int | None = None
         self._lock = compat.Lock()
         self._line = _Line()
 
@@ -227,6 +234,7 @@ class AsyncJobStdin:
         Raises:
             StdinTimeoutError: The limit passed; ``written`` says what the job took of this write.
             StdinClosedError: The job takes no more input.
+            StdinTakenError: Another writer took the stream.
         """
         try:
             raw = _input(data)
@@ -277,7 +285,10 @@ class AsyncJobStdin:
             data = raw = b""
 
     async def position(self, *, timeout: Duration | None = None) -> int:
-        """Ask how many bytes of stdin the job has taken.
+        """How many bytes of stdin the job has taken.
+
+        A handle that does not know asks the sandbox, which only reads: a write still on its way may
+        raise the answer.
 
         Args:
             timeout: As for ``write``. Left out, or ``math.inf``: no limit.
@@ -310,7 +321,7 @@ class AsyncJobStdin:
                         f"job {self._id} stdin: not sent, because a write before it failed "
                         "and these bytes would follow a hole"
                     ) from line.failed
-                await self._send(await self._position(limit), data, eof=eof, limit=limit)
+                await self._send(self._written, data, eof=eof, limit=limit)
             finally:
                 self._lock.release()
         except BaseException as e:
@@ -321,38 +332,69 @@ class AsyncJobStdin:
                 self._line = _Line()
             raise
 
+    async def _write(
+        self, at: int | None, data: bytes, *, eof: bool, limit: K.Limit, take: bool
+    ) -> Write:
+        return await write_stdin(
+            self._transport,
+            self._scope,
+            self._id,
+            self._mark,
+            at,
+            data,
+            eof=eof,
+            limit=limit,
+            take=take,
+            fence=self._fence,
+        )
+
     async def _position(self, limit: K.Limit) -> int:
+        """Where the stream stands. It reads only: it takes nothing, and nothing is learnt for good."""
         if self._written is not None:
             return self._written
-        return (await self._send(0, b"", eof=False, limit=limit)).written
-
-    async def _send(self, at: int, data: bytes, *, eof: bool, limit: K.Limit) -> StdinWritten:
-        length = len(data)
-        try:
-            # A cancel or Ctrl-C leaves it unknown: the next write asks, and never guesses.
-            self._written = None
-            out = await write_stdin(
-                self._transport, self._scope, self._id, self._mark, at, data, eof=eof, limit=limit
+        out = await self._write(0, b"", eof=False, limit=limit, take=False)
+        if out.expired:
+            raise StdinTimeoutError(
+                f"job {self._id} stdin: the time limit passed before its position was known",
+                written=0,
             )
+        # Another writer has the stream: where it stands is in the refusal.
+        if out.error is not None and not isinstance(out.error, StdinTakenError):
+            raise out.error
+        if out.written is None:
+            raise ProtocolError(f"job {self._id} stdin: the answer has no position")
+        return out.written
+
+    async def _send(
+        self, at: int | None, data: bytes, *, eof: bool, limit: K.Limit
+    ) -> StdinWritten:
+        """Write at ``at``, or where the stream stands."""
+        length, known = len(data), self._written
+        # A cancel, Ctrl-C or a failure leaves it unknown: the next write takes the stream.
+        self._written = None
+        try:
+            out = await self._write(at, data, eof=eof, limit=limit, take=known is None)
         finally:
             data = b""
-        if not out.unknown:
-            self._written = out.written
+        if out.done:
+            self._fence, self._written = out.fence, out.written
+        elif out.start is None:
+            self._written = known
         if out.expired:
-            if not out.sent:
+            if out.start is None:
                 raise StdinTimeoutError(
                     f"job {self._id} stdin: the time limit passed before anything was sent",
                     written=0,
                 )
-            if self._written is None and (length or eof):
-                self._written = await self._learn()
+            if length or eof:
+                await self._learn()
             if self._written is None:
                 raise StdinTimeoutError(
                     f"job {self._id} stdin: the time limit passed, and how much the job took "
-                    "is not known",
-                    written=0,
+                    f"is not known: at least {out.landed} of {length} bytes",
+                    written=out.landed,
                 )
-            took = max(0, min(length, self._written - at))
+            took = max(out.landed, min(length, self._written - out.start))
             raise StdinTimeoutError(
                 f"job {self._id} stdin: the time limit passed; the job took {took} of {length} bytes",
                 written=took,
@@ -363,21 +405,15 @@ class AsyncJobStdin:
             raise ProtocolError(f"job {self._id} stdin: the write ended with no position")
         return StdinWritten(out.written, out.closed)
 
-    async def _learn(self) -> int | None:
+    async def _learn(self) -> None:
+        """Take the stream, so that what the job holds of a write that was stopped is final."""
+        limit = K.Limit(_ASK_LIMIT)
         try:
-            out = await write_stdin(
-                self._transport,
-                self._scope,
-                self._id,
-                self._mark,
-                0,
-                b"",
-                eof=False,
-                limit=K.Limit(_ASK_LIMIT),
-            )
+            out = await self._write(None, b"", eof=False, limit=limit, take=True)
         except ExecdError:
-            return None
-        return None if out.unknown or out.expired or out.error else out.written
+            return
+        if out.done:
+            self._fence, self._written = out.fence, out.written
 
 
 def _input(data: bytes | str) -> bytes:
