@@ -207,6 +207,34 @@ def test_an_interrupt_during_connect_leaves_nothing_open() -> None:
         assert server.conns[0].closed.wait(2)
 
 
+def test_leaving_the_block_closes_a_stream_still_referenced() -> None:
+    """The block closes it, not the collector: the reference is held over the exit."""
+    with fake(silent_stream) as server:
+        transport = sync_transport.Transport(server.url)
+        op = _api.exec_(_api.ExecRequest(command="x"))
+        with transport.stream(op) as held:
+            held.next_line()
+        assert server.conns[0].closed.wait(2)
+        with interrupted_after(0.5), transport.stream(op) as again:
+            again.next_line()
+            time.sleep(5)
+        assert server.conns[1].closed.wait(2)
+
+
+def test_leaving_the_block_closes_an_async_stream_still_referenced() -> None:
+    async def run(url: str, seen: Callable[[], bool]) -> bool:
+        transport = async_transport.AsyncTransport(url)
+        try:
+            async with transport.stream(_api.exec_(_api.ExecRequest(command="x"))) as held:
+                await held.next_line()
+            return await asyncio.to_thread(seen)
+        finally:
+            await transport.aclose()
+
+    with fake(silent_stream) as server:
+        assert asyncio.run(run(server.url, lambda: server.conns[0].closed.wait(2)))
+
+
 # ---- 5: an answer that never begins ------------------------------------------------------------
 
 
@@ -550,12 +578,29 @@ def test_an_answer_over_the_cap_is_refused(name: str, monkeypatch: pytest.Monkey
 
 def test_a_commands_keepalive_spaces_are_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     def beats(conn: Conn, seen: Seen) -> bool:
-        conn.answer(b" " * 500 + b'{"exit_code":0,"stdout":"","stderr":""}')
+        conn.stream()
+        conn.chunk(b" " * 500)
+        conn.chunk(b'{"exit_code":0,"stdout":"","stderr":""}')
+        conn.end()
         return True
 
     monkeypatch.setattr(sync_exec, "_MAX_BODY", 100)
     with fake(beats) as server, client(server.url) as sb:
         assert sb.exec(["x"]).ok
+
+
+def test_the_older_protocols_over_cap_answer_is_too_large() -> None:
+    def over(conn: Conn, seen: Seen) -> bool:
+        conn.answer(b'{"error":"the output exceeded the response cap"}', 422)
+        return True
+
+    with (
+        fake(over) as server,
+        client(server.url) as sb,
+        pytest.raises(TooLargeError),
+        sb.stream(["x"]),
+    ):
+        pass
 
 
 def test_a_refusal_sent_as_the_body_of_a_200_is_its_error() -> None:

@@ -328,7 +328,9 @@ class Transport:
         return self._endpoint.label
 
     def __repr__(self) -> str:
-        return f"{type(self).__name__}({self.label!r})"
+        # A crash reporter can see one that refused its URL, and has none.
+        label = repr(self.label) if hasattr(self, "_endpoint") else ""
+        return f"{type(self).__name__}({label})"
 
     def _new_client(self) -> httpx2.Client:
         # No `transport=`: with one, the environment's proxies are silently dropped.
@@ -379,7 +381,7 @@ class Transport:
     def _request(
         self,
         op: _api.Request,
-        content: bytes | Iterable[bytes] | None,
+        content: Iterable[bytes] | None,
         timeouts: dict[str, float | None],
     ) -> httpx2.Request:
         headers = list(op.headers)
@@ -391,19 +393,19 @@ class Transport:
             op.method,
             self._endpoint.url(op.target),
             headers=headers,
-            content=content,
+            content=op.body if content is None else content,
             extensions={"timeout": timeouts},
         )
 
     def _exchange(
         self,
         op: _api.Request,
-        content: bytes | Iterable[bytes] | None,
+        content: Iterable[bytes] | None,
         silence: float,
         deadline: float | None,
     ) -> httpx2.Response:
         limit = HEAD_LIMIT
-        if content is not None and not (isinstance(content, bytes) and len(content) <= LARGE):
+        if content is not None or len(op.body or b"") > LARGE:
             limit = UPLOAD_HEAD_LIMIT
         limit = max(limit, silence)
         if deadline is not None:
@@ -441,12 +443,12 @@ class Transport:
     def _answered(
         self,
         op: _api.Request,
-        content: bytes | Iterable[bytes] | None,
+        content: Iterable[bytes] | None,
         silence: float,
         deadline: float | None,
     ) -> httpx2.Response:
         """The answer's head, with the one retry: a ``401`` asks the token function again."""
-        once = content is not None and not isinstance(content, bytes)
+        once = content is not None
         # A streamed body cannot be sent twice, so its token is asked for before.
         if once or self._token is None:
             self._renew()
@@ -469,8 +471,7 @@ class Transport:
         no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
         long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
         The caller closes the stream."""
-        body = op.body if content is None else content
-        response = self._answered(op, body, silence, deadline)
+        response = self._answered(op, content, silence, deadline)
         try:
             encoding = response.headers.get("content-encoding", "identity")
             if encoding.lower() != "identity":

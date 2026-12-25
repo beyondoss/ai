@@ -214,6 +214,45 @@ def _async_token(cmd: str) -> Callable[[], Awaitable[str]]:
     return token
 
 
+class _Shared:
+    """One token for the driver's two clients, so the scenarios count one client's mints. A client's
+    first request takes the other's token; a later call is its renewal."""
+
+    def __init__(self, source: Callable[[], str]) -> None:
+        self._source = source
+        self.last: str | None = None
+
+    def one_client(self) -> Callable[[], str]:
+        asked = False
+
+        def token() -> str:
+            nonlocal asked
+            if asked or self.last is None:
+                self.last = self._source()
+            asked = True
+            return self.last
+
+        return token
+
+
+class _AsyncShared:
+    def __init__(self, source: Callable[[], Awaitable[str]]) -> None:
+        self._source = source
+        self.last: str | None = None
+
+    def one_client(self) -> Callable[[], Awaitable[str]]:
+        asked = False
+
+        async def token() -> str:
+            nonlocal asked
+            if asked or self.last is None:
+                self.last = await self._source()
+            asked = True
+            return self.last
+
+        return token
+
+
 class Driver:
     def __init__(self, use_async: bool) -> None:
         self.name = "python-async" if use_async else "python"
@@ -231,19 +270,27 @@ class Driver:
     # Sandbox.connect still probes.
     def _sync(self) -> SyncClient:
         if self._client is None:
-            token = _token(self._token_cmd) if self._token_cmd else self._bearer
+            token: str | Callable[[], str] | None = self._bearer
+            new_token = token
+            if self._token_cmd:
+                shared = _Shared(_token(self._token_cmd))
+                token, new_token = shared.one_client(), shared.one_client()
             transport = HttpTransport(self._url, token)
             sb = OldSandbox(transport, override=self._override)
-            new = Sandbox(Transport(self._url, token=token))
+            new = Sandbox(Transport(self._url, token=new_token))
             self._client = SyncClient(new, sb, JobCalls(transport))
         return self._client
 
     def _async(self) -> AsyncClient:
         if self._aclient is None:
-            token = _async_token(self._token_cmd) if self._token_cmd else self._bearer
+            token: str | Callable[[], Awaitable[str]] | None = self._bearer
+            new_token = token
+            if self._token_cmd:
+                shared = _AsyncShared(_async_token(self._token_cmd))
+                token, new_token = shared.one_client(), shared.one_client()
             transport = AsyncHttpTransport(self._url, token)
             sb = OldAsyncSandbox(transport, override=self._override)
-            new = AsyncSandbox(AsyncTransport(self._url, token=token))
+            new = AsyncSandbox(AsyncTransport(self._url, token=new_token))
             self._aclient = AsyncClient(new, sb, AsyncJobCalls(transport))
         return self._aclient
 

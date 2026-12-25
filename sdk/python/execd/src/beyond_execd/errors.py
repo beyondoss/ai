@@ -589,6 +589,9 @@ def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = 
     cls: type[ExecdError] = CODES.get(code, EndpointError)
     if cls is EndpointError and status in (401, 403):
         cls = AuthError
+    elif cls is EndpointError and status == 422 and "cap" in said.message:
+        # The older exec protocol's answer for output over the cap, which a front may still give.
+        cls = TooLargeError
     if said.applied is not None and said.not_applied is not None:
         return PartialUploadError(
             message,
