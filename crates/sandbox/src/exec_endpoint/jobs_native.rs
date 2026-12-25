@@ -299,6 +299,7 @@ impl<'a> NativeJobs<'a> {
                 ),
                 written: said.get("written").and_then(Value::as_u64),
                 closed: said.get("closed").and_then(Value::as_bool) == Some(true),
+                fence: None,
             },
             body,
         ))
@@ -713,7 +714,9 @@ impl SandboxJobs for NativeJobs<'_> {
         let end = at
             .checked_add(len)
             .ok_or_else(|| bad("the write runs past the end of the stream's positions"))?;
-        let mut state = WState::new(at, end).ok_or_else(|| bad("a write ends before it starts"))?;
+        // The caller's own position: no take, and no fence.
+        let mut state = WState::new(Some(at), end - at, false, None)
+            .ok_or_else(|| bad("the write runs past the end of the stream's positions"))?;
         let clock = std::time::Instant::now();
         let now = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut ev = WEvent::Go;
@@ -723,7 +726,8 @@ impl SandboxJobs for NativeJobs<'_> {
             state = next;
             for action in actions {
                 match action {
-                    WAction::Send { at: from } => {
+                    WAction::Take => return Err(bad("this client takes no stream")),
+                    WAction::Send { at: from, .. } => {
                         // The bytes from `from`: the kernel never names a position outside the write.
                         let rest = usize::try_from(from - at)
                             .ok()

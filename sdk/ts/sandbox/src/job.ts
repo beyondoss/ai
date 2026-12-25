@@ -9,6 +9,7 @@ import {
   OutputLostError,
   ProtocolError,
   StdinAbortedError,
+  StdinTakenError,
   TimeoutError,
 } from "./errors.js";
 import { held } from "./held.js";
@@ -25,6 +26,7 @@ import type {
   JobInfoWire,
   JobState,
   Notify,
+  StdinOptions,
   Survivor,
 } from "./transport.js";
 
@@ -193,9 +195,13 @@ export interface JobInfo {
  * The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (`write.rs`).
  *
  * `write` and `end` go out one at a time, in the order you called them. When one fails, those already queued behind it
- * fail with `ConflictError` and send nothing: no byte ever follows a hole. Writing the same bytes again after a failure
- * finishes them (the position did not move). The order is this handle's: two handles of one job still collide.
+ * fail with `ConflictError` and send nothing: no byte ever follows a hole. A write after a failure appends where the
+ * stream then stands: `position()` says how much of the failed one is in it. The order is this handle's.
  * `writeAt` is at your own position and is not queued.
+ *
+ * A handle that does not know where the stream is (one from `get` or `resume`, or one whose last write failed or was
+ * stopped) takes the stream before it writes: nothing an earlier write still has on its way can land after that. If
+ * another writer takes it from this handle, the call is {@link StdinTakenError}.
  */
 export interface JobStdin {
   /**
@@ -208,7 +214,10 @@ export interface JobStdin {
   ): Promise<void>;
   /** Closes stdin (wire `eof`). */
   end(options?: { signal?: AbortSignal }): Promise<void>;
-  /** The bytes applied so far (asks the sandbox once, for a handle from `get` or `resume`). */
+  /**
+   * The bytes applied so far. A handle that does not know asks the sandbox, which only reads: a write still on its
+   * way may raise the answer, and the next `write` goes from where the stream then stands.
+   */
   position(): Promise<number>;
   /**
    * An explicit position, for a writer that tracks its own (wire `at`). One write is at most 128 KiB: more is
@@ -411,11 +420,10 @@ export class Job {
   #queue = new Set<{ drop(error: unknown): void }>();
   /** The end of the last stdin call's turn. */
   #turn: Promise<void> = Promise.resolve();
-  /**
-   * A terminal whose write was stopped with its request out: the stream position that write ends at. Until the
-   * terminal holds that much it may still be taking it, and no other bytes have a known place.
-   */
-  #cut: number | undefined;
+  /** The fence this handle's last take was given. */
+  #fence: number | undefined;
+  /** How many stdin calls ended with their outcome unknown: a call that began before one does not clear it. */
+  #lost = 0;
   /** The connection a `hold: true` start keeps open until {@link Job.keep}. */
   #hold: Hold | undefined;
 
@@ -467,7 +475,7 @@ export class Job {
           0,
           o?.signal,
         ),
-      position: () => this.#position0(),
+      position: () => this.#position(),
       writeAt: (at2, d, o) => this.#writeAt(at2, d, o?.eof === true, o?.signal),
     };
   }
@@ -867,10 +875,37 @@ export class Job {
     });
   }
 
-  async #position0(signal?: AbortSignal): Promise<number> {
+  async #position(): Promise<number> {
     if (this.#written !== undefined) return this.#written;
-    const w = await this.#writeAt(0, new Uint8Array(), false, signal);
-    return w.written;
+    try {
+      const w = await this.calls.writeStdin(
+        this.scope,
+        this.id,
+        0,
+        new Uint8Array(),
+        false,
+        this.#stdinOptions(false, undefined),
+      );
+      return w.written;
+    } catch (e) {
+      // Another writer has the stream: what it holds is in the refusal.
+      if (e instanceof StdinTakenError && e.position !== undefined) {
+        return e.position;
+      }
+      throw e;
+    }
+  }
+
+  #stdinOptions(
+    take: boolean,
+    signal: AbortSignal | undefined,
+  ): StdinOptions {
+    return {
+      mark: this.mark,
+      ...(take ? { take } : {}),
+      ...(this.#fence === undefined ? {} : { fence: this.#fence }),
+      ...(signal === undefined ? {} : { signal }),
+    };
   }
 
   /**
@@ -946,33 +981,18 @@ export class Job {
     eof: boolean,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    let start: number;
-    try {
-      start = await this.#position0(signal);
-    } catch (e) {
-      // Stopped while asking where the stream is: none of this call's bytes were sent.
-      if (e instanceof StdinAbortedError) {
-        throw new StdinAbortedError(this.id, 0, true, data.length, {
-          cause: e.cause,
-        });
-      }
-      throw e;
-    }
-    if (this.#cut !== undefined) {
-      throw new ConflictError(
-        `job ${this.id}: stdin: not sent, because the terminal may still be taking a write that was stopped, so these bytes have no known place; send them once position() reaches ${this.#cut}`,
-      );
-    }
-    await this.#writeAt(start, data, eof, signal);
+    await this.#writeAt(this.#written, data, eof, signal);
   }
 
+  /** With no `at`: from where the stream stands. */
   async #writeAt(
-    at: number,
+    at: number | undefined,
     data: Uint8Array | string,
     eof: boolean,
     signal: AbortSignal | undefined,
   ): Promise<{ written: number; closed: boolean }> {
     const bytes = typeof data === "string" ? utf8(data) : data;
+    const lost = this.#lost;
     try {
       const w = await this.calls.writeStdin(
         this.scope,
@@ -980,22 +1000,20 @@ export class Job {
         at,
         bytes,
         eof,
-        { mark: this.mark, ...(signal === undefined ? {} : { signal }) },
+        this.#stdinOptions(this.#written === undefined, signal),
       );
-      if (this.#cut !== undefined && w.written >= this.#cut) {
-        this.#cut = undefined;
-      }
-      this.#written = this.#cut === undefined ? w.written : undefined;
-      return w;
+      this.#fence = w.fence;
+      if (lost === this.#lost) this.#written = w.written;
+      return { written: w.written, closed: w.closed };
     } catch (e) {
-      // Unless nothing was sent, how much landed is unknown: the next write asks the sandbox first.
-      if (!(e instanceof StdinAbortedError && e.exact)) {
+      // Unless nothing was sent, how much landed, and what is still on its way, is unknown: the next write takes
+      // the stream.
+      if (
+        !(e instanceof StdinAbortedError && e.exact)
+        && !(e instanceof InvalidRequestError)
+      ) {
+        this.#lost++;
         this.#written = undefined;
-        // execd stops a pipe's write with its request; a terminal's keeper goes on with what it was handed.
-        if (
-          e instanceof StdinAbortedError && this.#term !== undefined
-          && bytes.length > 0
-        ) this.#cut = Math.max(this.#cut ?? 0, at + bytes.length);
       }
       throw e;
     }

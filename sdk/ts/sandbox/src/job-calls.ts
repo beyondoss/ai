@@ -405,14 +405,14 @@ export class JobCalls {
   async writeStdin(
     scope: string,
     id: string,
-    at: number,
+    at: number | undefined,
     data: Uint8Array,
     eof = false,
     req: StdinOptions = {},
   ): Promise<StdinWritten> {
     validScope(scope);
     validId(id);
-    count("at", at, 0);
+    if (at !== undefined) count("at", at, 0);
     return this.transport.jobs.writeStdin(scope, id, at, data, eof, req);
   }
 

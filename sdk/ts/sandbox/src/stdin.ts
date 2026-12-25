@@ -3,10 +3,12 @@ import {
   EndpointError,
   InvalidRequestError,
   JobGoneError,
+  NotOfferedError,
   ProtocolError,
   StdinAbortedError,
   StdinClosedError,
   StdinGapError,
+  StdinTakenError,
   TransportError,
   withAnswer,
   withStatus,
@@ -23,8 +25,8 @@ import { said } from "./v1.js";
  *
  * This file is the shell: `send` makes the request the kernel names and reports what it saw as an event, and
  * the kernel says what the position is, when to send again, and how a refusal ends the write. It holds no
- * status table, no position arithmetic, no retry counter and no time constant; the only decision a line here
- * makes is which fact an exception is (a cut is `broke`).
+ * status table, no retry counter and no time constant; the only decision a line here makes is which fact an
+ * exception is (a cut is `broke`). Whether the stream is taken first, and where the write then goes, is the kernel's.
  */
 
 /** What one send of the write saw: the kernel's event, and what the refusal said, for the error it ends in. */
@@ -44,9 +46,10 @@ function faultError(
   held: number | undefined,
   detail: string,
   id: string,
+  landed: number,
 ): SandboxError {
   const error = withStatus(
-    faultClass(fault, status, held, detail, id),
+    faultClass(fault, status, held, detail, id, landed),
     status,
   );
   return status === 0 ? error : withAnswer(error, status, detail);
@@ -59,6 +62,7 @@ function faultClass(
   held: number | undefined,
   detail: string,
   id: string,
+  landed: number,
 ): SandboxError {
   const words = detail === "" ? `status ${status}` : said(detail);
   const stdin = `job stdin: ${words}`;
@@ -87,6 +91,12 @@ function faultClass(
       return new EndpointError(words, status);
     case "cancelled":
       return new TransportError(`job ${id}: the write was stopped`);
+    case "stale":
+      return new StdinTakenError(stdin, landed, held);
+    case "not_offered":
+      return new NotOfferedError(
+        "the sandbox's execd cannot take a stdin stream over, so a write whose position is not known is not sent",
+      );
   }
 }
 
@@ -105,35 +115,55 @@ function unlessAborted(
   });
 }
 
-/**
- * Write `length` bytes at stream position `at`. `send(from)` sends the write's bytes from stream position
- * `from` (`at <= from <= at + length`) to its end, with the caller's `eof`.
- */
+/** The write: `at` and `fence` are absent when the handle has none. */
+export interface Write {
+  at: number | undefined;
+  length: number;
+  take: boolean;
+  fence: number | undefined;
+}
+
+/** What the kernel asks for: the stream, or the write's bytes from the `skip`th, at stream position `at`. */
+export type Request =
+  | "take"
+  | { at: number; fence: number | undefined; skip: number };
+
+/** Make the requests the kernel names until the write is over. */
 export async function writeStdin(
   id: string,
-  at: number,
-  length: number,
-  send: (from: number) => Promise<Sent>,
+  { at, length, take, fence }: Write,
+  send: (request: Request) => Promise<Sent>,
   signal?: AbortSignal,
 ): Promise<StdinWritten> {
   const k = await Kernel.load();
-  let st = k.writeState(at, at + length);
+  let st = k.writeState(at, length, take, fence);
   let ev: WEvent = { t: "go" };
   let detail = "";
-  // For an abort: whether any request left, and the first byte the endpoint has not said it holds.
+  // For an abort: whether any byte left, where the write starts, and the first byte not known to have landed.
   let sent = false;
+  let start = at;
   let held = at;
+  const landed = (): number => (held ?? 0) - (start ?? 0);
+  // The fence the sends name: the handle's, or the one a take gave.
+  let under = fence;
   for (;;) {
     const r = k.writeStep(st, ev, Date.now(), randomDraw());
     st = r.state;
     for (const a of r.actions) {
       switch (a.t) {
+        case "take":
         case "send": {
-          held = a.at;
+          let request: Request = "take";
+          if (a.t === "send") {
+            start ??= a.at;
+            held = a.at;
+            under = a.fence;
+            request = { at: a.at, fence: a.fence, skip: a.at - start };
+          }
           let s: Sent | undefined;
           if (!signal?.aborted) {
-            sent = true;
-            s = await unlessAborted(send(a.at), signal);
+            sent ||= a.t === "send";
+            s = await unlessAborted(send(request), signal);
           }
           if (s === undefined) ev = { t: "close" };
           else {
@@ -147,11 +177,15 @@ export async function writeStdin(
           ev = signal?.aborted ? { t: "close" } : { t: "tick" };
           break;
         case "done":
-          return { written: a.written, closed: a.closed };
+          return {
+            written: a.written,
+            closed: a.closed,
+            ...(under === undefined ? {} : { fence: under }),
+          };
         case "fail":
           // Only an abort closes a write.
           if (a.fault === "cancelled") {
-            throw new StdinAbortedError(id, held - at, !sent, length, {
+            throw new StdinAbortedError(id, landed(), !sent, length, {
               cause: signal?.reason,
             });
           }
@@ -160,7 +194,7 @@ export async function writeStdin(
               `one write is at most ${WRITE_MAX} bytes (128 KiB) and this one is ${length}, so nothing was sent: `
               + "write it in pieces of at most that, each starting where the one before ended";
           }
-          throw faultError(a.fault, a.status, a.held, detail, id);
+          throw faultError(a.fault, a.status, a.held, detail, id, landed());
       }
     }
   }

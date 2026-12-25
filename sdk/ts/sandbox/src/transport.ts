@@ -172,6 +172,13 @@ export interface StdinOptions extends MarkOptions {
    * much of the write got in. It never touches the job.
    */
   signal?: AbortSignal;
+  /**
+   * Take the stream before the first byte (wire `take`): no earlier write can land afterwards. For a writer that
+   * does not know whether one is still on its way. A write with no `at` always takes.
+   */
+  take?: boolean;
+  /** The fence an earlier write of this writer answered, to go on writing under it. */
+  fence?: number;
 }
 
 /** Options of an op on several jobs. */
@@ -346,8 +353,15 @@ const SIGNALS: Record<Schemas["Signal"]["signal"], true> = {
 /** The signals a job can be sent: names only. */
 export const JOB_SIGNALS: string[] = Object.keys(SIGNALS);
 
-/** What a `writeStdin` left: bytes of the stdin stream applied so far, and whether it is closed. */
-export type StdinWritten = Required<Schemas["StdinResult"]>;
+/**
+ * What a `writeStdin` left: bytes of the stdin stream applied so far, whether it is closed, and the fence it went
+ * under, when it or an earlier write took the stream.
+ */
+export interface StdinWritten {
+  written: number;
+  closed: boolean;
+  fence?: number;
+}
 
 /** A process that survived a `kill`. */
 export interface Survivor {
@@ -462,11 +476,14 @@ export interface JobOps {
     fields: { graceMs: number },
     req?: ReqOptions,
   ): Promise<Survivor[]>;
-  /** Positional write to the job's stdin (see the spec's "Job stdin"). */
+  /**
+   * Positional write to the job's stdin (see the spec's "Job stdin"). With no `at`: take the stream and write
+   * from where it stands.
+   */
   writeStdin(
     scope: string,
     id: string,
-    at: number,
+    at: number | undefined,
     data: Uint8Array,
     eof: boolean,
     req?: StdinOptions,

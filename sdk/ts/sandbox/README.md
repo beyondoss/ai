@@ -167,14 +167,14 @@ The call ends at once with `StdinAbortedError` (a `TransportError`) and closes i
 - `exact: true` means nothing was sent: `written` is 0.
 - `exact: false` means `written` is a lower bound. The sandbox may have taken more. `position()` asks it.
 
-The next `write` on the handle asks the sandbox where the stream is and goes there. The bytes the stopped call got in
-stay in the stream, ahead of it. This relies on execd seeing the closed connection before the next request, as it does
-over a direct connection.
+The next `write` on the handle takes the stream and goes on from where it then stands. The bytes the stopped call got
+in stay in the stream, ahead of it; nothing of it can land afterwards. On a terminal the take waits until the program
+has read what the terminal was already handed.
 
-A terminal keeps taking the bytes it was handed after the call is stopped. Until it has taken all of them, `write` is
-`ConflictError` and sends nothing. The message names the position to wait for.
-If `position()` never gets there, the rest did not arrive. `sb.jobs.get(id)` gives a new handle that writes where the
-terminal is.
+A handle from `get` or `resume`, or one whose last write failed, takes the stream the same way before it writes. When
+another handle or process has taken it since, the call is `StdinTakenError` (a `ConflictError`): `written` is how many
+bytes of the call landed for certain, and the next `write` takes the stream back. `position()` only reads. All of this
+needs an `execd` with `take`; an older one is `NotOfferedError`, and nothing is sent.
 
 | call                                                                                                                                   | what it does                                                                                                                                                                           |
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -186,7 +186,7 @@ terminal is.
 | `job.info()`                                                                                                                           | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
 | `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
 | `job.remove()`                                                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
-| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin, at most 128 KiB a write; a handle from `get` asks the sandbox where it is first                                                                                      |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                                              | positional stdin, at most 128 KiB a write; a handle from `get` takes the stream before it writes                                                                                       |
 | `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                                       | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
 | `job.cursor` / `sb.jobs.resume(cursor)`                                                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
 | `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                                       | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
@@ -296,7 +296,7 @@ Job failures are typed, each a subclass of the kind it was before (`catch (e) { 
 working): `JobGoneError` (a `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s: `start` of an id that
 exists, or a key used for another command), `JobRunningError` (a `ConflictError`), `DiskFullError` (an `IoError`: 507),
 `OutputLostError` (kind `output_lost`), `SandboxGoneError` and `SessionEndedError` (`NotFoundError`s: the one answer that ends a handle for a sandbox it cannot reach, the backend's own word that the sandbox no longer exists (for a transport given that sandbox's `sandboxId`) or that the front's session has ended; a busy front, a refused connection or a 502 that is not that answer never ends a handle), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
-and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
+`StdinTakenError` and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its

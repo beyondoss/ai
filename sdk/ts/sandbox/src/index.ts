@@ -126,6 +126,7 @@ export {
   StdinAbortedError,
   StdinClosedError,
   StdinGapError,
+  StdinTakenError,
   TimeoutError,
   TooLargeError,
   TransportError,

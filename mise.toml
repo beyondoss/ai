@@ -204,7 +204,7 @@ for m in mut_reattach_from_zero mut_gap_not_counted mut_trailing_gap_dropped mut
   fi
   echo "model red under $m"
 done
-for m in mut_write_retry_skips mut_write_cut_restarts mut_write_done_early mut_write_busy_ends mut_write_cut_ends mut_write_wait_never_reopens mut_write_limit_unchecked mut_write_limit_off_by_one mut_write_close_ignored; do
+for m in mut_write_retry_skips mut_write_cut_restarts mut_write_done_early mut_write_busy_ends mut_write_cut_ends mut_write_wait_never_reopens mut_write_limit_unchecked mut_write_limit_off_by_one mut_write_close_ignored mut_write_take_skipped mut_write_take_ignores_written mut_write_take_without_fence mut_write_stale_is_closed mut_write_old_endpoint_invalid; do
   if cargo test -p beyond-job-client --locked --features "$m" --test write_model >/dev/null 2>&1; then
     echo "write model stayed green under $m" >&2; exit 1
   fi

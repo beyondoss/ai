@@ -143,6 +143,14 @@ impl Rd<'_> {
             _ => Err(BAD_INPUT),
         }
     }
+    fn opt_u64(&mut self) -> R<Option<u64>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
+            _ => Err(BAD_INPUT),
+        }
+    }
+
     fn wstate(&mut self) -> R<WState> {
         Ok(WState {
             phase: match self.u8()? {
@@ -156,6 +164,9 @@ impl Rd<'_> {
             end: self.u64()?,
             misses: self.u32()?,
             until_ms: self.u64()?,
+            take: self.flag()?,
+            placed: self.flag()?,
+            fence: self.opt_u64()?,
         })
     }
 
@@ -168,11 +179,8 @@ impl Rd<'_> {
                 retry_after_s: self.u32()?,
                 authority: authority_byte(self.u8()?)?,
                 closed: self.flag()?,
-                written: match self.u8()? {
-                    0 => None,
-                    1 => Some(self.u64()?),
-                    _ => return Err(BAD_INPUT),
-                },
+                written: self.opt_u64()?,
+                fence: self.opt_u64()?,
                 body: body_of(self.rest()),
             }),
             2 => Ok(WEvent::Broke),
@@ -247,14 +255,30 @@ fn put_wstate(v: &mut Vec<u8>, s: &WState) {
     v.extend_from_slice(&s.end.to_le_bytes());
     v.extend_from_slice(&s.misses.to_le_bytes());
     v.extend_from_slice(&s.until_ms.to_le_bytes());
+    v.push(u8::from(s.take));
+    v.push(u8::from(s.placed));
+    put_opt_u64(v, s.fence);
+}
+
+/// Always nine bytes, so that a state has one length.
+fn put_opt_u64(v: &mut Vec<u8>, n: Option<u64>) {
+    match n {
+        None => v.extend_from_slice(&[0; 9]),
+        Some(n) => {
+            v.push(1);
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+    }
 }
 
 fn put_waction(v: &mut Vec<u8>, a: &WAction) {
     match a {
-        WAction::Send { at } => {
+        WAction::Send { at, fence } => {
             v.push(0);
             v.extend_from_slice(&at.to_le_bytes());
+            put_opt_u64(v, *fence);
         }
+        WAction::Take => v.push(4),
         WAction::Sleep { until_ms } => {
             v.push(1);
             v.extend_from_slice(&until_ms.to_le_bytes());
@@ -272,13 +296,7 @@ fn put_waction(v: &mut Vec<u8>, a: &WAction) {
             v.push(3);
             v.push(*fault as u8);
             v.extend_from_slice(&status.to_le_bytes());
-            match held {
-                None => v.extend_from_slice(&[0; 9]),
-                Some(h) => {
-                    v.push(1);
-                    v.extend_from_slice(&h.to_le_bytes());
-                }
-            }
+            put_opt_u64(v, *held);
         }
     }
 }
@@ -443,10 +461,12 @@ pub fn step(input: &[u8], out: &mut [u8]) -> R<usize> {
     finish(out, &v)
 }
 
-/// `write_state`: `[at u64, end u64]` -> a write's state, not yet sent.
+/// `write_state`: `[at opt, len u64, take u8, fence opt]` -> a write's state, not yet sent (`opt` is a flag
+/// byte, then the u64 when it is 1). No `at`: the take says where the write goes.
 pub fn write_state(input: &[u8], out: &mut [u8]) -> R<usize> {
     let mut r = Rd(input);
-    let s = WState::new(r.u64()?, r.u64()?).ok_or(BAD_INPUT)?;
+    let (at, len, take, fence) = (r.opt_u64()?, r.u64()?, r.flag()?, r.opt_u64()?);
+    let s = WState::new(at, len, take, fence).ok_or(BAD_INPUT)?;
     let mut v = Vec::new();
     put_wstate(&mut v, &s);
     finish(out, &v)
