@@ -607,7 +607,7 @@ export class HttpTransport implements Transport {
           ? {}
           : typeof r.body === "function"
           // A streamed body must say it sends before it reads.
-          ? { body: r.body(), duplex: "half" }
+          ? { body: r.body(), duplex: "half", ...streamed() }
           : { body: asBody(r.body) }),
         // The endpoint is fixed: following a redirect would replay the command and hand the
         // configured headers to another origin. The 3xx is the answer, and it is not a success.
@@ -2270,6 +2270,17 @@ const wireCount = (v: unknown): v is number =>
 /** A 32-bit signed integer of the wire. */
 const int32 = (v: unknown): v is number =>
   typeof v === "number" && (v | 0) === v;
+
+/**
+ * What a streamed body asks of `fetch` under Node (undici). Without it, undici 7.24 (Node 24.15) fails a `401` to any
+ * streamed body as a network error, to send it again with credentials it does not have: the caller would be told the
+ * outcome is unknown, and a token would not be renewed. This client sends no cookies; its token is a header.
+ */
+function streamed(): { credentials?: "omit" } {
+  return typeof process !== "undefined" && process.versions?.undici
+    ? { credentials: "omit" }
+    : {};
+}
 
 /**
  * The codes of a connection that was never made, so that no byte of the request left. The list is closed: a `true`

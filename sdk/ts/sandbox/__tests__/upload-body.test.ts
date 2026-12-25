@@ -162,4 +162,25 @@ describe("a streamed write", () => {
     expect(e.requests[1]?.headers.authorization).toBe("Bearer t2");
     await e.close();
   });
+
+  it("an upload's 401 is answered with a new token and sent again", async () => {
+    let n = 0;
+    const e = await fakeEndpoint((_, res) => {
+      if (n++ === 0) return refused(res, 401, "unauthorized");
+      res.writeHead(204).end();
+    });
+    let minted = 0;
+    const t = new HttpTransport({
+      url: e.url,
+      token: async () => `t${++minted}`,
+    });
+    await t.files.uploadArchive("/d", async function*() {
+      yield new Uint8Array(512);
+    });
+    expect(e.requests.map((r) => r.headers.authorization)).toEqual([
+      "Bearer t1",
+      "Bearer t2",
+    ]);
+    await e.close();
+  });
 });
