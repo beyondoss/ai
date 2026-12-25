@@ -320,6 +320,8 @@ class StdinResult(Struct, frozen=True, kw_only=True):
     """Bytes of stdin accepted so far (a stream position)."""
     closed: bool | None = None
     """True once stdin is closed."""
+    fence: int | None = None
+    """Only on a `take`: the fence to name on every write after it."""
 
 
 class Signal(Struct, frozen=True, kw_only=True, omit_defaults=True):
@@ -777,7 +779,7 @@ class ErrorError(Struct, frozen=True, kw_only=True):
     message: str
     """For humans. Never quotes a value from the request."""
     written: int | None = None
-    """`gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`: bytes of stdin accepted so far."""
+    """`gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`, `stale_writer`: bytes of stdin accepted so far."""
     survivors: list[Survivor] | None = None
     """`survivors`: the processes that outlived the stop."""
     applied: list[str] | None = None
@@ -1099,10 +1101,12 @@ def write_job_stdin(
     eof: bool | None = None,
     timeout_ms: int | None = None,
     mark: str | None = None,
+    fence: int | None = None,
+    take: bool | None = None,
 ) -> Operation[StdinResult, Never]:
     """Write to a job's stdin
 
-    The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`.
+    The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`. To take a stream over (after a cut or a timeout, when an earlier write may still be on its way), send `take=true` alone, with no body: execd answers `200` with the next `fence` and an exact `written`, and only writes naming that `fence` move the stream. A write naming another one, or none once one was given, is `409 stale_writer`, and a waiting or half-done older write ends the same way; so does a take that a later take overtook. On a terminal the keeper still types what it was already handed: a refused write's `written` may rise after it, the take's answer counts all of it, and while the program has not taken it that answer is `503 terminal_stalled` (ask again). The fence lasts as long as the stdin does: a terminal keeps it over a restart once its take was answered `200`; a pipe's stdin does not survive a restart.
 
     ``id_``: The job's id.
 
@@ -1114,12 +1118,22 @@ def write_job_stdin(
 
     ``timeout_ms``: Bounds the wait, in milliseconds. Without it a write ahead of `written` waits 30 s for the earlier bytes (the RPC's default, `GAP_WAIT`), then `409 gap`.
 
-    ``mark``: The incarnation (`mark`) the caller means; another incarnation under the same id is left alone."""
+    ``mark``: The incarnation (`mark`) the caller means; another incarnation under the same id is left alone.
+
+    ``fence``: The fence this writer's take was given. Without a take, leave it out.
+
+    ``take``: Take the stream instead of writing: no `at`, `eof`, `fence` or body."""
     return Operation(
         method="POST",
         path=f"/v1/jobs/{_segment('id_', id_)}/stdin",
         query=_pairs(
-            ("scope", scope), ("at", at), ("eof", eof), ("timeout_ms", timeout_ms), ("mark", mark)
+            ("scope", scope),
+            ("at", at),
+            ("eof", eof),
+            ("timeout_ms", timeout_ms),
+            ("mark", mark),
+            ("fence", fence),
+            ("take", take),
         ),
         upload="application/octet-stream",
         answer=_STDIN_RESULT.decode,
