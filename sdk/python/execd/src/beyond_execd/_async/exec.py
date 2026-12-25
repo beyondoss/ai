@@ -5,7 +5,7 @@ from __future__ import annotations
 import binascii
 import math
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -26,6 +26,7 @@ from ..models import (
     Stdout,
     TimedOut,
 )
+from .reading import AsyncReading
 from .transport import LARGE, AsyncStream, AsyncTransport
 
 #: The most output ``exec`` returns, both streams together.
@@ -155,15 +156,14 @@ async def _frames(stream: AsyncStream[_api.Frame]) -> AsyncGenerator[Frame]:
 
 
 @compat.contextmanager
-async def _streaming(
-    transport: AsyncTransport, call: _Call
-) -> AsyncGenerator[AsyncIterator[Frame]]:
+async def _streaming(transport: AsyncTransport, call: _Call) -> AsyncGenerator[AsyncReading[Frame]]:
+    deadline = call.deadline()
     if call.has_env:
-        await transport.prove()
-    async with transport.stream(call.op, deadline=call.deadline()) as stream:
+        await transport.prove(deadline)
+    async with transport.stream(call.op, deadline=deadline) as stream:
         if stream.content_type != "application/x-ndjson":
             raise ProtocolError(f"{transport.label} answered a stream with something else")
-        frames = _frames(stream)
+        frames = AsyncReading(_frames(stream))
         try:
             yield frames
         finally:
@@ -215,9 +215,10 @@ class AsyncExecMethods:
         return await self._run(call, check)
 
     async def _run(self, call: _Call, check: bool) -> ExecResult:
+        deadline = call.deadline()
         if call.has_env:
-            await self._transport.prove()
-        answer = await self._transport.send(call.op, deadline=call.deadline(), cap=_MAX_BODY)
+            await self._transport.prove(deadline)
+        answer = await self._transport.send(call.op, deadline=deadline, cap=_MAX_BODY)
         if len(answer.stdout) + len(answer.stderr) > MAX_OUTPUT:
             raise TooLargeError("the command ran, and its output is over 16 MiB")
         result = ExecResult(
@@ -237,7 +238,7 @@ class AsyncExecMethods:
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout: Duration | None = None,
-    ) -> compat.AbstractAsyncContextManager[AsyncIterator[Frame]]:
+    ) -> compat.AbstractAsyncContextManager[AsyncReading[Frame]]:
         """Run a program and read what it writes as it writes it. Leaving the block kills it.
 
         The last frame is ``Exit``, ``Killed`` or ``TimedOut``; a stream that ends without one is

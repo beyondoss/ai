@@ -13,6 +13,10 @@ import msgspec
 
 E = TypeVar("E", bound="ExecdError")
 
+#: What reading hostile bytes can raise: bad JSON or types, bad text and base64 (``ValueError``),
+#: nesting too deep, a number or a time out of range.
+UNREADABLE: Final = (msgspec.MsgspecError, ValueError, RecursionError, OverflowError, OSError)
+
 if TYPE_CHECKING:
     from .models import ExecResult, JobEnd
 
@@ -587,7 +591,7 @@ def refusal(status: int, body: bytes, *, what: str, retry_after: float | None = 
     """The error of an answer that refused. ``what`` names the request."""
     try:
         said = _BODY.decode(body).error
-    except msgspec.MsgspecError:
+    except UNREADABLE:
         # A proxy's own page.
         said = _Said(code="", message=body[:400].decode("utf-8", "replace").strip())
     code = said.code

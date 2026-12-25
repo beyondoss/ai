@@ -6,7 +6,7 @@ from __future__ import annotations
 import binascii
 import math
 import time
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -27,6 +27,7 @@ from ..models import (
     Stdout,
     TimedOut,
 )
+from .reading import Reading
 from .transport import LARGE, Stream, Transport
 
 #: The most output ``exec`` returns, both streams together.
@@ -156,13 +157,14 @@ def _frames(stream: Stream[_api.Frame]) -> Generator[Frame]:
 
 
 @compat.contextmanager
-def _streaming(transport: Transport, call: _Call) -> Generator[Iterator[Frame]]:
+def _streaming(transport: Transport, call: _Call) -> Generator[Reading[Frame]]:
+    deadline = call.deadline()
     if call.has_env:
-        transport.prove()
-    with transport.stream(call.op, deadline=call.deadline()) as stream:
+        transport.prove(deadline)
+    with transport.stream(call.op, deadline=deadline) as stream:
         if stream.content_type != "application/x-ndjson":
             raise ProtocolError(f"{transport.label} answered a stream with something else")
-        frames = _frames(stream)
+        frames = Reading(_frames(stream))
         try:
             yield frames
         finally:
@@ -214,9 +216,10 @@ class ExecMethods:
         return self._run(call, check)
 
     def _run(self, call: _Call, check: bool) -> ExecResult:
+        deadline = call.deadline()
         if call.has_env:
-            self._transport.prove()
-        answer = self._transport.send(call.op, deadline=call.deadline(), cap=_MAX_BODY)
+            self._transport.prove(deadline)
+        answer = self._transport.send(call.op, deadline=deadline, cap=_MAX_BODY)
         if len(answer.stdout) + len(answer.stderr) > MAX_OUTPUT:
             raise TooLargeError("the command ran, and its output is over 16 MiB")
         result = ExecResult(
@@ -236,7 +239,7 @@ class ExecMethods:
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout: Duration | None = None,
-    ) -> compat.AbstractContextManager[Iterator[Frame]]:
+    ) -> compat.AbstractContextManager[Reading[Frame]]:
         """Run a program and read what it writes as it writes it. Leaving the block kills it.
 
         The last frame is ``Exit``, ``Killed`` or ``TimedOut``; a stream that ends without one is

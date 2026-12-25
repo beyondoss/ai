@@ -64,6 +64,15 @@ class ExecRequest(Struct, frozen=True, kw_only=True, omit_defaults=True):
     stream: bool | None = None
     """`true` answers with NDJSON frames (`application/x-ndjson`) instead of one JSON document."""
 
+    def __repr__(self) -> str:
+        return _shown(
+            self,
+            (
+                "env",
+                "stdin",
+            ),
+        )
+
 
 class ExecResult(Struct, frozen=True, kw_only=True):
     exit_code: int
@@ -206,6 +215,9 @@ class JobNotify(Struct, frozen=True, kw_only=True):
 
     url: str
 
+    def __repr__(self) -> str:
+        return _shown(self, ("url",))
+
 
 class JobStartRequest(Struct, frozen=True, kw_only=True, omit_defaults=True):
     id: str
@@ -227,6 +239,9 @@ class JobStartRequest(Struct, frozen=True, kw_only=True, omit_defaults=True):
     pty: Pty | None = None
     hold: bool | None = None
     """`true`: answer as an NDJSON stream whose first frame is the started object, and the job dies with the connection unless kept (`PATCH {"kept":true}`). `false`: the job is kept from the start."""
+
+    def __repr__(self) -> str:
+        return _shown(self, ("env",))
 
 
 class JobStarted(Struct, frozen=True, kw_only=True):
@@ -282,6 +297,15 @@ class JobPatchNotify(Struct, frozen=True, kw_only=True, omit_defaults=True):
     """`https`, or `http` to localhost / 127.0.0.0/8 / [::1]. At most 2048 bytes; no fragment or userinfo."""
     token: str
     """Sent as `Authorization: Bearer <token>`. token68 characters, 1 to 512 bytes. Never echoed."""
+
+    def __repr__(self) -> str:
+        return _shown(
+            self,
+            (
+                "url",
+                "token",
+            ),
+        )
 
 
 class JobOutput(Struct, frozen=True, kw_only=True):
@@ -674,6 +698,15 @@ class RpcRequest(Struct, frozen=True, kw_only=True, omit_defaults=True):
     job: RpcRequestJob | None = None
     """Makes this a job op. A non-object falls through to a plain exec."""
 
+    def __repr__(self) -> str:
+        return _shown(
+            self,
+            (
+                "env",
+                "stdin",
+            ),
+        )
+
 
 class RpcRequestJob(Struct, frozen=True, kw_only=True, omit_defaults=True):
     """Makes this a job op. A non-object falls through to a plain exec."""
@@ -735,6 +768,15 @@ class Notify(Struct, frozen=True, kw_only=True, omit_defaults=True):
     """`https`, or `http` to localhost / 127.0.0.0/8 / [::1]. At most 2048 bytes; no fragment or userinfo."""
     token: str
     """Sent as `Authorization: Bearer <token>`. token68 characters, 1 to 512 bytes. Never echoed."""
+
+    def __repr__(self) -> str:
+        return _shown(
+            self,
+            (
+                "url",
+                "token",
+            ),
+        )
 
 
 class LivezResponse(Struct, frozen=True, kw_only=True):
@@ -830,6 +872,16 @@ def _nothing(data: bytes) -> None:
 
 def _no_frames(data: bytes) -> Never:
     raise TypeError("this operation does not stream")
+
+
+def _shown(value: Struct, secret: tuple[str, ...]) -> str:
+    """``repr(value)``, with what ``secret`` names as ``'***'``."""
+    parts: list[str] = []
+    for name in value.__struct_fields__:
+        field_value: object = getattr(value, name)
+        hidden = name in secret and field_value is not None and field_value is not UNSET
+        parts.append(f"{name}={'***' if hidden else field_value!r}")
+    return f"{type(value).__name__}({', '.join(parts)})"
 
 
 _Value: TypeAlias = "str | int | float | bool | Sequence[str] | Sequence[int] | None"

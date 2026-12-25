@@ -14,11 +14,10 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Never, TypeVar
 
-import msgspec
-
 from .. import _api
 from .. import _kernel as K
 from .._compat import for_async as compat
+from .._decode import decoded
 from ..errors import (
     AuthError,
     ConnectError,
@@ -367,7 +366,7 @@ async def follow(
                     batch = []
                 answer: _Answer | None = None
                 if isinstance(a, K.Start) and launch:
-                    await transport.prove()
+                    await transport.prove(limit.at)
                     answer = await _open(
                         transport, k, launch.op, a.silence_ms, limit.at, whole=not launch.hold
                     )
@@ -505,7 +504,7 @@ async def _write_once(
     limit: K.Limit,
 ) -> _Wrote:
     try:
-        await transport.prove()
+        await transport.prove(limit.at)
         got = await transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
             said = got.code
@@ -534,8 +533,8 @@ async def _write_once(
     except (TransportError, RequestTimeoutError):
         return _Wrote(K.WriteEvent.BROKE, cut=True)
     try:
-        result = op.answer(data)
-    except msgspec.MsgspecError:
+        result = decoded(op.answer, data, f"job {job} stdin")
+    except ProtocolError:
         return _Wrote(K.WriteEvent.answered(got.status, 0, False, None, ""), cut=True)
     closed = result.closed is True
     return _Wrote(

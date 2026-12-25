@@ -1,4 +1,4 @@
-"""The network: one HTTP client for one sandbox. Only this module (and its twin) touches ``httpx2``.
+"""HTTP to one sandbox: its pool of connections, its token, and each operation's answer.
 
 What the rest of the package calls:
 
@@ -10,29 +10,17 @@ What the rest of the package calls:
 
 from __future__ import annotations
 
-import logging
-import os
-import sys
+import ssl
 import time
-import weakref
-from collections.abc import (
-    AsyncGenerator,
-    AsyncIterable,
-    AsyncIterator,
-    Callable,
-    Generator,
-    Mapping,
-)
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
-
-import httpcore2
-import httpx2
-import msgspec
+from typing import Final, Generic, TypeVar
 
 from .. import _api
 from .._compat import for_async as compat
+from .._decode import decoded
 from .._endpoint import Endpoint, Secret, checked_headers, sendable
+from .._http1 import BadRequest, Cut, Malformed, Reply, request_head
 from ..errors import (
     AuthError,
     ConnectError,
@@ -45,6 +33,7 @@ from ..errors import (
     TransportError,
     refusal,
 )
+from .connection import AsyncConnection, connect, live
 
 A = TypeVar("A")
 F = TypeVar("F")
@@ -68,6 +57,20 @@ _WRITE_LIMIT: Final = 600.0
 _KEEP_IDLE: Final = 64
 #: Shorter than a server or a proxy keeps an idle connection.
 _IDLE_EXPIRY: Final = 5.0
+#: A body up to this is sent with the head, in one write.
+_WITH_HEAD: Final = 64 * 1024
+#: The most a ``Retry-After`` is taken for.
+_MAX_RETRY_AFTER: Final = 86400
+
+
+def _retry_after(value: str) -> float | None:
+    """The seconds of a ``Retry-After``. A date, or anything else, is ``None``."""
+    digits = value.strip()
+    # ASCII only: `isdigit` takes "\u00b2", which `float` does not.
+    if not digits or digits.strip("0123456789"):
+        return None
+    digits = digits.lstrip("0") or "0"
+    return float(_MAX_RETRY_AFTER if len(digits) > 5 else min(int(digits), _MAX_RETRY_AFTER))
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,103 +85,36 @@ class Refusal:
     body: bytes = b""
 
 
-@runtime_checkable
-class _Filed(Protocol):
-    def fileno(self) -> int: ...
-
-
-class _Bearer(httpx2.Auth):
-    """Adds the caller's headers inside the library, so no frame of ours holds them."""
-
-    def __init__(self, token: Secret | None, headers: tuple[tuple[str, Secret], ...]) -> None:
-        self._token = token
-        self._headers = headers
-
-    def auth_flow(
-        self, request: httpx2.Request
-    ) -> Generator[httpx2.Request, httpx2.Response, None]:
-        for name, value in self._headers:
-            request.headers[name] = value.reveal()
-        if self._token is not None:
-            request.headers["authorization"] = f"Bearer {self._token.reveal()}"
-        yield request
-
-
-class _HideQuery(logging.Filter):
-    """``httpx2`` logs each request's URL: a sandbox URL's own query is taken out of it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.queries: set[bytes] = set()
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple):
-            record.args = tuple(self._hidden(a) for a in args)
-        return True
-
-    def _hidden(self, value: object) -> object:
-        if isinstance(value, httpx2.URL) and any(q in value.query for q in self.queries):
-            return value.copy_with(query=None)
-        return value
-
-
-_HIDE: Final = _HideQuery()
-logging.getLogger("httpx2").addFilter(_HIDE)
-
-
-def _bare(error: BaseException) -> BaseException:
-    """``error`` and what caused it without tracebacks: a library's frames hold the request."""
-    seen: BaseException | None = error
-    while seen is not None:
-        seen.__traceback__ = None
-        seen = seen.__cause__ or seen.__context__
-    return error
-
-
-def _sever(sock: object) -> None:
-    """In a forked child: the socket's descriptor now names nothing, and the parent keeps the
-    connection. A close would be the child's alone, but a later one must not hit a reused number."""
-    if isinstance(sock, _Filed) and (fd := sock.fileno()) >= 0:
-        null = os.open(os.devnull, os.O_RDWR)
-        os.dup2(null, fd, inheritable=False)
-        os.close(null)
-
-
-class _Forgets(Protocol):
-    def forked(self) -> None: ...
-
-
 class AsyncStream(Generic[F]):
     """An answer that began. Close it, or read it to its end."""
 
     def __init__(
         self,
         transport: AsyncTransport,
-        response: httpx2.Response,
+        conn: AsyncConnection,
+        reply: Reply,
+        first: bytes,
         frame: Callable[[bytes], F],
+        silence: float,
         deadline: float | None,
     ) -> None:
-        body = response.stream
-        if not isinstance(body, httpx2.AsyncByteStream):
-            raise ProtocolError("the answer has no body to read")
-        network: object = response.extensions.get("network_stream")
-        sock: object = None
-        if isinstance(network, httpcore2.AsyncNetworkStream):
-            sock = network.get_extra_info("socket")
-        self.status = response.status_code
+        self.status = reply.status
         self._transport = transport
-        self._response = response
+        #: ``None`` once given back to the pool or closed.
+        self._conn: AsyncConnection | None = conn
+        self._reply = reply
+        #: Body bytes that came with the head.
+        self._first = first
         self._frame = frame
-        self._sock = sock
-        self._reader = compat.Reader(aiter(body), sock, deadline)
+        self._silence = silence
+        self._deadline = deadline
         self._over = False
         self._pieces: list[bytes] = []
         self._lines: list[bytes] = []
         self._next = 0
 
     def header(self, name: str) -> str | None:
-        return self._response.headers.get(name)
+        return self._reply.headers.get(name.lower())
 
     @property
     def content_type(self) -> str:
@@ -187,29 +123,48 @@ class AsyncStream(Generic[F]):
 
     async def read(self) -> bytes | None:
         """The next bytes of the body as they arrive, or ``None`` at its end."""
-        if self._over:
+        conn = self._conn
+        if self._over or conn is None:
             return None
+        label = self._transport.label
+        deadline = self._deadline
         try:
-            chunk = await self._reader.next()
-            if chunk is None:
-                await self.aclose()
-            return chunk
+            piece, self._first = self._first, b""
+            reply = self._reply
+            while not piece and not reply.done:
+                by = time.monotonic() + self._silence
+                if deadline is not None and deadline < by:
+                    by = deadline
+                piece = reply.feed(await conn.recv(by))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
+            if reply.done:
+                self._release()
+            return piece or None
         except TimeoutError as e:
             await self.aclose()
-            raise RequestTimeoutError(f"{self._transport.label}: the time limit passed") from e
-        except httpx2.ReadTimeout as e:
-            await self.aclose()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RequestTimeoutError(f"{label}: the time limit passed") from e
             raise TransportError(
-                f"{self._transport.label}: nothing arrived for too long, so the connection is presumed dead"
-            ) from _bare(e)
-        except httpx2.HTTPError as e:
+                f"{label}: nothing arrived for too long, so the connection is presumed dead"
+            ) from e
+        except (OSError, Cut, Malformed) as e:
             await self.aclose()
-            raise TransportError(
-                f"{self._transport.label}: the answer was cut: {type(e).__name__}: {e}"
-            ) from _bare(e)
+            raise TransportError(f"{label}: the answer was cut: {type(e).__name__}: {e}") from e
         except BaseException:
             await self.aclose()
             raise
+
+    def _release(self) -> None:
+        """The body is read: the connection may carry another request."""
+        conn, self._conn = self._conn, None
+        self._over = True
+        if conn is None:
+            return
+        if self._reply.reusable and not conn.leftover():
+            self._transport.keep(conn)
+        else:
+            conn.close()
 
     async def read_all(self, cap: int) -> bytes:
         """The whole body. Over ``cap`` bytes is ``TooLargeError``. Spaces before the first byte
@@ -217,7 +172,8 @@ class AsyncStream(Generic[F]):
         declared = self.header("content-length")
         parts: list[bytes] = []
         size = 0
-        if declared is None or not declared.isdigit() or int(declared) <= cap:
+        # The parser took it only as ASCII digits, and few.
+        if declared is None or int(declared) <= cap:
             while (chunk := await self.read()) is not None:
                 if not parts:
                     chunk = chunk.lstrip()
@@ -277,22 +233,19 @@ class AsyncStream(Generic[F]):
         if line is None:
             return None
         try:
-            return self._frame(line)
-        except (msgspec.MsgspecError, UnicodeError) as e:
+            return decoded(self._frame, line, self._transport.label)
+        except ProtocolError:
             await self.aclose()
-            raise ProtocolError(f"{self._transport.label}: a frame that is not one: {e}") from e
+            raise
 
     async def aclose(self) -> None:
         """Let go. Unread, the connection is closed, which ends what the sandbox was doing for it."""
-        if self._over:
+        conn = self._conn
+        if conn is None:
             return
         self._over = True
-        self._reader.close()
-        await self._response.aclose()
-
-    def forked(self) -> None:
-        self._over = True
-        _sever(self._sock)
+        conn.close()
+        self._conn = None
 
 
 class AsyncTransport:
@@ -324,14 +277,14 @@ class AsyncTransport:
         #: The id of the sandbox this endpoint serves, for a front whose answer names it when it is gone.
         self.sandbox_id = sandbox_id
         self._source = source
-        self._token = held
+        self._token = None if held is None else Secret(f"Bearer {held.reveal()}")
         self._proven = False
         self._closed = False
-        self._open: weakref.WeakSet[_Forgets] = weakref.WeakSet()
-        if self._endpoint.query:
-            _HIDE.queries.add(self._endpoint.query.encode())
-        self._client = self._new_client()
-        _transports.add(self)
+        self._tls: ssl.SSLContext | None = None
+        #: Idle connections and since when, newest last. The sockets are ours and belong to no
+        #: event loop, so one list serves every loop and thread. Only single ``list`` calls touch
+        #: it: there is no lock to be left holding.
+        self._idle: list[tuple[float, AsyncConnection]] = []
 
     @property
     def label(self) -> str:
@@ -343,132 +296,220 @@ class AsyncTransport:
         label = repr(self.label) if hasattr(self, "_endpoint") else ""
         return f"{type(self).__name__}({label})"
 
-    def _new_client(self) -> httpx2.AsyncClient:
-        # No `transport=`: with one, the environment's proxies are silently dropped.
-        return httpx2.AsyncClient(
-            http2=False,
-            follow_redirects=False,
-            trust_env=True,
-            limits=httpx2.Limits(
-                max_connections=None,
-                max_keepalive_connections=_KEEP_IDLE,
-                keepalive_expiry=_IDLE_EXPIRY,
-            ),
-            headers={"accept-encoding": "identity"},
-        )
-
     async def aclose(self) -> None:
+        """Close the idle connections and end what is still being read."""
         self._closed = True
-        await self._client.aclose()
+        for conn in live():
+            if conn.owner is self:
+                conn.shut()
+        while self._idle:
+            self._idle.pop()[1].close()
 
-    def forked(self) -> None:
-        """In a forked child: a client of its own. The parent's connections are not touched."""
-        for stream in list(self._open):
-            stream.forked()
-        self._open = weakref.WeakSet()
-        if not self._closed:
-            self._client = self._new_client()
+    # ---- connections ---------------------------------------------------------------------------
+
+    def _take(self) -> AsyncConnection | None:
+        pool = self._idle
+        while pool:
+            try:
+                since, conn = pool.pop()
+            except IndexError:
+                break
+            if time.monotonic() - since < _IDLE_EXPIRY and conn.quiet():
+                return conn
+            conn.close()
+        return None
+
+    def keep(self, conn: AsyncConnection) -> None:
+        """``conn`` has nothing of an answer left in it: it is for the next request."""
+        if self._closed:
+            conn.close()
+            return
+        pool = self._idle
+        now = time.monotonic()
+        try:
+            while pool and (len(pool) >= _KEEP_IDLE or now - pool[0][0] >= _IDLE_EXPIRY):
+                pool.pop(0)[1].close()
+        except IndexError:
+            pass
+        pool.append((now, conn))
+
+    def _context(self) -> ssl.SSLContext:
+        context = self._tls
+        if context is None:
+            context = self._tls = ssl.create_default_context()
+        return context
 
     # ---- the token -----------------------------------------------------------------------------
 
-    async def _renew(self) -> None:
+    async def _renew(self, deadline: float | None) -> None:
         source = self._source
         if source is None:
             return
         try:
-            given = await compat.fetch_token(source)
+            given = await compat.before(deadline, compat.fetch_token(source))
+        except TimeoutError as e:
+            raise RequestTimeoutError(f"{self.label}: no token in time") from e
         except ExecdError:
             raise
         except Exception as e:
             raise AuthError(f"the token function failed: {type(e).__name__}") from e
         usable = isinstance(given, str) and bool(given.strip()) and sendable(given)
-        self._token = Secret(given) if usable and isinstance(given, str) else None
+        self._token = Secret(f"Bearer {given}") if usable and isinstance(given, str) else None
         given = None
         if not usable:
             raise AuthError("the token function gave no token that can be sent")
 
     # ---- one exchange --------------------------------------------------------------------------
 
-    def _request(
+    def _fields(self, op: _api.Request, conn: AsyncConnection) -> list[tuple[str, str | Secret]]:
+        fields: dict[str, tuple[str, str | Secret]] = {
+            "host": ("Host", self._endpoint.authority),
+            "accept": ("Accept", "*/*"),
+            "accept-encoding": ("Accept-Encoding", "identity"),
+            "user-agent": ("User-Agent", "beyond-execd"),
+        }
+        for name, value in self._headers:
+            fields[name.lower()] = (name, value)
+        if conn.proxy is not None and conn.proxy.auth is not None:
+            fields["proxy-authorization"] = ("Proxy-Authorization", conn.proxy.auth)
+        if self._token is not None:
+            fields["authorization"] = ("Authorization", self._token)
+        for name, said in op.headers:
+            if not sendable(said):
+                raise BadRequest("a header cannot be sent")
+            fields[name.lower()] = (name, said)
+        if op.upload is not None:
+            fields["content-type"] = ("Content-Type", op.upload)
+        elif op.body is not None:
+            fields["content-type"] = ("Content-Type", "application/json")
+        return list(fields.values())
+
+    def _head(self, op: _api.Request, conn: AsyncConnection, streamed: bool) -> bytes:
+        fields = self._fields(op, conn)
+        if streamed:
+            fields.append(("Transfer-Encoding", "chunked"))
+        elif op.body is not None or op.method in ("POST", "PUT", "PATCH"):
+            fields.append(("Content-Length", str(len(op.body or b""))))
+        target = self._endpoint.path(op.target)
+        if conn.proxy is not None:
+            target = f"http://{self._endpoint.authority}{target}"
+        return request_head(op.method, target, fields, self._endpoint.query).data
+
+    async def _write(
         self,
         op: _api.Request,
+        conn: AsyncConnection,
         content: AsyncIterable[bytes] | None,
-        timeouts: dict[str, float | None],
-    ) -> httpx2.Request:
-        headers = list(op.headers)
-        if op.upload is not None:
-            headers.append(("content-type", op.upload))
-        elif op.body is not None:
-            headers.append(("content-type", "application/json"))
-        return self._client.build_request(
-            op.method,
-            self._endpoint.url(op.target),
-            headers=headers,
-            content=op.body if content is None else content,
-            extensions={"timeout": timeouts},
-        )
+        by: Callable[[], float],
+    ) -> OSError | None:
+        """Send the request. A failure of the connection is given back, not raised, so that what
+        ``content`` raises passes through as it is."""
+        # The head holds the token and the body can hold the environment: neither stays in a local
+        # of a frame that a traceback shows.
+        body = b""
+        try:
+            if content is None:
+                if len(op.body or b"") <= _WITH_HEAD:
+                    body = self._head(op, conn, False) + (op.body or b"")
+                    await conn.send(body, by)
+                else:
+                    await conn.send(self._head(op, conn, False), by)
+                    await conn.send(op.body or b"", by)
+                return None
+            await conn.send(self._head(op, conn, True), by)
+        except OSError as e:
+            return e
+        finally:
+            body = b""
+        async for piece in content:
+            if piece:
+                try:
+                    await conn.send(b"%x\r\n%s\r\n" % (len(piece), piece), by)
+                except OSError as e:
+                    return e
+        try:
+            await conn.send(b"0\r\n\r\n", by)
+        except OSError as e:
+            return e
+        return None
 
     async def _exchange(
         self,
-        op: _api.Request,
+        op: _api.Operation[A, F],
         content: AsyncIterable[bytes] | None,
         silence: float,
         deadline: float | None,
-    ) -> httpx2.Response:
+    ) -> AsyncStream[F]:
+        """Send ``op`` once, on a kept connection or a new one, and read the answer's head."""
+        label = self.label
         limit = HEAD_LIMIT
         if content is not None or len(op.body or b"") > LARGE:
             limit = UPLOAD_HEAD_LIMIT
         limit = max(limit, silence)
-        if deadline is not None:
-            limit = max(0.001, min(limit, deadline - time.monotonic()))
-        # The library reads this dict again when the body begins: then it holds the silence limit.
-        timeouts: dict[str, float | None] = {
-            "connect": limit,
-            "read": limit,
-            "write": _WRITE_LIMIT,
-            "pool": limit,
-        }
+
+        def by(seconds: float) -> float:
+            at = time.monotonic() + seconds
+            return at if deadline is None or at < deadline else deadline
+
+        def writing() -> float:
+            return by(_WRITE_LIMIT)
+
+        def failed(error: ExecdError, whole: bool) -> ExecdError:
+            return error if whole or content is None else error.unwritten()
+
         if self._closed:
             raise InvalidRequestError("this sandbox client is closed")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise failed(RequestTimeoutError(f"{label}: the time limit passed"), False)
+        conn = self._take()
+        if conn is None:
+            try:
+                conn = await connect(self._endpoint, self._context, by(limit), self)
+            except TimeoutError as e:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise failed(RequestTimeoutError(f"{label}: no answer in time"), False) from e
+                raise failed(
+                    ConnectError(f"{label}: no connection: it took too long"), False
+                ) from e
+            except (OSError, UnicodeError, Malformed) as e:
+                raise failed(ConnectError(f"{label}: no connection: {e}"), False) from e
+        # What this raises is the source's own, or about the request: every failure of the
+        # connection is given back.
         try:
-            response = await compat.before(
-                deadline,
-                self._client.send(
-                    self._request(op, content, timeouts),
-                    auth=_Bearer(self._token, self._headers),
-                    stream=True,
-                ),
-            )
-        except (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError) as e:
-            raise ConnectError(f"{self.label}: no connection: {e}") from _bare(e)
-        except (httpx2.TimeoutException, TimeoutError) as e:
-            raise RequestTimeoutError(f"{self.label}: no answer in time") from _bare(e)
-        except (httpx2.LocalProtocolError, httpx2.InvalidURL, UnicodeError):
-            # Its message may quote what was refused.
-            raise InvalidRequestError(f"{self.label}: the request cannot be sent") from None
-        except httpx2.HTTPError as e:
-            raise TransportError(f"{self.label}: {type(e).__name__}: {e}") from _bare(e)
-        timeouts["read"] = silence
-        return response
-
-    async def _answered(
-        self,
-        op: _api.Request,
-        content: AsyncIterable[bytes] | None,
-        silence: float,
-        deadline: float | None,
-    ) -> httpx2.Response:
-        """The answer's head, with the one retry: a ``401`` asks the token function again."""
-        once = content is not None
-        # A streamed body cannot be sent twice, so its token is asked for before.
-        if once or self._token is None:
-            await self._renew()
-        response = await self._exchange(op, content, silence, deadline)
-        if response.status_code == 401 and self._source is not None and not once:
-            await response.aclose()
-            await self._renew()
-            response = await self._exchange(op, content, silence, deadline)
-        return response
+            broke = await self._write(op, conn, content, writing)
+        except BadRequest as e:
+            conn.close()
+            raise InvalidRequestError(f"{label}: the request cannot be sent: {e}") from None
+        except BaseException:
+            conn.close()
+            raise
+        whole = broke is None
+        try:
+            if isinstance(broke, TimeoutError):
+                raise broke
+            # It may have answered before it stopped reading: that answer says why.
+            reply = Reply(op.method)
+            first = b""
+            try:
+                until = by(limit)
+                while not reply.started:
+                    first = reply.feed(await conn.recv(until))
+            except (OSError, Cut) as e:
+                if broke is None or isinstance(e, TimeoutError):
+                    raise
+                raise broke from e
+            if broke is not None:
+                reply.reusable = False
+            return AsyncStream(self, conn, reply, first, op.frame, silence, deadline)
+        except TimeoutError as e:
+            conn.close()
+            raise failed(RequestTimeoutError(f"{label}: no answer in time"), whole) from e
+        except (OSError, Cut, Malformed) as e:
+            conn.close()
+            raise failed(TransportError(f"{label}: {type(e).__name__}: {e}"), whole) from e
+        except BaseException:
+            conn.close()
+            raise
 
     async def try_open(
         self,
@@ -482,24 +523,26 @@ class AsyncTransport:
         no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
         long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
         The caller closes the stream."""
-        response = await self._answered(op, content, silence, deadline)
+        once = content is not None
+        # A streamed body cannot be sent twice, so its token is asked for before.
+        if once or self._token is None:
+            await self._renew(deadline)
+        stream = await self._exchange(op, content, silence, deadline)
         try:
-            encoding = response.headers.get("content-encoding", "identity")
+            if stream.status == 401 and self._source is not None and not once:
+                await stream.aclose()
+                await self._renew(deadline)
+                stream = await self._exchange(op, content, silence, deadline)
+            encoding = stream.header("content-encoding") or "identity"
             if encoding.lower() != "identity":
                 raise ProtocolError(f"{self.label}: a compressed answer, which was not asked for")
-            stream = AsyncStream(self, response, op.frame, deadline)
-        except BaseException:
-            await response.aclose()
-            raise
-        self._open.add(stream)
-        if 200 <= stream.status < 300:
-            return stream
-        try:
+            if 200 <= stream.status < 300:
+                return stream
             said = await stream.read_all(_MAX_REFUSAL)
-        finally:
+        except BaseException:
             await stream.aclose()
-        after = response.headers.get("retry-after", "")
-        retry_after = float(after) if after.isdigit() else None
+            raise
+        retry_after = _retry_after(stream.header("retry-after") or "")
         error = refusal(
             stream.status,
             said,
@@ -564,70 +607,37 @@ class AsyncTransport:
     ) -> A:
         """``send`` with a streamed body. What ``body`` itself raises passes through as it is. A
         transport failure says ``nothing_written`` when the body never left whole."""
-        failed: list[BaseException] = []
-        whole = False
-
-        async def feed() -> AsyncIterator[bytes]:
-            nonlocal whole
-            try:
-                chunks = aiter(body)
-                while (chunk := await anext(chunks, None)) is not None:
-                    yield chunk
-                whole = True
-            except GeneratorExit:
-                raise
-            except BaseException as e:
-                failed.append(e)
-                raise
-
         try:
-            stream = await self.open_stream(op, content=feed(), silence=silence, deadline=deadline)
-            try:
-                data = await stream.read_all(cap)
-            finally:
-                await stream.aclose()
-        except BaseException as e:
-            if failed:
-                raise failed[0] from None
-            if isinstance(e, ExecdError) and e.status is None and not whole:
-                raise e.unwritten() from e.__cause__
-            raise
+            stream = await self.open_stream(op, content=body, silence=silence, deadline=deadline)
+        except ConnectError as e:
+            raise e.unwritten() from e.__cause__
+        try:
+            data = await stream.read_all(cap)
+        finally:
+            await stream.aclose()
         return await self._decode(op, stream.status, data)
 
     async def _decode(self, op: _api.Operation[A, F], status: int, data: bytes) -> A:
+        what = f"{self.label}: {op.method} {op.path} answered something else"
         try:
             if len(data) > LARGE:
-                return await compat.run_in_thread(op.answer, data)
-            return op.answer(data)
-        except msgspec.MsgspecError as e:
+                return await compat.run_in_thread(decoded, op.answer, data, what)
+            return decoded(op.answer, data, what)
+        except ProtocolError:
             # A long command's status is sent before its end, so a refusal arrives as the body.
             if data.lstrip().startswith(b'{"error"'):
                 raise refusal(status, data, what=f"{self.label}: {op.method} {op.path}") from None
-            raise ProtocolError(
-                f"{self.label}: {op.method} {op.path} answered something else: {e}"
-            ) from e
+            raise
 
-    async def prove(self) -> None:
+    async def prove(self, deadline: float | None = None) -> None:
         """One request that only an execd with ``/v1`` answers, with this token. An older one takes a
         ``POST`` to any path as a command of its own and ignores what it does not know."""
         if self._proven:
             return
         try:
-            await self.send(_api.list_jobs(scope=""))
+            await self.send(_api.list_jobs(scope=""), deadline=deadline)
         except ProtocolError as e:
             raise NotOfferedError(
                 f"{self.label}: the sandbox's execd predates the /v1 routes this client uses"
             ) from e
         self._proven = True
-
-
-_transports: weakref.WeakSet[AsyncTransport] = weakref.WeakSet()
-
-
-def _after_fork() -> None:
-    for transport in list(_transports):
-        transport.forked()
-
-
-if sys.platform != "win32":
-    os.register_at_fork(after_in_child=_after_fork)

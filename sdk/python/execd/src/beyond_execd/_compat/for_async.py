@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import ClassVar, Generic, Protocol, TypeAlias, TypeVar, TypeVarTuple
 
@@ -16,8 +17,9 @@ __all__ = [
     "AbstractAsyncContextManager",
     "Background",
     "Connecting",
+    "HeldLock",
     "Lock",
-    "Reader",
+    "Socket",
     "TokenFn",
     "acquire",
     "background",
@@ -25,6 +27,8 @@ __all__ = [
     "connecting",
     "contextmanager",
     "fetch_token",
+    "forked",
+    "release",
     "run_in_thread",
     "sleep",
 ]
@@ -35,8 +39,31 @@ Ts = TypeVarTuple("Ts")
 #: A function that gives a bearer token. The async client also takes one that is awaited.
 TokenFn: TypeAlias = Callable[[], str] | Callable[[], Awaitable[str]]
 
-#: One holder at a time: ``async with lock:``.
-Lock = asyncio.Lock
+#: What ``Lock.current`` gives.
+HeldLock: TypeAlias = asyncio.Lock
+
+
+class Lock:
+    """One holder at a time, taken with ``acquire``. A forked child starts with it free."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._born = _forks
+
+    def current(self) -> asyncio.Lock:
+        if self._born != _forks:
+            self._lock, self._born = asyncio.Lock(), _forks
+        return self._lock
+
+
+_forks = 0
+
+
+def forked() -> None:
+    """In a forked child."""
+    global _forks
+    _forks += 1
+
 
 #: A generator as a context manager.
 contextmanager = asynccontextmanager
@@ -66,7 +93,8 @@ async def before(deadline: float | None, waited: Awaitable[R]) -> R:
 
 
 async def acquire(lock: asyncio.Lock, deadline: float | None) -> bool:
-    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. The caller releases it."""
+    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. ``release`` it in a
+    ``finally`` around this call, with what this gave."""
     try:
         await before(deadline, lock.acquire())
     except TimeoutError:
@@ -74,22 +102,83 @@ async def acquire(lock: asyncio.Lock, deadline: float | None) -> bool:
     return True
 
 
-class Reader:
-    """The chunks of one response body, read until ``deadline``."""
+def release(lock: asyncio.Lock, taken: bool) -> None:
+    if taken:
+        lock.release()
 
-    def __init__(self, chunks: AsyncIterator[bytes], sock: object, deadline: float | None) -> None:
-        self._chunks = chunks
-        self._deadline = deadline
 
-    async def next(self) -> bytes | None:
-        """The next chunk, or ``None`` at the end."""
-        if self._deadline is None:
-            return await anext(self._chunks, None)
-        async with asyncio.timeout(self._deadline - time.monotonic()):
-            return await anext(self._chunks, None)
+#: The first read's size, and the size after one that filled it.
+_SMALL, _BIG = 64 * 1024, 256 * 1024
+#: Reads that found data waiting, after which the loop is given a turn.
+_EAGER = 16
 
-    def close(self) -> None:
-        """No more reads: the connection may be given to another request."""
+
+class Socket:
+    """A TCP connection, read and written until ``by`` (``time.monotonic()``). Past it: the
+    builtin ``TimeoutError``."""
+
+    __slots__ = ("_eager", "_size", "raw")
+
+    def __init__(self, raw: socket.socket) -> None:
+        self.raw = raw
+        self._size = _SMALL
+        self._eager = 0
+
+    @staticmethod
+    async def open(host: str, port: int, by: float) -> Socket:
+        running = asyncio.get_running_loop()
+        async with asyncio.timeout(by - time.monotonic()):
+            try:
+                # An address needs no resolver, so no thread.
+                found = socket.getaddrinfo(
+                    host, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
+                )
+            except socket.gaierror:
+                found = await running.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            failed: OSError = OSError(f"{host} has no address")
+            for family, kind, proto, _, address in found:
+                raw = socket.socket(family, kind, proto)
+                try:
+                    raw.setblocking(False)
+                    await running.sock_connect(raw, address)
+                except OSError as e:
+                    raw.close()
+                    failed = e
+                    continue
+                except BaseException:
+                    raw.close()
+                    raise
+                return Socket(raw)
+            raise failed
+
+    async def recv(self, by: float) -> bytes:
+        """What has arrived, ``b""`` at the end."""
+        try:
+            data = self.raw.recv(self._size)
+        except BlockingIOError:
+            self._eager = 0
+            async with asyncio.timeout(by - time.monotonic()):
+                data = await asyncio.get_running_loop().sock_recv(self.raw, self._size)
+        else:
+            # A peer that never pauses must not hold the loop.
+            self._eager += 1
+            if self._eager >= _EAGER:
+                self._eager = 0
+                await asyncio.sleep(0)
+        self._size = _BIG if len(data) >= _SMALL else _SMALL
+        return data
+
+    async def send(self, data: bytes | memoryview, by: float) -> None:
+        try:
+            try:
+                sent = self.raw.send(data)
+            except BlockingIOError:
+                sent = 0
+            if sent < len(data):
+                async with asyncio.timeout(by - time.monotonic()):
+                    await asyncio.get_running_loop().sock_sendall(self.raw, memoryview(data)[sent:])
+        finally:
+            data = b""
 
 
 class Background:

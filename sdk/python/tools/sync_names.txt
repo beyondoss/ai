@@ -20,3 +20,4 @@ AsyncJob Job
 AsyncJobStdin JobStdin
 AsyncPipedJob PipedJob
 AsyncPtyJob PtyJob
+AsyncConnection Connection

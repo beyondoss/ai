@@ -55,6 +55,22 @@ class Operation(Request, Generic[A, F]):
     frame: Callable[[bytes], F]
 '''
 
+#: Fields a ``repr`` hides, whatever their type; and those hidden when they are text (``stdin`` is
+#: also a flag, which is no secret). A URL can carry a secret in its query.
+_SECRET = frozenset({"env", "token"})
+_SECRET_TEXT = frozenset({"stdin", "url"})
+
+_HIDDEN = """
+def _shown(value: Struct, secret: tuple[str, ...]) -> str:
+    '''``repr(value)``, with what ``secret`` names as ``'***'``.'''
+    parts: list[str] = []
+    for name in value.__struct_fields__:
+        field_value: object = getattr(value, name)
+        hidden = name in secret and field_value is not None and field_value is not UNSET
+        parts.append(f"{name}={'***' if hidden else field_value!r}")
+    return f"{type(value).__name__}({', '.join(parts)})"
+"""
+
 _PAIRS = """
 _Value: TypeAlias = "str | int | float | bool | Sequence[str] | Sequence[int] | None"
 
@@ -299,12 +315,15 @@ class Renderer:
             options += f', tag_field="{c.tag[0]}", tag="{c.tag[1]}"'
         fields = [f for f in c.fields if c.tag is None or f.key != c.tag[0]]
         used = {word for f in fields for word in re.findall(r"\w+", f.type.expr)}
+        secret: list[str] = []
         taken: set[str] = set(used)
         lines: list[str] = []
         for f in fields:
             attr = safe(snake(f.key), taken)
             taken.add(attr)
             expr, default = f.type.expr, ""
+            if f.key in _SECRET or (f.key in _SECRET_TEXT and "str" in split_union(expr)):
+                secret.append(attr)
             if not f.required:
                 if c.sent and f.nullable:
                     members = [m for m in split_union(expr) if m != "None"]
@@ -322,6 +341,9 @@ class Renderer:
                 + docstring(f.doc, "    ")
             )
         body = docstring(c.doc, "    ") + "".join(lines)
+        if secret:
+            names = "".join(f'"{name}", ' for name in secret)
+            body += f"\n    def __repr__(self) -> str:\n        return _shown(self, ({names}))\n"
         return f"class {c.name}(Struct, {options}):\n{body or '    pass' + chr(10)}"
 
     def aliases(self) -> list[str]:
@@ -393,6 +415,8 @@ class Renderer:
         body = [_REQUEST, *classes, "".join(known), "".join(self.aliases()), "".join(decoders)]
         functions = "\n\n".join(self.functions)
         helpers = [text for name, text in _HELPERS.items() if re.search(rf"\b{name}\b", functions)]
+        if any("_shown(self" in c for c in classes):
+            helpers.append(_HIDDEN)
         if "_pairs(" in functions:
             helpers.append(_PAIRS)
         text = "\n\n".join(x for x in (*body, *helpers, *readers, functions) if x)

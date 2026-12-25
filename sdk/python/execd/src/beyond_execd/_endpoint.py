@@ -6,7 +6,7 @@ Nothing here is shown by ``repr`` or quoted by an error: not the token, not the 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .errors import InvalidRequestError
 
@@ -26,6 +26,13 @@ class Secret:
         return "Secret(***)"
 
 
+#: Left as they are when a caller's URL is made sendable.
+_PATH_SAFE = "/%:@!$&'()*+,;=-._~"
+_QUERY_SAFE = _PATH_SAFE + "?"
+#: Set by the client: a caller's own would contradict the body it frames.
+_FRAMING = frozenset({"content-length", "transfer-encoding", "connection"})
+
+
 def sendable(value: str) -> bool:
     """Printable ASCII (and tab): what a header may carry."""
     return all(c == "\t" or " " <= c <= "~" for c in value)
@@ -34,12 +41,19 @@ def sendable(value: str) -> bool:
 class Endpoint:
     """The sandbox's exec URL. The routes are beside it."""
 
-    __slots__ = ("_base", "label", "query")
+    __slots__ = ("_directory", "authority", "host", "label", "port", "query", "scheme")
 
     #: ``scheme://host:port/path``: what errors name.
     label: str
+    #: ``http`` or ``https``.
+    scheme: str
+    #: To connect to and to check the certificate of: an IPv6 one without brackets.
+    host: str
+    port: int
+    #: The ``Host`` header.
+    authority: str
     #: The URL's own query, sent with every request.
-    query: str
+    query: Secret
 
     def __init__(self, url: str) -> None:
         try:
@@ -53,25 +67,32 @@ class Endpoint:
         except ValueError:
             port = -1
         refused = None
-        if parts.scheme not in ("http", "https") or not parts.hostname or port == -1:
+        host = parts.hostname or ""
+        try:
+            host = host if host.isascii() else host.encode("idna").decode("ascii")
+        except UnicodeError:
+            host = ""
+        if parts.scheme not in ("http", "https") or not host or not sendable(host) or port == -1:
             refused = "the URL is not an http or https URL"
         elif parts.username is not None or parts.password is not None:
             refused = "the URL holds a user or password: pass a token instead"
-        query = parts.query
+        query = Secret(quote(parts.query, safe=_QUERY_SAFE))
         parts = parts._replace(query="", fragment="", netloc=parts.netloc.rpartition("@")[2])
         if refused is not None:
-            query = ""
             raise InvalidRequestError(refused)
         self.query = query
-        self._base = urlunsplit(parts)
-        self.label = self._base
+        self.scheme = parts.scheme
+        self.host = host
+        default = 443 if parts.scheme == "https" else 80
+        self.port = default if port is None else port
+        shown = f"[{host}]" if ":" in host else host
+        self.authority = shown if self.port == default else f"{shown}:{self.port}"
+        self._directory = quote(parts.path.rpartition("/")[0], safe=_PATH_SAFE) + "/"
+        self.label = urlunsplit(parts)
 
-    def url(self, target: str) -> str:
-        """``target`` (an operation's path and query) beside this URL."""
-        url = urljoin(self._base, target.lstrip("/"))
-        if not self.query:
-            return url
-        return f"{url}{'&' if '?' in url else '?'}{self.query}"
+    def path(self, target: str) -> str:
+        """``target`` (an operation's path and query) beside this URL's path, without its query."""
+        return self._directory + target.lstrip("/")
 
     def __repr__(self) -> str:
         # A crash reporter can see one that refused its URL, and has none.
@@ -85,6 +106,8 @@ def checked_headers(headers: Mapping[str, str] | None) -> tuple[tuple[str, Secre
     for name, value in held:
         if not name or not sendable(name) or any(c in ' \t:"(),/;<=>?@[\\]{}' for c in name):
             raise InvalidRequestError("a header name is not one")
+        if name.lower() in _FRAMING:
+            raise InvalidRequestError(f"the header {name} is the client's to set")
         if not sendable(value.reveal()):
             raise InvalidRequestError(f"the header {name} has a character a header cannot carry")
     return held

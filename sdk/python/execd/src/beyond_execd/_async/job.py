@@ -11,7 +11,7 @@ import os
 import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Final, Literal, Self, TypeVar, overload
 
 from .. import _api, _text
@@ -115,7 +115,7 @@ def grace_ms(grace: Duration | None) -> int:
 
 
 def _when(epoch: int) -> datetime | None:
-    return datetime.fromtimestamp(epoch, tz=UTC) if epoch else None
+    return K.time_of(epoch) if epoch else None
 
 
 _STATES: Final[dict[str, JobState]] = {
@@ -149,7 +149,7 @@ def info_of(row: _api.Job) -> JobInfo:
         if pty is None or pty.cols is None or pty.rows is None
         else PtyInfo(pty.cols, pty.rows, pty.open is not False),
         end=end,
-        started_at=datetime.fromtimestamp(row.started, tz=UTC),
+        started_at=K.time_of(row.started),
         ended_at=_when(row.ended),
         kept=row.kept,
         num=row.num,
@@ -222,36 +222,40 @@ class AsyncJobStdin:
             count(at, "at")
             raw = _input(data)
             limit = K.Limit(seconds(timeout, "timeout"))
-            await self._take(limit)
+            lock, taken = self._lock.current(), False
             try:
+                taken = await self._take(lock, limit)
                 return await self._send(at, raw, eof, limit)
             finally:
-                self._lock.release()
+                compat.release(lock, taken)
         finally:
             data = raw = b""
 
     async def position(self, *, timeout: Duration | None = None) -> int:
         """How many bytes of stdin the job has taken."""
         limit = K.Limit(seconds(timeout, "timeout"))
-        await self._take(limit)
+        lock, taken = self._lock.current(), False
         try:
+            taken = await self._take(lock, limit)
             return await self._position(limit)
         finally:
-            self._lock.release()
+            compat.release(lock, taken)
 
-    async def _take(self, limit: K.Limit) -> None:
-        if not await compat.acquire(self._lock, limit.at):
+    async def _take(self, lock: compat.HeldLock, limit: K.Limit) -> bool:
+        if not await compat.acquire(lock, limit.at):
             raise StdinTimeoutError(
                 f"job {self._job.id} stdin: the time limit passed waiting for the writes before",
                 written=0,
             )
+        return True
 
     async def _queued(self, data: bytes, eof: bool, timeout: Duration | None) -> None:
         line = self._line
         try:
             limit = K.Limit(seconds(timeout, "timeout"))
-            await self._take(limit)
+            lock, taken = self._lock.current(), False
             try:
+                taken = await self._take(lock, limit)
                 if line.failed is not None:
                     raise ConflictError(
                         f"job {self._job.id} stdin: not sent, because a write before it failed "
@@ -259,7 +263,7 @@ class AsyncJobStdin:
                     ) from line.failed
                 await self._send(await self._position(limit), data, eof, limit)
             finally:
-                self._lock.release()
+                compat.release(lock, taken)
         except BaseException as e:
             data = b""
             if self._line is line:

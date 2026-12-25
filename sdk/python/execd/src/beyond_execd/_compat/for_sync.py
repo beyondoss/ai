@@ -5,11 +5,10 @@ Deadlines are ``time.monotonic()`` seconds. A passed deadline is the builtin ``T
 
 from __future__ import annotations
 
-import contextlib
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from typing import Annotated, TypeAlias, TypeVar, TypeVarTuple
 
@@ -17,8 +16,9 @@ __all__ = [
     "AbstractContextManager",
     "Background",
     "Connecting",
+    "HeldLock",
     "Lock",
-    "Reader",
+    "Socket",
     "TokenFn",
     "acquire",
     "background",
@@ -26,6 +26,8 @@ __all__ = [
     "connecting",
     "contextmanager",
     "fetch_token",
+    "forked",
+    "release",
     "run_in_thread",
     "sleep",
 ]
@@ -37,8 +39,31 @@ Ts = TypeVarTuple("Ts")
 #: A function that gives a bearer token.
 TokenFn: TypeAlias = Callable[[], str]
 
-#: One holder at a time: ``with lock:``.
-Lock = threading.Lock
+#: What ``Lock.current`` gives.
+HeldLock: TypeAlias = threading.RLock
+
+
+class Lock:
+    """One holder at a time, taken with ``acquire``. A forked child starts with it free."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._born = _forks
+
+    def current(self) -> threading.RLock:
+        if self._born != _forks:
+            self._lock, self._born = threading.RLock(), _forks
+        return self._lock
+
+
+_forks = 0
+
+
+def forked() -> None:
+    """In a forked child."""
+    global _forks
+    _forks += 1
+
 
 #: What ``connect`` returns: the connected object itself. (The async one has a ``Connecting``.)
 Connecting: TypeAlias = Annotated[C, "connected"]
@@ -62,65 +87,81 @@ def before(deadline: float | None, waited: R) -> R:
     return waited
 
 
-def acquire(lock: threading.Lock, deadline: float | None) -> bool:
-    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. The caller releases it."""
+def acquire(lock: threading.RLock, deadline: float | None) -> bool:
+    """Take ``lock`` by ``deadline``; ``False`` if it was not free in time. ``release`` it in a
+    ``finally`` around this call, with what this gave."""
     if deadline is None:
         return lock.acquire()
     return lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def release(lock: threading.RLock, taken: bool) -> None:
+    """``lock`` knows its owner, so an interrupt that lost ``taken`` cannot leave it held."""
+    try:
+        lock.release()
+    except RuntimeError:
+        if taken:
+            raise
 
 
 def connecting(opened: C) -> C:
     return opened
 
 
-class Reader:
-    """The chunks of one response body, read until ``deadline``.
+#: The first read's size, and the size after one that filled it.
+_SMALL, _BIG = 64 * 1024, 256 * 1024
 
-    A socket's read limit is fixed for a whole body, so a deadline is kept by a timer that shuts the
-    socket down: the read in progress returns at once.
-    """
 
-    def __init__(self, chunks: Iterator[bytes], sock: object, deadline: float | None) -> None:
-        self._chunks = chunks
-        self._sock = sock
-        self._lock = threading.Lock()
-        self._over = False
-        self._expired = False
-        self._timer: threading.Timer | None = None
-        if deadline is not None:
-            self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._cut)
-            self._timer.daemon = True
-            self._timer.start()
+def _left(by: float) -> float:
+    left = by - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
 
-    def _cut(self) -> None:
-        with self._lock:
-            if self._over:
-                return
-            self._expired = True
-            if isinstance(self._sock, socket.socket):
-                # It may already be closed by the other side.
-                with contextlib.suppress(OSError):
-                    self._sock.shutdown(socket.SHUT_RDWR)
 
-    def next(self) -> bytes | None:
-        """The next chunk, or ``None`` at the end."""
+class Socket:
+    """A TCP connection, read and written until ``by`` (``time.monotonic()``). Past it: the
+    builtin ``TimeoutError``."""
+
+    __slots__ = ("_size", "raw")
+
+    def __init__(self, raw: socket.socket) -> None:
+        self.raw = raw
+        self._size = _SMALL
+
+    @staticmethod
+    def open(host: str, port: int, by: float) -> Socket:
+        failed: OSError = OSError(f"{host} has no address")
+        for family, kind, proto, _, address in socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM
+        ):
+            raw = socket.socket(family, kind, proto)
+            try:
+                raw.settimeout(_left(by))
+                raw.connect(address)
+            except OSError as e:
+                raw.close()
+                failed = e
+                continue
+            except BaseException:
+                raw.close()
+                raise
+            return Socket(raw)
+        raise failed
+
+    def recv(self, by: float) -> bytes:
+        """What has arrived, ``b""`` at the end."""
+        self.raw.settimeout(_left(by))
+        data = self.raw.recv(self._size)
+        self._size = _BIG if len(data) >= _SMALL else _SMALL
+        return data
+
+    def send(self, data: bytes | memoryview, by: float) -> None:
         try:
-            chunk = next(self._chunks, None)
-        except Exception as e:
-            if self._expired:
-                raise TimeoutError from e
-            raise
-        # A shut socket reads as an end: it is not the body's.
-        if self._expired:
-            raise TimeoutError
-        return chunk
-
-    def close(self) -> None:
-        """No more reads: the connection may be given to another request, so the timer must not touch it."""
-        with self._lock:
-            self._over = True
-        if self._timer is not None:
-            self._timer.cancel()
+            self.raw.settimeout(_left(by))
+            self.raw.sendall(data)
+        finally:
+            data = b""
 
 
 class Background:
