@@ -129,19 +129,26 @@ def test_only_a_204_says_that_a_change_with_no_answer_was_made(body: bytes) -> N
 
 
 def test_an_answer_past_its_limit_is_refused_and_not_held() -> None:
-    def declares(mib: int) -> Handler:
+    def declares(mib: int, *, cut: bool = False) -> Handler:
         def handler(conn: Conn, seen: Seen) -> bool:
             conn.send(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n{" % (mib << 20))
-            assert conn.wait_closed()
+            if not cut:
+                conn.wait_closed(30)
             return False
 
         return handler
 
-    both(declares(17), lambda sb: sb.jobs.list(), TooLargeError)
-    both(declares(65), lambda sb: sb.files.list("/d"), TooLargeError)
-    both(declares(65), lambda sb: sb.files.search("x", path="/d"), TooLargeError)
+    def refused(mib: int, call: Callable[[Sandbox], object]) -> None:
+        with fake(declares(mib)) as server, Sandbox(Transport(Direct(server.url))) as sb:
+            with pytest.raises(TooLargeError):
+                call(sb)
+            assert server.conns[0].closed.wait(5)
+
+    refused(17, lambda sb: sb.jobs.list())
+    refused(65, lambda sb: sb.files.list("/d"))
+    refused(65, lambda sb: sb.files.search("x", path="/d"))
     # A long listing is a real one: cut short, and not refused for its size.
-    both(declares(63), lambda sb: sb.files.list("/d"), TransportError)
+    both(declares(63, cut=True), lambda sb: sb.files.list("/d"), TransportError)
 
 
 def test_a_deeply_nested_refusal_of_a_job_is_still_the_refusal() -> None:
