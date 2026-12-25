@@ -105,7 +105,12 @@ def _instant(value: When, now: datetime, name: str) -> str:
 def _jobs(job: str | list[str] | tuple[str, ...] | None) -> list[str] | None:
     if isinstance(job, str):
         return [job]
-    return list(job) if job else None
+    if job is None:
+        return None
+    if not job:
+        # Sent as no filter, it would read every job.
+        raise InvalidRequestError("job is an empty list: leave it out to read every job")
+    return list(job)
 
 
 def _positive(value: int | None, name: str) -> None:
@@ -338,6 +343,7 @@ class LogStream:
         self._place = _Place(read.cursor)
         reader = _Reader(transport, read, self._place)
         self._entries = reader.follow() if read.follow else reader.pages()
+        self._reading = False
 
     @property
     def cursor(self) -> str | None:
@@ -365,7 +371,20 @@ class LogStream:
         return self
 
     def __next__(self) -> LogEntry:
-        return next(self._entries)
+        if self._reading:
+            raise InvalidRequestError(
+                "a read of this stream was interrupted, which closed it, or is still running: "
+                "go on with a new logs() and this stream's cursor"
+            )
+        self._reading = True
+        try:
+            entry = next(self._entries)
+        except Exception:
+            self._reading = False
+            raise
+        # Not after a cancellation: it closed the stream, and the next read would look like the end.
+        self._reading = False
+        return entry
 
     def close(self) -> None:
         self._entries.close()

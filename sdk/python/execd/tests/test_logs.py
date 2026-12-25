@@ -490,6 +490,8 @@ def test_a_count_of_nothing_is_refused_before_anything_is_sent(serve: Serve) -> 
         sb.logs(tail=0)
     with pytest.raises(InvalidRequestError):
         sb.logs(limit=0)
+    with pytest.raises(InvalidRequestError):
+        sb.logs(job=[])
     assert not s.seen
 
 
@@ -548,6 +550,22 @@ def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> Non
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             assert await asyncio.to_thread(s.closed.wait, 5)
+
+    asyncio.run(run())
+
+
+def test_a_cancelled_read_is_not_taken_for_the_end(serve: Serve) -> None:
+    _, s = serve(3)
+
+    async def run() -> None:
+        async with AsyncSandbox(AsyncTransport(s.url)) as sb, sb.logs(follow=True) as logs:
+            assert offsets([await anext(logs) for _ in range(3)]) == [0, 1, 2]
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(anext(logs), 0.2)
+            for _ in range(2):
+                with pytest.raises(InvalidRequestError, match="cursor"):
+                    await anext(logs)
+            assert logs.cursor == "c.3.."
 
     asyncio.run(run())
 
