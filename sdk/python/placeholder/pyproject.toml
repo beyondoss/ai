@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "beyond-execd"
+version = "0.0.0"
+description = "Placeholder: the client for execd is not released yet."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+
+[project.urls]
+Repository = "https://github.com/beyondoss/ai"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/beyond_execd"]
