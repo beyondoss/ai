@@ -17,8 +17,7 @@ from .transport import AsyncTransport
 class AsyncSandbox(AsyncExecMethods, AsyncLogMethods, AsyncTransferMethods):
     """One sandbox. Make it with ``connect``; close it, or use ``async with``.
 
-    Calls may run at once. A client is for one event loop; a forked child gets connections of its
-    own."""
+    Calls may run at once. A forked child gets connections of its own."""
 
     def __init__(self, transport: AsyncTransport, *, scope: str = "default") -> None:
         self._transport = transport

@@ -235,12 +235,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A client belongs to one event loop. Cancelling a task closes its connection.
+Cancelling a task closes its connection.
 
 ## Connecting
 
 `token` is a string, or a function that returns one; it is asked again after a `401`. `headers` go
 with every request. `scope` (default `"default"`) separates one caller's jobs and logs from
-another's. Proxy settings in the environment are used. Redirects are refused.
+another's. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are used (`http://` proxies only).
+Redirects are refused.
 
 How the package is built: [ARCHITECTURE.md](ARCHITECTURE.md). MIT.
