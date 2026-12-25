@@ -423,18 +423,21 @@ impl Model for Cfg {
                 B_LIVE
             ),
         ];
-        p.push(Property::<Self>::sometimes(
-            "W7 the write lands after busy answers",
-            |c, s| s.busy_seen && matches!(s.ended, Some(Ended::Done { .. })) && c.busy > 0,
-        ));
-        p.push(Property::<Self>::sometimes(
-            "W8 the write lands after a cut",
-            |c, s| s.cut_seen && matches!(s.ended, Some(Ended::Done { .. })) && c.cuts > 0,
-        ));
-        p.push(Property::<Self>::sometimes(
-            "W9 the write lands in short writes",
-            |_, s| s.short_seen && matches!(s.ended, Some(Ended::Done { .. })),
-        ));
+        // An old endpoint takes no write: nothing lands there.
+        if !self.old {
+            p.push(Property::<Self>::sometimes(
+                "W7 the write lands after busy answers",
+                |c, s| s.busy_seen && matches!(s.ended, Some(Ended::Done { .. })) && c.busy > 0,
+            ));
+            p.push(Property::<Self>::sometimes(
+                "W8 the write lands after a cut",
+                |c, s| s.cut_seen && matches!(s.ended, Some(Ended::Done { .. })) && c.cuts > 0,
+            ));
+            p.push(Property::<Self>::sometimes(
+                "W9 the write lands in short writes",
+                |_, s| s.short_seen && matches!(s.ended, Some(Ended::Done { .. })),
+            ));
+        }
         if self.refuses {
             p.push(Property::<Self>::sometimes(
                 "W10 a removed job is JobGone",

@@ -475,7 +475,7 @@ export class Job {
           0,
           o?.signal,
         ),
-      position: () => this.#position(),
+      position: () => this.#stdinPosition(),
       writeAt: (at2, d, o) => this.#writeAt(at2, d, o?.eof === true, o?.signal),
     };
   }
@@ -875,7 +875,7 @@ export class Job {
     });
   }
 
-  async #position(): Promise<number> {
+  async #stdinPosition(): Promise<number> {
     if (this.#written !== undefined) return this.#written;
     try {
       const w = await this.calls.writeStdin(
