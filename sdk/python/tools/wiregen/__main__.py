@@ -16,7 +16,7 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: wiregen SPEC.json")
     spec = Path(sys.argv[1])
-    module, untagged = generate(load(spec.read_bytes()), spec.name)
+    module, _, untagged = generate(load(spec.read_bytes()), spec.name)
     for union in untagged:
         print(
             f"wiregen: nothing tells the members of {union} apart: read it by hand", file=sys.stderr

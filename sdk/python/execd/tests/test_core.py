@@ -7,6 +7,7 @@ import asyncio
 import base64
 import builtins
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -14,6 +15,8 @@ import pickle
 import re
 import signal
 import socket
+import sys
+import threading
 import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Generator, Iterator
@@ -42,6 +45,7 @@ from beyond_execd import (
 )
 from beyond_execd._async import exec as async_exec
 from beyond_execd._async import transport as async_transport
+from beyond_execd._compat import for_sync
 from beyond_execd._sync import exec as sync_exec
 from beyond_execd._sync import transport as sync_transport
 
@@ -233,6 +237,90 @@ def test_leaving_the_block_closes_an_async_stream_still_referenced() -> None:
 
     with fake(silent_stream) as server:
         assert asyncio.run(run(server.url, lambda: server.conns[0].closed.wait(2)))
+
+
+@contextlib.contextmanager
+def interrupted_in_the_library(lock: str) -> Generator[None]:
+    """``Ctrl-C`` where it does the most harm: the next time the HTTP library takes a lock of this
+    kind, after the take and before the block that would release it."""
+
+    def profile(at: FrameType, event: str, arg: object) -> None:
+        code = at.f_code
+        if (
+            event == "return"
+            and code.co_name == "__enter__"
+            and code.co_filename.endswith("_synchronization.py")
+            and type(at.f_locals["self"]).__name__ == lock
+        ):
+            raise Interrupt
+
+    sys.setprofile(profile)
+    try:
+        yield
+    finally:
+        sys.setprofile(None)
+
+
+@contextlib.contextmanager
+def bounded(seconds: float) -> Generator[None]:
+    """A block that would hang fails instead."""
+
+    def hung(signum: int, at: FrameType | None) -> None:
+        pytest.fail(f"still blocked after {seconds} s")
+
+    before = signal.signal(signal.SIGALRM, hung)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+# A connection's lock is handed out again to the same thread; the pool's can be taken again by the
+# thread that holds it, so it is another thread that would hang on it.
+@pytest.mark.parametrize("lock", ["Lock", "ThreadLock"], ids=["a connection's", "the pool's"])
+def test_an_interrupt_that_leaves_a_lock_taken_blocks_no_later_call(lock: str) -> None:
+    with fake(ok_exec) as server:
+        sb = client(server.url)
+        sb.exec(["a"])
+        interrupted = False
+        try:
+            with interrupted_in_the_library(lock):
+                sb.exec(["b"])
+        except Interrupt:
+            interrupted = True
+        assert interrupted
+        elsewhere = threading.Thread(target=lambda: sb.exec(["c"]), daemon=True)
+        elsewhere.start()
+        elsewhere.join(5)
+        assert not elsewhere.is_alive()
+        with bounded(5):
+            sb.exec(["d"])
+            sb.close()
+        # The dropped client's connection is not kept for ever.
+        gc.collect()
+        assert server.conns[0].closed.wait(5)
+
+
+def test_an_interrupt_the_cleanup_turned_into_an_error_is_still_one() -> None:
+    lease = for_sync.Lease(object(), None)
+    with pytest.raises(Interrupt), lease.call():
+        try:
+            raise Interrupt
+        except Interrupt:
+            raise RuntimeError("from the cleanup") from None
+    assert lease.interrupted()
+
+
+def test_an_error_while_the_caller_handles_an_interrupt_stays_an_error() -> None:
+    lease = for_sync.Lease(object(), None)
+    try:
+        raise Interrupt
+    except Interrupt:
+        with pytest.raises(RuntimeError), lease.call():
+            raise RuntimeError("ordinary") from None
+    assert not lease.interrupted()
 
 
 # ---- 5: an answer that never begins ------------------------------------------------------------
@@ -831,3 +919,9 @@ def test_nothing_listens() -> None:
         port = int(s.getsockname()[1])
     with pytest.raises(ConnectError):
         Sandbox.connect(f"http://127.0.0.1:{port}/")
+
+
+@pytest.mark.parametrize("segment", ["", ".", ".."])
+def test_an_id_that_would_name_another_operation_is_refused(segment: str) -> None:
+    with pytest.raises(InvalidRequestError):
+        _api.get_job(segment)

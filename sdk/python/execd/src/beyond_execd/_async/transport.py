@@ -14,7 +14,6 @@ import logging
 import os
 import sys
 import time
-import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -33,6 +32,7 @@ import msgspec
 from .. import _api
 from .._compat import for_async as compat
 from .._endpoint import Endpoint, Secret, checked_headers, sendable
+from .._weakly import Weakly
 from ..errors import (
     AuthError,
     ConnectError,
@@ -156,6 +156,7 @@ class AsyncStream(Generic[F]):
         response: httpx2.Response,
         frame: Callable[[bytes], F],
         deadline: float | None,
+        lease: compat.Lease[httpx2.AsyncClient],
     ) -> None:
         body = response.stream
         if not isinstance(body, httpx2.AsyncByteStream):
@@ -169,7 +170,8 @@ class AsyncStream(Generic[F]):
         self._response = response
         self._frame = frame
         self._sock = sock
-        self._reader = compat.Reader(aiter(body), sock, deadline)
+        self._lease = lease
+        self._reader = compat.Reader(aiter(body), sock, deadline, lease)
         self._over = False
         self._pieces: list[bytes] = []
         self._lines: list[bytes] = []
@@ -275,9 +277,15 @@ class AsyncStream(Generic[F]):
         """Let go. Unread, the connection is closed, which ends what the sandbox was doing for it."""
         if self._over:
             return
-        self._over = True
+        # First: an interrupt after this leaves no deadline's thread holding the socket.
         self._reader.close()
-        await self._response.aclose()
+        self._over = True
+        self._transport.let_go(self)
+        if self._reader.unsafe():
+            self._reader.sever()
+            return
+        with self._lease.call():
+            await self._response.aclose()
 
     def forked(self) -> None:
         self._over = True
@@ -316,10 +324,10 @@ class AsyncTransport:
         self._token = held
         self._proven = False
         self._closed = False
-        self._open: weakref.WeakSet[_Forgets] = weakref.WeakSet()
+        self._open: Weakly[_Forgets] = Weakly()
         if self._endpoint.query:
             _HIDE.queries.add(self._endpoint.query.encode())
-        self._client = self._new_client()
+        self._clients = compat.Clients(self._new_client)
         _transports.add(self)
 
     @property
@@ -346,17 +354,23 @@ class AsyncTransport:
             headers={"accept-encoding": "identity"},
         )
 
+    def let_go(self, stream: _Forgets) -> None:
+        """``stream`` is closed: a fork has nothing of it to deal with."""
+        self._open.discard(stream)
+
     async def aclose(self) -> None:
+        """Close the connections. One that an interrupted call may have left locked is dropped, not
+        closed, so this never blocks."""
         self._closed = True
-        await self._client.aclose()
+        for client in self._clients.take():
+            await client.aclose()
 
     def forked(self) -> None:
         """In a forked child: a client of its own. The parent's connections are not touched."""
-        for stream in list(self._open):
+        for stream in self._open.alive():
             stream.forked()
-        self._open = weakref.WeakSet()
-        if not self._closed:
-            self._client = self._new_client()
+        self._open = Weakly()
+        self._clients.forget()
 
     # ---- the token -----------------------------------------------------------------------------
 
@@ -378,8 +392,14 @@ class AsyncTransport:
 
     # ---- one exchange --------------------------------------------------------------------------
 
+    def _lease(self) -> compat.Lease[httpx2.AsyncClient]:
+        if self._closed:
+            raise InvalidRequestError("this sandbox client is closed")
+        return self._clients.lease()
+
     def _request(
         self,
+        client: httpx2.AsyncClient,
         op: _api.Request,
         content: AsyncIterable[bytes] | None,
         timeouts: dict[str, float | None],
@@ -389,7 +409,7 @@ class AsyncTransport:
             headers.append(("content-type", op.upload))
         elif op.body is not None:
             headers.append(("content-type", "application/json"))
-        return self._client.build_request(
+        return client.build_request(
             op.method,
             self._endpoint.url(op.target),
             headers=headers,
@@ -399,6 +419,7 @@ class AsyncTransport:
 
     async def _exchange(
         self,
+        lease: compat.Lease[httpx2.AsyncClient],
         op: _api.Request,
         content: AsyncIterable[bytes] | None,
         silence: float,
@@ -417,17 +438,16 @@ class AsyncTransport:
             "write": _WRITE_LIMIT,
             "pool": limit,
         }
-        if self._closed:
-            raise InvalidRequestError("this sandbox client is closed")
         try:
-            response = await compat.before(
-                deadline,
-                self._client.send(
-                    self._request(op, content, timeouts),
-                    auth=_Bearer(self._token, self._headers),
-                    stream=True,
-                ),
-            )
+            with lease.call():
+                response = await compat.before(
+                    deadline,
+                    lease.client.send(
+                        self._request(lease.client, op, content, timeouts),
+                        auth=_Bearer(self._token, self._headers),
+                        stream=True,
+                    ),
+                )
         except (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError) as e:
             raise ConnectError(f"{self.label}: no connection: {e}") from _bare(e)
         except (httpx2.TimeoutException, TimeoutError) as e:
@@ -442,6 +462,7 @@ class AsyncTransport:
 
     async def _answered(
         self,
+        lease: compat.Lease[httpx2.AsyncClient],
         op: _api.Request,
         content: AsyncIterable[bytes] | None,
         silence: float,
@@ -452,11 +473,11 @@ class AsyncTransport:
         # A streamed body cannot be sent twice, so its token is asked for before.
         if once or self._token is None:
             await self._renew()
-        response = await self._exchange(op, content, silence, deadline)
+        response = await self._exchange(lease, op, content, silence, deadline)
         if response.status_code == 401 and self._source is not None and not once:
             await response.aclose()
             await self._renew()
-            response = await self._exchange(op, content, silence, deadline)
+            response = await self._exchange(lease, op, content, silence, deadline)
         return response
 
     async def try_open(
@@ -471,12 +492,25 @@ class AsyncTransport:
         no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
         long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
         The caller closes the stream."""
-        response = await self._answered(op, content, silence, deadline)
+        lease = self._lease()
+        # Marked until the stream is made: interrupted before then, nothing would close it.
+        with lease.call():
+            return await self._opened(lease, op, content, silence, deadline)
+
+    async def _opened(
+        self,
+        lease: compat.Lease[httpx2.AsyncClient],
+        op: _api.Operation[A, F],
+        content: AsyncIterable[bytes] | None,
+        silence: float,
+        deadline: float | None,
+    ) -> AsyncStream[F] | Refusal:
+        response = await self._answered(lease, op, content, silence, deadline)
         try:
             encoding = response.headers.get("content-encoding", "identity")
             if encoding.lower() != "identity":
                 raise ProtocolError(f"{self.label}: a compressed answer, which was not asked for")
-            stream = AsyncStream(self, response, op.frame, deadline)
+            stream = AsyncStream(self, response, op.frame, deadline, lease)
         except BaseException:
             await response.aclose()
             raise
@@ -506,7 +540,19 @@ class AsyncTransport:
         deadline: float | None = None,
     ) -> AsyncStream[F]:
         """``try_open``, with a refusal raised. The caller closes the stream."""
-        got = await self.try_open(op, content=content, silence=silence, deadline=deadline)
+        lease = self._lease()
+        with lease.call():
+            return await self._accepted(lease, op, content, silence, deadline)
+
+    async def _accepted(
+        self,
+        lease: compat.Lease[httpx2.AsyncClient],
+        op: _api.Operation[A, F],
+        content: AsyncIterable[bytes] | None,
+        silence: float,
+        deadline: float | None,
+    ) -> AsyncStream[F]:
+        got = await self._opened(lease, op, content, silence, deadline)
         if isinstance(got, Refusal):
             raise got.error
         return got
@@ -520,11 +566,15 @@ class AsyncTransport:
         deadline: float | None = None,
     ) -> AsyncGenerator[AsyncStream[F]]:
         """``op``'s answer, open for the block and closed after it."""
-        stream = await self.open_stream(op, silence=silence, deadline=deadline)
+        stream: AsyncStream[F] | None = None
         try:
+            lease = self._lease()
+            with lease.call():
+                stream = await self._accepted(lease, op, None, silence, deadline)
             yield stream
         finally:
-            await stream.aclose()
+            if stream is not None:
+                await stream.aclose()
 
     async def send(
         self,
@@ -535,11 +585,13 @@ class AsyncTransport:
         cap: int = MAX_ANSWER,
     ) -> A:
         """One operation and its decoded answer."""
-        stream = await self.open_stream(op, silence=silence, deadline=deadline)
-        try:
-            data = await stream.read_all(cap)
-        finally:
-            await stream.aclose()
+        lease = self._lease()
+        with lease.call():
+            stream = await self._accepted(lease, op, None, silence, deadline)
+            try:
+                data = await stream.read_all(cap)
+            finally:
+                await stream.aclose()
         return await self._decode(op, stream.status, data)
 
     async def upload(
@@ -570,11 +622,13 @@ class AsyncTransport:
                 raise
 
         try:
-            stream = await self.open_stream(op, content=feed(), silence=silence, deadline=deadline)
-            try:
-                data = await stream.read_all(cap)
-            finally:
-                await stream.aclose()
+            lease = self._lease()
+            with lease.call():
+                stream = await self._accepted(lease, op, feed(), silence, deadline)
+                try:
+                    data = await stream.read_all(cap)
+                finally:
+                    await stream.aclose()
         except BaseException as e:
             if failed:
                 raise failed[0] from None
@@ -610,11 +664,11 @@ class AsyncTransport:
         self._proven = True
 
 
-_transports: weakref.WeakSet[AsyncTransport] = weakref.WeakSet()
+_transports: Weakly[AsyncTransport] = Weakly()
 
 
 def _after_fork() -> None:
-    for transport in list(_transports):
+    for transport in _transports.alive():
         transport.forked()
 
 

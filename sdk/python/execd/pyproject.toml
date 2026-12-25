@@ -57,7 +57,7 @@ typeCheckingMode = "strict"
 pythonVersion = "3.11"
 reportUnnecessaryTypeIgnoreComment = true
 include = ["src", "conformance", "../tools/wiregen"]
-extraPaths = ["src", ".", "../tools/wiregen"]
+extraPaths = ["src", ".", "tests", "../tools/wiregen"]
 
 [tool.ruff]
 line-length = 100
