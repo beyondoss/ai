@@ -634,7 +634,7 @@ PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async
 .venv/bin/mypy
 # The modules still to be replaced are not at zero yet: pyright reads what is.
 src=src/beyond_execd
-.venv/bin/pyright $src/_async $src/_sync $src/_compat $src/__init__.py $src/_args.py $src/_endpoint.py $src/errors.py $src/models.py $src/_api.py conformance ../tools/wiregen
+.venv/bin/pyright $src/_async $src/_sync $src/_compat $src/__init__.py $src/_args.py $src/_endpoint.py $src/errors.py $src/models.py $src/_api.py tests/fake.py tests/test_core.py tests/test_core_execd.py conformance ../tools/wiregen
 .venv/bin/python typecheck/run.py
 """
 
@@ -647,7 +647,7 @@ PATH="$PWD/sdk/python/execd/.venv/bin:$PATH" sdk/python/execd/scripts/broken_ker
 """
 
 [tasks."test:py"]
-description = "beyond-execd: the pytest suite. The loopback tests need execd (cargo build -p beyond-execd, or EXECD_BIN) and skip without it. The shared matrix is `mise run test:clients`."
+description = "beyond-execd: the pytest suite. The loopback tests need execd (cargo build -p beyond-execd, or EXECD_BIN) and fail without it. The shared matrix is `mise run test:clients`."
 depends = ["install:py"]
 run = """
 set -e

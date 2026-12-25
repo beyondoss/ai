@@ -48,7 +48,7 @@ def execd_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """A loopback execd with no bearer (`cargo build -p beyond-execd`, or set EXECD_BIN)."""
     binary = execd_binary()
     if binary is None:
-        pytest.skip("no execd binary: cargo build -p beyond-execd, or set EXECD_BIN")
+        pytest.fail("no execd binary: cargo build -p beyond-execd, or set EXECD_BIN")
     port = free_port()
     root = tmp_path_factory.mktemp("execd-root")
     env = {**os.environ, "EXECD_LISTEN": f"127.0.0.1:{port}", "EXECD_ROOT": str(root)}
