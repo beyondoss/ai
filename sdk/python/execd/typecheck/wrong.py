@@ -315,3 +315,28 @@ async def a_misspelt_keyword_is_named_async(sb: AsyncSandbox) -> None:
     job.output(txt=True)  # wrong: txt
     await job.collect(chek=True)  # wrong: chek
     await job.wait_for_output("up", timout=1)  # wrong: timout
+
+
+def what_cannot_change(sb: Sandbox) -> None:
+    job = sb.jobs.start(["ls"])
+    job.id = "b"  # wrong
+    job.mark = "b"  # wrong
+    job.pid = 1  # wrong
+    job.scope = "s"  # wrong
+    sb.files = sb.files  # wrong
+    sb.jobs = sb.jobs  # wrong
+
+
+def a_misspelt_word_is_refused(sb: Sandbox) -> None:
+    listed = sb.files.list("/")
+    if listed.truncated_by == "limt":  # wrong
+        pass
+    if listed.entries[0].kind == "dir":  # wrong
+        pass
+    if sb.jobs.get("a").info().state == "runing":  # wrong
+        pass
+    try:
+        sb.exec(["ls"])
+    except PermissionDeniedError as e:
+        if e.code == "not_fuond":  # wrong
+            pass
