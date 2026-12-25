@@ -449,13 +449,13 @@ def test_an_entry_of_an_unknown_type_is_given_and_the_read_goes_on(
     got = list(sb.logs(follow=follow))
     assert [e.type for e in got] == ["line", "unknown", "line"]
     assert got[1].type == "unknown"
-    assert got[1].kind == "paused" and got[1].raw == newer
+    assert got[1].api_type == "paused" and got[1].raw == newer
 
 
 @pytest.mark.parametrize("follow", [False, True])
 @pytest.mark.parametrize(
     "bad",
-    [{"line": None}, {"run": "1"}, {"offset": True}, {"level": 3}, {"stream": "log"}, {"type": 7}],
+    [{"line": None}, {"run": "1"}, {"offset": True}, {"level": 3}, {"stream": 5}, {"type": 7}],
     ids=lambda bad: next(iter(bad)),
 )
 def test_a_value_of_the_wrong_type_is_a_protocol_error(
@@ -676,6 +676,14 @@ def test_a_sandbox_without_the_routes_is_not_offered() -> None:
 )
 def test_an_entry_has_every_member_the_spec_names(public: type, wire: type) -> None:
     """A member added to openapi.json fails here until the public value has it."""
-    assert {f.name for f in dataclasses.fields(public)} - {"type"} == {
+    assert {f.name for f in dataclasses.fields(public)} - {"type", "api_stream"} == {
         f.name for f in msgspec.structs.fields(wire)
     }
+
+
+@pytest.mark.parametrize("follow", [False, True])
+def test_a_new_stream_word_is_unknown_and_kept(serve: Serve, follow: bool) -> None:
+    sb, _ = serve([{**line(0), "stream": "stdlog"}], Conn(over=True))
+    (got,) = list(sb.logs(follow=follow))
+    assert isinstance(got, LogLine)
+    assert (got.stream, got.api_stream) == ("unknown", "stdlog")

@@ -1,5 +1,8 @@
-"""Objects held weakly, with no callback: a ``KeyboardInterrupt`` that lands in a weakref callback
-is printed and lost, which a ``WeakSet`` would do to ``Ctrl-C``."""
+"""Objects held weakly, with no callback.
+
+A ``KeyboardInterrupt`` that lands in a weakref callback is printed and lost, which a ``WeakSet``
+would do to ``Ctrl-C``.
+"""
 
 from __future__ import annotations
 

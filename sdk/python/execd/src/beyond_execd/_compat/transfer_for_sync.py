@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterable
 from typing import Protocol, TypeAlias, TypeVar, TypeVarTuple, runtime_checkable
 
-__all__ = ["Readable", "Source", "Stream", "blocks", "off_loop"]
+__all__ = ["Readable", "Stream", "WriteData", "blocks", "is_stream", "off_loop"]
 
 R = TypeVar("R")
 Ts = TypeVarTuple("Ts")
@@ -23,8 +23,13 @@ class Readable(Protocol):
 
 #: A body that is sent as it is read.
 Stream: TypeAlias = Readable | Iterable[bytes]
-#: What ``files.write`` takes.
-Source: TypeAlias = str | bytes | bytearray | memoryview | Stream
+WriteData: TypeAlias = str | bytes | bytearray | memoryview | Stream
+"""What ``files.write`` takes."""
+
+
+def is_stream(value: object) -> bool:
+    """Whether ``value`` can be read as a streamed body."""
+    return isinstance(value, (Readable, Iterable))
 
 
 def off_loop(fn: Callable[[*Ts], R], *args: *Ts) -> R:

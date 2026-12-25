@@ -98,10 +98,10 @@ class _Sync:
         self.sb.files.mkdir(path)
 
     async def upload(self, sources: str | list[str], path: str) -> Transfer:
-        return self.sb.upload(sources, path)
+        return self.sb.upload(sources, to=path)
 
     async def download(self, path: str, local: str) -> Transfer:
-        return self.sb.download(path, local)
+        return self.sb.download(path, to=local)
 
 
 class _Async:
@@ -127,10 +127,10 @@ class _Async:
         await self.sb.files.mkdir(path)
 
     async def upload(self, sources: str | list[str], path: str) -> Transfer:
-        return await self.sb.upload(sources, path)
+        return await self.sb.upload(sources, to=path)
 
     async def download(self, path: str, local: str) -> Transfer:
-        return await self.sb.download(path, local)
+        return await self.sb.download(path, to=local)
 
 
 def _now(running: Coroutine[object, object, T]) -> T:

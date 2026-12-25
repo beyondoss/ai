@@ -152,8 +152,11 @@ def _bare(error: BaseException) -> BaseException:
 
 
 def _sever(sock: object) -> None:
-    """In a forked child: the socket's descriptor now names nothing, and the parent keeps the
-    connection. A close would be the child's alone, but a later one must not hit a reused number."""
+    """In a forked child, make the socket's descriptor name nothing.
+
+    The parent keeps the connection. A close would be the child's alone, but a later one must not
+    hit a reused number.
+    """
     if isinstance(sock, _Filed) and (fd := sock.fileno()) >= 0:
         null = os.open(os.devnull, os.O_RDWR)
         os.dup2(null, fd, inheritable=False)
@@ -233,8 +236,14 @@ class Stream(Generic[F]):
             raise
 
     def read_all(self, cap: int) -> bytes:
-        """The whole body. Over ``cap`` bytes is ``TooLargeError``. Spaces before the first byte
-        (a long command's keep-alive) are dropped and not counted."""
+        """The whole body.
+
+        Over ``cap`` bytes is ``TooLargeError``. Spaces before the first byte (a long command's
+        keep-alive) are dropped and not counted.
+
+        Returns:
+            The body's bytes.
+        """
         declared = self.header("content-length")
         parts: list[bytes] = []
         size = 0
@@ -331,8 +340,11 @@ class Stream(Generic[F]):
 
 
 class Transport:
-    """HTTP to one sandbox's execd. Connections are kept and reused; a request that could have run is
-    never sent again, but for the one retry of a ``401`` with a fresh token."""
+    """HTTP to one sandbox's execd.
+
+    Connections are kept and reused; a request that could have run is never sent again, but for the
+    one retry of a ``401`` with a fresh token.
+    """
 
     def __init__(
         self,
@@ -399,8 +411,11 @@ class Transport:
         self._open.discard(stream)
 
     def close(self) -> None:
-        """Close the connections. One that an interrupted call may have left locked is dropped, not
-        closed, so this never blocks."""
+        """Close the connections.
+
+        One that an interrupted call may have left locked is dropped, not closed, so this never
+        blocks.
+        """
         self._closed = True
         self._clients.close()
 
@@ -533,13 +548,18 @@ class Transport:
         silence: float = SILENCE,
         deadline: float | None = None,
     ) -> Stream[F] | Refusal:
-        """``op``'s answer, open. A status that is not a success is a ``Refusal``, not an exception;
-        no answer at all raises. ``content`` is the streamed body of an upload. ``silence`` is how
-        long the body may say nothing; ``deadline`` (``time.monotonic()``) ends everything.
-        The caller closes the stream.
+        """``op``'s answer, open.
+
+        A status that is not a success is a ``Refusal``, not an exception; no answer at all raises.
+        ``content`` is the streamed body of an upload. ``silence`` is how long the body may say
+        nothing; ``deadline`` (``time.monotonic()``) ends everything. The caller closes the stream.
 
         One limit is not exact: blocking code, while the head arrives, has ``httpx2``'s limit for
-        each read, so a server that sends its head a little at a time outlasts ``deadline``."""
+        each read, so a server that sends its head a little at a time outlasts ``deadline``.
+
+        Returns:
+            The open answer, or the refusal.
+        """
         lease = self._lease()
         # Marked until the stream is made: interrupted before then, nothing would close it.
         with lease.call():
@@ -650,8 +670,14 @@ class Transport:
         deadline: float | None = None,
         cap: int = MAX_ANSWER,
     ) -> A:
-        """``send`` with a streamed body. What ``body`` itself raises passes through as it is. A
-        transport failure says ``nothing_written`` when the body never left whole."""
+        """``send`` with a streamed body.
+
+        What ``body`` itself raises passes through as it is. A transport failure says
+        ``nothing_written`` when the body never left whole.
+
+        Returns:
+            The decoded answer.
+        """
         failed: list[BaseException] = []
         whole = False
 
@@ -698,8 +724,11 @@ class Transport:
             ) from e
 
     def prove(self, deadline: float | None = None) -> None:
-        """One request that only an execd with ``/v1`` answers, with this token. An older one takes a
-        ``POST`` to any path as a command of its own and ignores what it does not know."""
+        """One request that only an execd with ``/v1`` answers, with this token.
+
+        An older one takes a ``POST`` to any path as a command of its own and ignores what it does
+        not know.
+        """
         if self._proven:
             return
         try:

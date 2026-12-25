@@ -1,5 +1,6 @@
-"""The local side of a copy: a tree read into an archive as it is sent, and an archive extracted as
-it arrives. Blocking: the async client runs it in a thread.
+"""The local side of a copy: a tree read into an archive, and one extracted.
+
+Each as it is sent or arrives. Blocking: the async client runs it in a thread.
 
 The archive of a download is not trusted: nothing is written through a link, or outside the
 directory the caller chose.
@@ -20,8 +21,8 @@ from . import _tar
 from .errors import InvalidRequestError, ProtocolError, RemoteIOError
 from .models import SkippedLink, Transfer
 
-#: A path on this machine.
 LocalPath = str | os.PathLike[str]
+"""A path on this machine."""
 
 _BLOCK: Final = 256 * 1024
 #: The skipped links a download lists, and the ones it remembers so that a hard link to one is
@@ -164,8 +165,10 @@ def _in_the_way(path: bytes) -> IsADirectoryError:
 
 
 class Download:
-    """Extracts the archive it is fed under ``root``, which it creates. ``close`` it in every
-    case; ``finish`` when the archive is over."""
+    """Extracts the archive it is fed under ``root``, which it creates.
+
+    ``close`` it in every case; ``finish`` when the archive is over.
+    """
 
     def __init__(self, root: LocalPath) -> None:
         os.makedirs(root, exist_ok=True)
@@ -242,6 +245,9 @@ class Download:
         A ``..`` is followed only out of a directory that is there as itself: such a directory is
         never replaced, while any other name may be, or become, a link whose own target is what
         ``..`` would then leave. Every link written passes this, so going through one stays inside.
+
+        Returns:
+            ``True`` when it does.
         """
         if target.startswith(b"/"):
             return True
@@ -271,7 +277,9 @@ class Download:
             self._skipped.add(path)
         if len(self._skipped_links) < _SKIPPED_LISTED:
             self._skipped_links.append(
-                SkippedLink(os.fsdecode(path[:_PATH_MAX]), os.fsdecode(target[:_PATH_MAX]))
+                SkippedLink(
+                    path=os.fsdecode(path[:_PATH_MAX]), target=os.fsdecode(target[:_PATH_MAX])
+                )
             )
         self._skipped_count += 1
 

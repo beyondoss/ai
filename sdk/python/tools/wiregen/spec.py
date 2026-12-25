@@ -1,5 +1,8 @@
-"""The parts of an OpenAPI 3.0 file that decide the output. Everything else is ignored, except the schema keywords
-that change a shape and are not supported: those stop the generator."""
+"""The parts of an OpenAPI 3.0 file that decide the output.
+
+Everything else is ignored, except the schema keywords that change a shape and are not supported:
+those stop the generator.
+"""
 
 from __future__ import annotations
 

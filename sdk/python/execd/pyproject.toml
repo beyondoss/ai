@@ -89,8 +89,17 @@ target-version = "py311"
 extend-exclude = ["README.md"]
 
 [tool.ruff.lint]
+# DOC is a preview family: its codes are named one by one, and no other preview rule comes with it.
+preview = true
+explicit-preview-rules = true
+# Rule 9 of the Python standard, on the checks already here. Left off, though beyond-sdk has them:
+# ASYNC (`timeout=` is this package's public name for a limit), PTH (names are bytes, which `pathlib`
+# does not take), TRY, BLE and S (broad catches and subprocesses here are each deliberate and
+# commented), PLR09 (size is for review), EM (a message at its `raise` reads better than one bound to
+# a name first).
 select = [
   "E", "F", "W", "I", "B", "UP", "A", "C4", "SIM", "RUF",
+  "D", "D417", "DOC102", "DOC201", "DOC202", "DOC402", "DOC403",
   "N", "FBT", "RET", "ARG", "PGH", "DTZ", "SLOT", "PERF", "FURB",
 ]
 ignore = [
@@ -101,31 +110,42 @@ ignore = [
   "UP035",
   # `_kernel as K` and `requests as R`: the short names the modules are read by.
   "N812",
+  # A class's docstring says what its `__init__` takes.
+  "D107",
+  # A dunder method does what the language says it does.
+  "D105",
+  # D401 is off with the google convention: the guide takes a summary that says what a call does or
+  # what comes back.
+  # DOC501 and DOC502 are not selected: `Raises:` lists what a caller handles, which includes errors
+  # raised further down and leaves out misuse.
 ]
-# Off until the docstrings are written: D, D417, DOC (the standard's rule 9).
-# EM is not selected: a message at its `raise` reads better than one bound to a name first.
+
+[tool.ruff.lint.pydoclint]
+# A summary that is the whole docstring says what comes back.
+ignore-one-line-docstrings = true
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.flake8-builtins]
+# `id` is the job's id in the public surface, as `handle.id`.
+ignorelist = ["id"]
 
 [tool.ruff.lint.per-file-ignores]
-# `id` is the job's id in the public surface, as `handle.id`.
-"src/beyond_execd/_async/jobs.py" = ["A002"]
-"src/beyond_execd/_sync/jobs.py" = ["A002"]
-# Generated: a reader of an empty answer takes the body and ignores it.
-"src/beyond_execd/_api.py" = ["ARG001"]
+# Generated from the spec: its names and its prose.
+"src/beyond_execd/_api.py" = ["ARG001", "D", "DOC", "E501"]
 # The two twins keep one signature, so one may not use an argument.
 "src/beyond_execd/_compat/*.py" = ["ARG001", "ARG002"]
-# To fix: positional booleans in private helpers, and `_JobConflict`'s name.
-"src/beyond_execd/_kernel.py" = ["FBT001", "FBT002", "PERF401"]
-"src/beyond_execd/_async/exec.py" = ["FBT001", "FBT003"]
-"src/beyond_execd/_sync/exec.py" = ["FBT001", "FBT003"]
-"src/beyond_execd/_async/follow.py" = ["FBT003"]
-"src/beyond_execd/_sync/follow.py" = ["FBT003"]
-"src/beyond_execd/errors.py" = ["N818"]
+# The sync twin keeps the async shape, where a generator cannot `yield from`.
+"src/beyond_execd/_sync/*" = ["UP028"]
 # Programs that are wrong on purpose.
-"typecheck/wrong.py" = ["FBT001"]
-# A test's handlers have the signature the harness calls, and its cases are positional.
-"tests/*.py" = ["ARG001", "FBT001", "FBT003", "PERF402"]
-# `format` is the name the overridden method has; `check(cond, what)` reads as `assert`.
-"scripts/smoke_wheel.py" = ["A002", "FBT001"]
-# The generator's flags are read beside their names, inside one module.
-# `re.S` in the generator is left as it is written.
-"../tools/**/*.py" = ["FBT001", "FBT003", "FURB167", "PERF401"]
+"typecheck/wrong.py" = ["FBT001", "D"]
+# A test's handlers have the signature the harness calls, its cases are positional, it asserts, and
+# its names say what it does.
+"tests/*.py" = ["ARG001", "FBT001", "FBT003", "PERF402", "D", "DOC"]
+# Tools and harnesses are not public: the module docstring is the usage.
+"conformance/*.py" = ["D", "DOC"]
+"scripts/*.py" = ["D101", "D102", "D103", "DOC201", "A002", "FBT001"]
+"typecheck/*.py" = ["D101", "D102", "D103", "DOC201"]
+"hatch_build.py" = ["D102"]
+"../tools/**/*.py" = ["D101", "D102", "D103", "DOC201", "FBT001", "FBT003", "FURB167", "PERF401"]

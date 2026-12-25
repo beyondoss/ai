@@ -90,8 +90,8 @@ A list that was cut short says `truncated`.
 ### Copy folders up and down
 
 ```python
-sb.upload("project", "/tmp/demo/project")
-copied = sb.download("/tmp/demo/project", "copy")
+sb.upload("project", to="/tmp/demo/project")
+copied = sb.download("/tmp/demo/project", to="copy")
 print(copied.files)
 ```
 
@@ -205,7 +205,8 @@ Nothing that may have run is sent a second time without telling you.
 
 ## Time limits
 
-Times are seconds as a `float`, or a `timedelta`. `None` is no limit.
+Times are seconds as a `float`, or a `timedelta`. Leave a time or a size out (`None`) for its
+default; `math.inf` is no limit.
 
 - `exec(timeout=...)` kills the command in the sandbox. The result says `timed_out`.
 - `wait(timeout=...)` stops waiting. It does not stop the job.

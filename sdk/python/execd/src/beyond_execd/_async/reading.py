@@ -11,13 +11,21 @@ T = TypeVar("T")
 
 
 class AsyncReading(Generic[T]):
-    """What arrives, iterated once. Leave the ``async with`` block, call ``aclose``, or drop it, to
-    let the connection go.
+    """What arrives, iterated once.
+
+    Leave the ``async with`` block, call ``aclose``, or drop it, to let the connection go.
 
     A read that is broken off closes it too. The next one then raises: it is never taken for the
-    end."""
+    end.
+
+    """
 
     def __init__(self, items: AsyncGenerator[T]) -> None:
+        """Wrap what arrives. The client makes these.
+
+        Args:
+            items: Where it comes from.
+        """
         self._items = items
         self._inside = False
 
@@ -41,6 +49,7 @@ class AsyncReading(Generic[T]):
         return item
 
     async def aclose(self) -> None:
+        """Let the connection go."""
         await self._items.aclose()
 
     async def __aenter__(self) -> Self:

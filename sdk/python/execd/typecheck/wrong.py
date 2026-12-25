@@ -1,5 +1,5 @@
 """Programs that must not type-check. A line marked ``# wrong`` has to be an error for pyright and for
-mypy, and every other line has to be clean: ``run.py`` checks both. Nothing here is ever run."""
+mypy (``# wrong: name``: one that says the name), and every other line has to be clean: ``run.py`` checks both. Nothing here is ever run."""
 
 import io
 import re
@@ -13,6 +13,7 @@ from beyond_execd import (
     Frame,
     LogCalculation,
     LogLine,
+    Notify,
     PermissionDeniedError,
     PtySize,
     Sandbox,
@@ -20,6 +21,7 @@ from beyond_execd import (
 )
 
 URL = "http://sandbox.invalid/"
+HOUR = timedelta(hours=1)
 
 
 def right(sb: Sandbox) -> None:
@@ -108,9 +110,9 @@ def right_files(sb: Sandbox) -> None:
     sb.files.list("a", depth=2).entries[0].path.upper()
     sb.files.search("x", path="a").matches[0].line.bit_length()
     sb.files.delete("a", recursive=True)
-    sb.upload("dir", "/w").files.bit_length()
-    sb.upload([Path("a"), Path("b")], "/w")
-    len(sb.download("/w", Path("out")).skipped_links)
+    sb.upload("dir", to="/w").files.bit_length()
+    sb.upload([Path("a"), Path("b")], to="/w")
+    len(sb.download("/w", to=Path("out")).skipped_links)
 
 
 async def right_files_async(sb: AsyncSandbox) -> None:
@@ -121,7 +123,7 @@ async def right_files_async(sb: AsyncSandbox) -> None:
     async with sb.files.open("a") as chunks:
         async for chunk in chunks:
             chunk.decode()
-    (await sb.upload("dir", "/w")).bytes.bit_length()
+    (await sb.upload("dir", to="/w")).bytes.bit_length()
     (await sb.files.read("a")).upper()
 
 
@@ -135,13 +137,13 @@ def files_are_typed(sb: Sandbox) -> None:
     sb.files.search("x", "a")  # wrong
     sb.files.read("a").decode()  # wrong
     sb.files.open("a").read()  # wrong
-    sb.upload(b"dir", "/w")  # wrong
+    sb.upload(b"dir", to="/w")  # wrong
     sb.download("/w")  # wrong
 
 
 async def files_are_awaited(sb: AsyncSandbox) -> None:
     sb.files.read("a").upper()  # wrong
-    _ = sb.upload("a", "/w").files  # wrong
+    _ = sb.upload("a", to="/w").files  # wrong
     with sb.files.open("a"):  # wrong
         pass
 
@@ -261,3 +263,55 @@ async def a_job_is_awaited(sb: AsyncSandbox) -> None:
         pass
     with job:  # wrong
         pass
+
+
+def a_misspelt_keyword_is_named(sb: Sandbox) -> None:
+    job = sb.jobs.start(["ls"], stdin=True)
+    Sandbox.connect(URL, tokne="t")  # wrong: tokne
+    AsyncSandbox.connect(URL, scop="s")  # wrong: scop
+    sb.exec(["ls"], tiemout=5)  # wrong: tiemout
+    sb.shell("ls", chek=True)  # wrong: chek
+    sb.stream(["ls"], cmd="/")  # wrong: cmd
+    sb.upload("a", into="/w")  # wrong: into
+    sb.download("/w", too="out")  # wrong: too
+    sb.logs(folow=True)  # wrong: folow
+    sb.log_fields(sinse=None)  # wrong: sinse
+    sb.count_logs(since=HOUR, breakdown=["a"])  # wrong: breakdown
+    sb.files.stat("a", etga=True)  # wrong: etga
+    sb.files.read("a", max_byte=1)  # wrong: max_byte
+    sb.files.read_bytes("a", ofset=1)  # wrong: ofset
+    sb.files.open("a", lenght=1)  # wrong: lenght
+    sb.files.write("a", "b", create=True)  # wrong: create
+    sb.files.list("a", dept=1)  # wrong: dept
+    sb.files.search("x", path="a", globe="*")  # wrong: globe
+    sb.files.delete("a", recursiv=True)  # wrong: recursiv
+    sb.jobs.start(["ls"], timout=1)  # wrong: timout
+    sb.jobs.start(["ls"], stdin=True, lable="x")  # wrong: lable
+    sb.jobs.start(["ls"], pty=PtySize(1, 1), holt=True)  # wrong: holt
+    job.output(txt=True)  # wrong: txt
+    job.output(text=True, gap="error")  # wrong: gap
+    job.wait(timeuot=1)  # wrong: timeuot
+    job.collect(chek=True)  # wrong: chek
+    job.collect(text=True, maxbytes=1)  # wrong: maxbytes
+    job.wait_for_output("up", timout=1)  # wrong: timout
+    job.kill(grase=1)  # wrong: grase
+    job.keep(numm=1)  # wrong: numm
+    job.stdin.write("x", timout=1)  # wrong: timout
+    job.stdin.write_at(0, b"x", eoff=True)  # wrong: eoff
+    job.stdin.close(timout=1)  # wrong: timout
+    job.stdin.position(timout=1)  # wrong: timout
+    sb.jobs.wipe(grase=1)  # wrong: grase
+    Notify("http://x/", tokne="t")  # wrong: tokne
+    LogCalculation("max", feild="ms")  # wrong: feild
+
+
+async def a_misspelt_keyword_is_named_async(sb: AsyncSandbox) -> None:
+    job = await sb.jobs.start(["ls"], stdin=True)
+    await sb.exec(["ls"], tiemout=5)  # wrong: tiemout
+    await sb.shell("ls", chek=True)  # wrong: chek
+    sb.stream(["ls"], cmd="/")  # wrong: cmd
+    await sb.upload("a", into="/w")  # wrong: into
+    await sb.jobs.start(["ls"], timout=1)  # wrong: timout
+    job.output(txt=True)  # wrong: txt
+    await job.collect(chek=True)  # wrong: chek
+    await job.wait_for_output("up", timout=1)  # wrong: timout

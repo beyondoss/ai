@@ -1,5 +1,6 @@
-"""A job handle: the job's id and mark, and how far this handle has read and written. It holds no
-connection, but for a ``hold=True`` start's.
+"""A job handle: the job's id and mark, and how far this handle has read and written.
+
+It holds no connection, but for a ``hold=True`` start's.
 
 Every call names the incarnation (``mark``), so an id that was reused is ``JobGoneError`` and the new
 job is not touched.
@@ -12,11 +13,11 @@ import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final, Literal, Self, TypeVar, overload
+from typing import Final, Literal, Never, Self, TypeVar, overload
 
 from .. import _api, _text
 from .. import _kernel as K
-from .._args import Duration, seconds
+from .._args import Duration, bounded, count, is_a, limit, seconds, text
 from .._compat import for_async as compat
 from .._match import Matcher
 from ..errors import (
@@ -24,6 +25,7 @@ from ..errors import (
     EndedBeforeOutputError,
     ExecdError,
     InvalidRequestError,
+    InvalidTypeError,
     JobFailedError,
     JobGoneError,
     JobRunningError,
@@ -73,7 +75,12 @@ OUTPUT_TAIL: Final = 4096
 #: How long a passed stdin write may take to learn how much the job took.
 _ASK_LIMIT: Final = 5.0
 
+#: pyright names a misspelt keyword of an overloaded call only when one overload takes any keyword:
+#: the last of each, which no right call reaches. mypy names it without one, and reads ``MYPY`` as true.
+MYPY = False
+
 Gaps = Literal["report", "error"]
+"""What lost output does: ``report`` it as a ``Chunk`` with ``gap``, or raise."""
 #: The signals ``send_signal`` sends: names, never numbers.
 SIGNALS: Final[tuple[SignalName, ...]] = (
     "SIGHUP",
@@ -86,15 +93,15 @@ SIGNALS: Final[tuple[SignalName, ...]] = (
 )
 
 
-def count(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise InvalidRequestError(f"{name} must be a whole number, zero or more")
-    return value
+def refuse(unknown: dict[str, Never]) -> None:
+    """A keyword that an overloaded call does not have."""
+    if unknown:
+        raise InvalidTypeError(f"unexpected keyword argument {next(iter(unknown))!r}")
 
 
 def beat(heartbeat: Duration | None) -> int | None:
     """``heartbeat`` in the whole seconds the request carries."""
-    s = seconds(heartbeat, "heartbeat")
+    s = bounded(heartbeat, "heartbeat")
     if s is None:
         return None
     if not (s.is_integer() and 1 <= s <= 240):
@@ -103,6 +110,8 @@ def beat(heartbeat: Duration | None) -> int | None:
 
 
 def check_size(size: PtySize) -> PtySize:
+    if not is_a(size, PtySize):
+        raise InvalidTypeError("pty is a PtySize")
     for n in (size.cols, size.rows):
         if not 1 <= count(n, "cols and rows") <= 1024:
             raise InvalidRequestError("cols and rows are whole numbers from 1 to 1024")
@@ -110,7 +119,7 @@ def check_size(size: PtySize) -> PtySize:
 
 
 def grace_ms(grace: Duration | None) -> int:
-    s = seconds(grace, "grace")
+    s = bounded(grace, "grace")
     return K.KILL_GRACE_MS if s is None else round(s * 1000)
 
 
@@ -138,7 +147,7 @@ def info_of(row: _api.Job) -> JobInfo:
     return JobInfo(
         id=row.id,
         state=state,
-        raw_state=row.state if state == "unknown" else None,
+        api_state=row.state,
         mark=row.mark,
         command=row.command,
         args=tuple(row.args),
@@ -160,9 +169,9 @@ def info_of(row: _api.Job) -> JobInfo:
     )
 
 
-def _succeeded(job: str, end: JobEnd, output: bytes = b"") -> None:
+def _succeeded(job: str, end: JobEnd, output: bytes = b"", stderr: bytes = b"") -> None:
     if not (isinstance(end, JobExited) and end.exit_code == 0):
-        raise JobFailedError(job_id=job, end=end, output=output)
+        raise JobFailedError(job_id=job, end=end, output=output, stderr=stderr)
 
 
 async def ask(
@@ -188,22 +197,47 @@ class _Line:
 
 
 class AsyncJobStdin:
-    """The job's stdin. Writes go one at a time, in the order they were called. When ``write`` or
-    ``close`` fails, those already queued behind it fail with ``ConflictError`` and send nothing: no
-    byte follows a hole. The order is this handle's; two handles of one job still collide.
+    """The job's stdin, as ``job.stdin``.
 
-    ``timeout`` covers the wait for the writes before. Past it: ``StdinTimeoutError``, whose
-    ``written`` is how many bytes of this write the job took. One write is at most 128 KiB."""
+    Writes go one at a time, in the order they were called. When ``write`` or ``close`` fails,
+    those already queued behind it fail with ``ConflictError`` and send nothing: no byte follows a
+    hole. The order is this handle's; two handles of one job still collide. One write is at most
+    128 KiB.
+    """
 
-    def __init__(self, job: AsyncJob, *, fresh: bool) -> None:
-        self._job = job
+    def __init__(
+        self, transport: AsyncTransport, scope: str, job: str, mark: str, *, fresh: bool
+    ) -> None:
+        """Make the job's stdin. The job handle does.
+
+        Args:
+            transport: The connection it sends on.
+            scope: The job's scope.
+            job: Its id.
+            mark: What tells it from another job of the same id.
+            fresh: Whether nothing was written to it yet.
+        """
+        self._transport = transport
+        self._scope = scope
+        self._id = job
+        self._mark = mark
         #: The job's stdin position; ``None``: not known, so it is asked before it is used.
         self._written: int | None = 0 if fresh else None
         self._lock = compat.Lock()
         self._line = _Line()
 
     async def write(self, data: bytes | str, *, timeout: Duration | None = None) -> None:
-        """Append ``data`` at the position this handle has reached."""
+        """Append ``data`` at the position this handle has reached.
+
+        Args:
+            data: Bytes, or text sent as UTF-8.
+            timeout: The limit, waiting for the writes before included. Left out, or
+                ``math.inf``: no limit.
+
+        Raises:
+            StdinTimeoutError: The limit passed; ``written`` says what the job took of this write.
+            StdinClosedError: The job takes no more input.
+        """
         try:
             raw = _input(data)
             await self._queued(raw, eof=False, timeout=timeout)
@@ -211,13 +245,35 @@ class AsyncJobStdin:
             data = raw = b""
 
     async def close(self, *, timeout: Duration | None = None) -> None:
-        """Close the job's stdin."""
+        """Close the job's stdin.
+
+        Args:
+            timeout: As for ``write``. Left out, or ``math.inf``: no limit.
+
+        Raises:
+            StdinTimeoutError: The limit passed.
+        """
         await self._queued(b"", eof=True, timeout=timeout)
 
     async def write_at(
         self, at: int, data: bytes | str, *, eof: bool = False, timeout: Duration | None = None
     ) -> StdinWritten:
-        """Write at a position of your own: the bytes the job already has are skipped."""
+        """Write at a position of your own: the bytes the job already has are skipped.
+
+        Args:
+            at: The stdin position of the first byte of ``data``.
+            data: Bytes, or text sent as UTF-8.
+            eof: Close stdin after it. Left out, it stays open.
+            timeout: As for ``write``. Left out, or ``math.inf``: no limit.
+
+        Returns:
+            The job's stdin position, and whether it is closed.
+
+        Raises:
+            StdinGapError: The bytes before ``at`` never came.
+            StdinTimeoutError: The limit passed.
+            StdinClosedError: The job takes no more input.
+        """
         try:
             count(at, "at")
             raw = _input(data)
@@ -231,7 +287,14 @@ class AsyncJobStdin:
             data = raw = b""
 
     async def position(self, *, timeout: Duration | None = None) -> int:
-        """How many bytes of stdin the job has taken."""
+        """Ask how many bytes of stdin the job has taken.
+
+        Args:
+            timeout: As for ``write``. Left out, or ``math.inf``: no limit.
+
+        Returns:
+            The position.
+        """
         limit = K.Limit(seconds(timeout, "timeout"))
         await self._take(limit)
         try:
@@ -242,7 +305,7 @@ class AsyncJobStdin:
     async def _take(self, limit: K.Limit) -> None:
         if not await self._lock.acquire(limit.at):
             raise StdinTimeoutError(
-                f"job {self._job.id} stdin: the time limit passed waiting for the writes before",
+                f"job {self._id} stdin: the time limit passed waiting for the writes before",
                 written=0,
             )
 
@@ -254,7 +317,7 @@ class AsyncJobStdin:
             try:
                 if line.failed is not None:
                     raise ConflictError(
-                        f"job {self._job.id} stdin: not sent, because a write before it failed "
+                        f"job {self._id} stdin: not sent, because a write before it failed "
                         "and these bytes would follow a hole"
                     ) from line.failed
                 await self._send(await self._position(limit), data, eof=eof, limit=limit)
@@ -274,13 +337,12 @@ class AsyncJobStdin:
         return (await self._send(0, b"", eof=False, limit=limit)).written
 
     async def _send(self, at: int, data: bytes, *, eof: bool, limit: K.Limit) -> StdinWritten:
-        job = self._job
         length = len(data)
         try:
             # A cancel or Ctrl-C leaves it unknown: the next write asks, and never guesses.
             self._written = None
             out = await write_stdin(
-                job.transport, job.scope, job.id, job.mark, at, data, eof=eof, limit=limit
+                self._transport, self._scope, self._id, self._mark, at, data, eof=eof, limit=limit
             )
         finally:
             data = b""
@@ -289,36 +351,35 @@ class AsyncJobStdin:
         if out.expired:
             if not out.sent:
                 raise StdinTimeoutError(
-                    f"job {job.id} stdin: the time limit passed before anything was sent",
+                    f"job {self._id} stdin: the time limit passed before anything was sent",
                     written=0,
                 )
             if self._written is None and (length or eof):
                 self._written = await self._learn()
             if self._written is None:
                 raise StdinTimeoutError(
-                    f"job {job.id} stdin: the time limit passed, and how much the job took "
+                    f"job {self._id} stdin: the time limit passed, and how much the job took "
                     "is not known",
                     written=0,
                 )
             took = max(0, min(length, self._written - at))
             raise StdinTimeoutError(
-                f"job {job.id} stdin: the time limit passed; the job took {took} of {length} bytes",
+                f"job {self._id} stdin: the time limit passed; the job took {took} of {length} bytes",
                 written=took,
             )
         if out.error is not None:
             raise out.error
         if out.written is None:
-            raise ProtocolError(f"job {job.id} stdin: the write ended with no position")
+            raise ProtocolError(f"job {self._id} stdin: the write ended with no position")
         return StdinWritten(out.written, out.closed)
 
     async def _learn(self) -> int | None:
-        job = self._job
         try:
             out = await write_stdin(
-                job.transport,
-                job.scope,
-                job.id,
-                job.mark,
+                self._transport,
+                self._scope,
+                self._id,
+                self._mark,
                 0,
                 b"",
                 eof=False,
@@ -337,15 +398,20 @@ def _input(data: bytes | str) -> bytes:
         except UnicodeError:
             # The exception holds the text, which may be a secret.
             raise InvalidRequestError("stdin holds text that is not UTF-8") from None
-    return bytes(data)
+    if not is_a(data, (bytes, bytearray, memoryview)):
+        data = b""
+        raise InvalidTypeError("stdin is bytes or a str")
+    return bytes(memoryview(data))
 
 
 # ---- a held start ------------------------------------------------------------------------------
 
 
 class Holding:
-    """The stream a ``hold=True`` start keeps open, read beside the caller and discarded. The job
-    lives as long as it does, until ``keep``."""
+    """The stream a ``hold=True`` start keeps open, read beside the caller and discarded.
+
+    The job lives as long as it does, until ``keep``.
+    """
 
     def __init__(self, frames: AsyncGenerator[list[Event]]) -> None:
         #: The process that owns the job: a forked child's exit must not kill it.
@@ -392,8 +458,16 @@ class _Text:
 
 
 class AsyncJob:
-    """One job. Leaving ``output`` early, or dropping the handle, never kills it. As a context
-    manager it kills a job that is still held (``hold=True`` and not kept)."""
+    """A handle to one job: a ``PipedJob`` or a ``PtyJob``.
+
+    It holds no connection, but for a ``hold=True`` start's. Leaving ``output`` early, or dropping
+    the handle, never kills the job. As a context manager it kills a job that is still held
+    (``hold=True`` and not kept).
+
+    Attributes:
+        scope: The scope the job is in.
+        stdin: The job's stdin.
+    """
 
     def __init__(
         self,
@@ -408,8 +482,21 @@ class AsyncJob:
         term: Term | None = None,
         holding: Holding | None = None,
     ) -> None:
-        self.transport: AsyncTransport = transport
-        self.scope: str = scope
+        """Make a handle. ``jobs.start`` and ``jobs.get`` do; a caller does not.
+
+        Args:
+            transport: The connection it sends on.
+            scope: The job's scope.
+            job: Its id.
+            mark: What tells it from another job of the same id.
+            pid: Its process id; 0 when not yet known.
+            position: The end of its stdin.
+            fresh_stdin: Whether nothing was written to stdin yet.
+            term: The client's own. The terminal, for a PTY job.
+            holding: The client's own. What keeps a held job alive.
+        """
+        self._transport = transport
+        self.scope: Final = scope
         self._id = job
         self._mark = mark
         self._pid = pid
@@ -418,7 +505,7 @@ class AsyncJob:
         self._end: JobEnd | None = None
         self._text: _Text | None = None
         self._holding = holding
-        self.stdin: AsyncJobStdin = AsyncJobStdin(self, fresh=fresh_stdin)
+        self.stdin: Final = AsyncJobStdin(transport, scope, job, mark, fresh=fresh_stdin)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, scope={self.scope!r})"
@@ -453,7 +540,7 @@ class AsyncJob:
 
     @property
     def position(self) -> int:
-        """The furthest offset this handle has given."""
+        """The furthest byte offset of the output this handle has given."""
         return self._position
 
     @property
@@ -464,8 +551,13 @@ class AsyncJob:
         return k.cursor_of(state, self.scope, self.id)
 
     def _resume(self) -> int:
-        """Where to read on from so that nothing is lost: before any byte held for a character that
-        is not whole."""
+        """Where to read on from so that nothing is lost.
+
+        That is before any byte held for a character that is not whole.
+
+        Returns:
+            The offset to resume at.
+        """
         text = self._text
         if text is None or text.upto != self._position:
             return self._position
@@ -491,7 +583,7 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> AsyncGenerator[list[Event]]:
         return follow(
-            self.transport,
+            self._transport,
             self.scope,
             self.id,
             what,
@@ -535,6 +627,20 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]: ...
 
+    if not MYPY:
+
+        @overload
+        def output(
+            self,
+            *,
+            text: bool = False,
+            offset: int | Literal["seen"] | None = None,
+            gaps: Gaps = "report",
+            heartbeat: Duration | None = None,
+            on_reconnecting: OnReconnecting | None = None,
+            **unknown: Never,
+        ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]: ...
+
     def output(
         self,
         *,
@@ -543,15 +649,45 @@ class AsyncJob:
         gaps: Gaps = "report",
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
+        **unknown: Never,
     ) -> AsyncReading[Chunk[bytes]] | AsyncReading[Chunk[str]]:
-        """The job's output from ``offset`` (default: this handle's position; ``"seen"``: what
-        ``mark_seen`` recorded) to its end. A cut stream is reopened where it stopped. Leaving the
-        loop detaches; the job runs on.
+        """Read the job's output as it comes, to its end.
 
-        ``text=True`` gives ``str``, each stream decoded by itself; offsets stay byte offsets.
-        ``gaps="error"`` raises ``OutputLostError`` instead of giving ``chunk.dropped``."""
+        A cut stream is reopened where it stopped. Leaving the loop detaches; the job runs on.
+
+        Example:
+            ```python
+            async for chunk in job.output(text=True):
+                print(chunk.data, end="")
+            ```
+
+        Args:
+            text: Give ``str``, each stream decoded by itself; offsets stay byte offsets. Left out,
+                ``bytes``.
+            offset: The byte offset to start at; ``"seen"`` for what ``mark_seen`` recorded. Left
+                out, this handle's ``position``.
+            gaps: ``"error"`` raises when output was lost. Left out, ``"report"``: it is
+                ``chunk.dropped``.
+            heartbeat: How often the sandbox says it is there, a whole number of seconds from 1 to
+                240. Left out, every 5 seconds.
+            on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
+            **unknown: None: any other keyword is refused.
+
+        Returns:
+            The chunks, to be iterated once.
+
+        Raises:
+            OutputLostError: Output was lost and ``gaps="error"``.
+            JobGoneError: The job was removed.
+        """
+        refuse(unknown)
         every = beat(heartbeat)
-        if offset is not None and offset != "seen":
+        if gaps not in ("report", "error"):
+            raise InvalidRequestError('gaps is "report" or "error"')
+        if isinstance(offset, str):
+            if offset != "seen":
+                raise InvalidRequestError('offset is a byte offset, or "seen"')
+        elif offset is not None:
             count(offset, "offset")
         if text:
             return AsyncReading(self._decoded(offset, gaps, every, on_reconnecting))
@@ -659,9 +795,28 @@ class AsyncJob:
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
     ) -> JobEnd:
-        """How the job ends. It reads no output and never kills: past ``timeout`` it raises
-        ``WaitTimeoutError`` and the job runs on. ``check`` raises ``JobFailedError`` for any end but
-        exit 0. ``remove`` deletes the job once its end was taken."""
+        """Wait for the job to end. It reads no output and never kills.
+
+        Example:
+            ```python
+            end = await job.wait(timeout=60)
+            ```
+
+        Args:
+            timeout: How long to wait; the job runs on past it. Left out, or ``math.inf``: no limit.
+            check: Raise for any end but exit 0. Left out, the end says.
+            remove: Delete the job once its end was taken. Left out, it stays.
+            heartbeat: As for ``output``. Left out, every 5 seconds.
+            on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
+
+        Returns:
+            How the job ended.
+
+        Raises:
+            WaitTimeoutError: ``timeout`` passed.
+            JobFailedError: ``check`` is set and the job did not exit 0.
+            JobGoneError: The job was removed.
+        """
         end = self._end
         if end is None or remove:
             limit = K.Limit(seconds(timeout, "timeout"))
@@ -688,7 +843,7 @@ class AsyncJob:
         *,
         text: Literal[False] = False,
         check: bool = False,
-        max_bytes: int | None = None,
+        max_bytes: float | None = None,
         timeout: Duration | None = None,
         remove: bool = False,
         offset: int | None = None,
@@ -702,7 +857,7 @@ class AsyncJob:
         *,
         text: Literal[True],
         check: bool = False,
-        max_bytes: int | None = None,
+        max_bytes: float | None = None,
         timeout: Duration | None = None,
         remove: bool = False,
         offset: int | None = None,
@@ -716,7 +871,7 @@ class AsyncJob:
         *,
         text: bool,
         check: bool = False,
-        max_bytes: int | None = None,
+        max_bytes: float | None = None,
         timeout: Duration | None = None,
         remove: bool = False,
         offset: int | None = None,
@@ -724,27 +879,73 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> Collected[bytes] | Collected[str]: ...
 
+    if not MYPY:
+
+        @overload
+        async def collect(
+            self,
+            *,
+            text: bool = False,
+            check: bool = False,
+            max_bytes: float | None = None,
+            timeout: Duration | None = None,
+            remove: bool = False,
+            offset: int | None = None,
+            heartbeat: Duration | None = None,
+            on_reconnecting: OnReconnecting | None = None,
+            **unknown: Never,
+        ) -> Collected[bytes] | Collected[str]: ...
+
     async def collect(
         self,
         *,
         text: bool = False,
         check: bool = False,
-        max_bytes: int | None = None,
+        max_bytes: float | None = None,
         timeout: Duration | None = None,
         remove: bool = False,
         offset: int | None = None,
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
+        **unknown: Never,
     ) -> Collected[bytes] | Collected[str]:
-        """The rest of the output, and the end. More than ``max_bytes`` (default 16 MiB) is
-        ``OutputTooLargeError``, which carries what was read; the job is then not removed."""
-        limit = K.Limit(seconds(timeout, "timeout"))
-        most = MAX_COLLECT if max_bytes is None else count(max_bytes, "max_bytes")
+        """Read the rest of the output and wait for the end.
+
+        Example:
+            ```python
+            done = await job.collect(text=True)
+            print(done.stdout)
+            ```
+
+        Args:
+            text: Give ``str``. Left out, ``bytes``.
+            check: Raise for any end but exit 0. Left out, ``end`` says.
+            max_bytes: The most output to hold; ``math.inf``: no limit. Left out, 16 MiB.
+            timeout: The limit; the job runs on past it. Left out, or ``math.inf``: no limit.
+            remove: Delete the job once everything was taken. Left out, it stays.
+            offset: The byte offset to start at. Left out, this handle's ``position``.
+            heartbeat: As for ``output``. Left out, every 5 seconds.
+            on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
+            **unknown: None: any other keyword is refused.
+
+        Returns:
+            The output and the end.
+
+        Raises:
+            OutputTooLargeError: Over ``max_bytes``. It carries what was read; the job is not
+                removed.
+            WaitTimeoutError: ``timeout`` passed.
+            JobFailedError: ``check`` is set and the job did not exit 0.
+        """
+        refuse(unknown)
+        deadline = K.Limit(seconds(timeout, "timeout"))
+        given = limit(max_bytes, "max_bytes")
+        most = MAX_COLLECT if given is None else given
         start = self._resume() if offset is None else count(offset, "offset")
         what = Attach(self.mark, start, remove=remove, term=self._term)
         got = _Gathered(start)
         end: JobEnd | None = None
-        frames = self._follow(what, limit, beat(heartbeat), on_reconnecting)
+        frames = self._follow(what, deadline, beat(heartbeat), on_reconnecting)
         try:
             async for batch in frames:
                 for event in batch:
@@ -763,7 +964,8 @@ class AsyncJob:
             raise ProtocolError(f"job {self.id}: the stream ended before the job's end")
         self._end = end
         if check:
-            _succeeded(self.id, end, got.bytes_(end).output)
+            read = got.bytes_(end)
+            _succeeded(self.id, end, read.output, read.stderr)
         return got.text(end) if text else got.bytes_(end)
 
     @overload
@@ -786,6 +988,19 @@ class AsyncJob:
         on_reconnecting: OnReconnecting | None = None,
     ) -> re.Match[str]: ...
 
+    if not MYPY:
+
+        @overload
+        async def wait_for_output(
+            self,
+            pattern: str,
+            *,
+            timeout: Duration | None = None,
+            heartbeat: Duration | None = None,
+            on_reconnecting: OnReconnecting | None = None,
+            **unknown: Never,
+        ) -> str: ...
+
     async def wait_for_output(
         self,
         pattern: str | re.Pattern[str],
@@ -793,16 +1008,36 @@ class AsyncJob:
         timeout: Duration | None = None,
         heartbeat: Duration | None = None,
         on_reconnecting: OnReconnecting | None = None,
+        **unknown: Never,
     ) -> str | re.Match[str]:
-        """Return what matched once the job has printed ``pattern`` on stdout or stderr, each
-        searched by itself as UTF-8. It reads from the oldest output still kept, leaves ``position``
-        alone and never kills.
+        r"""Wait until the job has printed ``pattern`` on stdout or stderr.
 
-        A string is found however the output is cut. A compiled pattern is matched against output as
-        it arrives, so ``$`` is the end of what has arrived (end a pattern with ``\\n`` to wait for a
-        line), and a match over 16384 characters may be missed.
+        Each is searched by itself as UTF-8, from the oldest output still kept. It leaves
+        ``position`` alone and never kills. A string is found however the output is cut. A compiled
+        pattern is matched against output as it arrives, so ``$`` is the end of what has arrived
+        (end a pattern with ``\n`` to wait for a line), and a match over 16384 characters may be
+        missed.
 
-        A job that ends first is ``EndedBeforeOutputError``; past ``timeout``, ``WaitTimeoutError``."""
+        Example:
+            ```python
+            await server.wait_for_output("listening", timeout=30)
+            ```
+
+        Args:
+            pattern: A string, or a compiled pattern over ``str``.
+            timeout: How long to wait; the job runs on past it. Left out, or ``math.inf``: no limit.
+            heartbeat: As for ``output``. Left out, every 5 seconds.
+            on_reconnecting: Called on each attempt to reconnect. Left out, nothing is.
+            **unknown: None: any other keyword is refused.
+
+        Returns:
+            The string, or the match of the compiled pattern.
+
+        Raises:
+            EndedBeforeOutputError: The job ended first.
+            WaitTimeoutError: ``timeout`` passed.
+        """
+        refuse(unknown)
         limit = K.Limit(seconds(timeout, "timeout"))
         search = _Search(pattern)
         what = Attach(self.mark, term=self._term)
@@ -831,7 +1066,7 @@ class AsyncJob:
     # ---- the job ----
 
     async def _row(self) -> _api.Job:
-        row = await ask(self.transport, self.id, _api.get_job(self.id, scope=self.scope))
+        row = await ask(self._transport, self.id, _api.get_job(self.id, scope=self.scope))
         if row.mark != self.mark:
             raise JobGoneError(
                 f"job {self.id}: the id names another job now",
@@ -841,25 +1076,42 @@ class AsyncJob:
         return row
 
     async def info(self) -> JobInfo:
-        """The job as the sandbox has it now."""
+        """Ask for the job as the sandbox has it now.
+
+        Returns:
+            Its state and what it was started with.
+
+        Raises:
+            JobGoneError: The job was removed.
+        """
         return info_of(await self._row())
 
     async def kill(
         self, *, grace: Duration | None = None, remove: bool = False
     ) -> tuple[Survivor, ...]:
-        """Stop the job and what it spawned: SIGTERM, ``grace`` (default 0.3 s), SIGKILL. What
-        survived. An ended or removed job is left as it is."""
+        """Stop the job and what it spawned: SIGTERM, a grace, SIGKILL.
+
+        An ended or removed job is left as it is.
+
+        Args:
+            grace: The time between the two signals. Left out, 0.3 seconds. There is no limit
+                that is none: ``math.inf`` is refused.
+            remove: Delete the job and its output too. Left out, it stays.
+
+        Returns:
+            What survived; empty when everything died.
+        """
         wait_ms = grace_ms(grace)
         silence = SILENCE + K.seconds(wait_ms)
         try:
             if remove:
                 op = _api.delete_job(self.id, scope=self.scope, grace_ms=wait_ms, mark=self.mark)
-                await ask(self.transport, self.id, op, silence=silence)
+                await ask(self._transport, self.id, op, silence=silence)
                 return ()
-            await self.transport.prove()
+            await self._transport.prove()
             stop = _api.Stop(grace_ms=wait_ms, mark=self.mark)
             left = await ask(
-                self.transport,
+                self._transport,
                 self.id,
                 _api.stop_job(self.id, stop, scope=self.scope),
                 silence=silence,
@@ -873,13 +1125,20 @@ class AsyncJob:
         return tuple(Survivor(s.id, tuple(s.pids)) for s in left.survivors)
 
     async def send_signal(self, name: SignalName) -> bool:
-        """Send one signal to the job's group. ``False`` if it was not running."""
-        if name not in SIGNALS:
+        """Send one signal to the job's group.
+
+        Args:
+            name: The signal's name, such as ``"SIGINT"``.
+
+        Returns:
+            ``False`` if the job was not running.
+        """
+        if text(name, "name") not in SIGNALS:
             raise InvalidRequestError(f"unknown signal: one of {', '.join(SIGNALS)}")
-        await self.transport.prove()
+        await self._transport.prove()
         signal = _api.Signal(signal=name, mark=self.mark)
         try:
-            await ask(self.transport, self.id, _api.signal_job(self.id, signal, scope=self.scope))
+            await ask(self._transport, self.id, _api.signal_job(self.id, signal, scope=self.scope))
         except JobGoneError as e:
             if e.code == "job_not_found":
                 return False
@@ -889,13 +1148,17 @@ class AsyncJob:
         return True
 
     async def remove(self) -> None:
-        """Delete the job and its output. A running one is ``JobRunningError``; no job is a no-op."""
+        """Delete the job and its output. A job that is not there is no error.
+
+        Raises:
+            JobRunningError: The job is running: kill it first.
+        """
         try:
             row = await self._row()
             if info_of(row).state not in ("ended", "lost"):
                 raise JobRunningError(f"job {self.id} is running: kill it first", job_id=self.id)
             op = _api.delete_job(self.id, scope=self.scope, mark=self.mark)
-            await ask(self.transport, self.id, op)
+            await ask(self._transport, self.id, op)
         except JobGoneError as e:
             if e.code != "job_not_found":
                 raise
@@ -908,8 +1171,14 @@ class AsyncJob:
         seen: int | None = None,
         notify: Notify | None = None,
     ) -> None:
-        """Give the job to the sandbox for good, with a number, a kind, the offset a person has seen
-        and where to report its changes (absent: nowhere). A held job then outlives this handle."""
+        """Give the job to the sandbox for good. A held job then outlives this handle.
+
+        Args:
+            num: A number of yours for it. Left out, as it was.
+            kind: A kind of yours for it. Left out, as it was.
+            seen: The offset of the output a person has been shown. Left out, as it was.
+            notify: Where to report its changes. Left out, nowhere.
+        """
         to: _api.JobPatchNotify | None = None
         patch: _api.JobPatch | None = None
         try:
@@ -925,16 +1194,20 @@ class AsyncJob:
             op = _api.patch_job(self.id, patch, scope=self.scope)
         finally:
             notify = to = patch = None
-        await ask(self.transport, self.id, op)
+        await ask(self._transport, self.id, op)
         # Only after the sandbox has it: a stream closed first would kill the job.
         if self._holding is not None:
             self._holding.release()
             self._holding = None
 
     async def mark_seen(self, offset: int) -> None:
-        """Record how far a person has been shown the output."""
+        """Record how far a person has been shown the output.
+
+        Args:
+            offset: The byte offset after what was shown.
+        """
         patch = _api.JobPatch(seen=count(offset, "offset"), mark=self.mark)
-        await ask(self.transport, self.id, _api.patch_job(self.id, patch, scope=self.scope))
+        await ask(self._transport, self.id, _api.patch_job(self.id, patch, scope=self.scope))
 
 
 class AsyncPipedJob(AsyncJob):
@@ -945,7 +1218,12 @@ class AsyncPtyJob(AsyncJob):
     """A job on a terminal: its output is one stream, ``"pty"``, and stdin is the terminal's input."""
 
     async def resize(self, cols: int, rows: int) -> None:
-        """Set the terminal's size. It is also the size every later stream of this handle sends."""
+        """Set the terminal's size. It is also the size every later stream of this handle sends.
+
+        Args:
+            cols: The width, from 1 to 1024.
+            rows: The height, from 1 to 1024.
+        """
         check_size(PtySize(cols, rows))
         if self._term is not None:
             self._term.cols, self._term.rows = cols, rows
@@ -958,7 +1236,7 @@ class AsyncPtyJob(AsyncJob):
                 size = _api.Pty(cols=action.cols, rows=action.rows)
                 patch = _api.JobPatch(pty=size, mark=self.mark)
                 op = _api.patch_job(self.id, patch, scope=self.scope)
-                await ask(self.transport, self.id, op)
+                await ask(self._transport, self.id, op)
 
 
 # ---- what collect and a search hold ------------------------------------------------------------
@@ -1016,7 +1294,7 @@ class _Gathered:
             put(_text.end(held[stderr]), stderr=stderr)
         return Collected(end, "".join(texts), tuple(ranges), self.dropped)
 
-    def too_large(self, job: str, most: int) -> OutputTooLargeError:
+    def too_large(self, job: str, most: float) -> OutputTooLargeError:
         read = self.bytes_(JobLost())
         return OutputTooLargeError(
             f"job {job}: its output passed the {most}-byte limit of collect; the job is untouched. "
@@ -1039,7 +1317,7 @@ def _check_pattern(pattern: str | re.Pattern[str]) -> None:
         # A pattern over bytes refuses a str; anything else has no ``search``.
         pattern.search("")
     except (TypeError, AttributeError):
-        raise InvalidRequestError(refusal) from None
+        raise InvalidTypeError(refusal) from None
 
 
 class _Search:

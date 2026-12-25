@@ -1,8 +1,11 @@
-"""``sb.files``: the sandbox's files. Every call is a ``/v1/files`` route but ``mkdir``, which execd
-has no route for and is a command."""
+"""``sb.files``: the sandbox's files.
+
+Every call is a ``/v1/files`` route but ``mkdir``, which execd has no route for and is a command.
+"""
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import AsyncGenerator
 from dataclasses import replace
@@ -12,12 +15,16 @@ from typing import Final, Literal, Never
 import msgspec
 
 from .. import _api
+from .._args import count, limit, text
+from .._args import limit as size_of
 from .._compat import for_async as compat
 from .._compat import transfer_for_async as transfer
+from .._words import ENTRY_KINDS, TRUNCATIONS, TruncatedBy, known
 from ..errors import (
     DiskFullError,
     ExecdError,
     InvalidRequestError,
+    InvalidTypeError,
     PermissionDeniedError,
     ProtocolError,
     RemoteFileNotFoundError,
@@ -42,9 +49,16 @@ _MKDIR_TIMEOUT: Final = 120.0
 _NOT_AN_ENTRY: Final = re.compile(r"^/+\Z|(^|/)\.\.?/*\Z")
 
 
-def _count(name: str, value: int | None) -> None:
-    if value is not None and value < 0:
-        raise InvalidRequestError(f"{name} must be zero or more")
+#: The depth that asks for all of it.
+_ALL_DEPTHS: Final = 2**31 - 1
+
+
+def _optional(value: int | None, name: str) -> int | None:
+    return None if value is None else count(value, name)
+
+
+def _cut(word: str | None) -> TruncatedBy | None:
+    return None if word is None else known(word, TRUNCATIONS) or "unknown"
 
 
 def _not_found(error: RemoteNotADirectoryError) -> RemoteFileNotFoundError:
@@ -65,7 +79,8 @@ def _stat(answer: _api.Stat) -> FileStat:
         raise ProtocolError(f"a stat with a bad time or mode: {e}") from e
     return FileStat(
         path=answer.path,
-        kind=answer.kind,
+        kind=known(answer.kind, ENTRY_KINDS) or "unknown",
+        api_kind=answer.kind,
         size=answer.size,
         mtime=mtime,
         mode=mode,
@@ -80,12 +95,17 @@ def _framed_piece(block: object) -> bytes:
         return block.tobytes()
     if isinstance(block, (bytes, bytearray)):
         return bytes(block)
-    raise InvalidRequestError("a streamed write takes bytes: open the file in binary mode")
+    raise InvalidTypeError("a streamed write takes bytes: open the file in binary mode")
 
 
 async def _framed(data: transfer.Stream) -> AsyncGenerator[bytes]:
-    """``data`` as frames of a ``u32`` length and that many bytes, a zero length last, which is
-    sent only when the source ends."""
+    """``data`` as frames of a ``u32`` length and that many bytes.
+
+    A zero length comes last, which is sent only when the source ends.
+
+    Yields:
+        Each frame, header and bytes.
+    """
     blocks = transfer.blocks(data)
     try:
         async for block in blocks:
@@ -101,11 +121,13 @@ async def _framed(data: transfer.Stream) -> AsyncGenerator[bytes]:
 
 
 async def _open_read(
-    transport: AsyncTransport, path: str, offset: int, length: int | None
+    transport: AsyncTransport, path: str, offset: int, length: float | None
 ) -> AsyncStream[Never] | None:
     """The answer of a read, or ``None`` for a window past the end."""
-    _count("offset", offset)
-    _count("length", length)
+    text(path, "path")
+    count(offset, "offset")
+    size = limit(length, "length")
+    length = None if size is None or size == math.inf else int(size)
     ranged = offset > 0 or length is not None
     asked: str | None = None
     if ranged:
@@ -126,7 +148,7 @@ async def _open_read(
     return stream
 
 
-async def _chunks(stream: AsyncStream[Never] | None, length: int | None) -> AsyncGenerator[bytes]:
+async def _chunks(stream: AsyncStream[Never] | None, length: float | None) -> AsyncGenerator[bytes]:
     if stream is None or length == 0:
         return
     while (chunk := await stream.read()) is not None:
@@ -135,7 +157,7 @@ async def _chunks(stream: AsyncStream[Never] | None, length: int | None) -> Asyn
 
 @compat.contextmanager
 async def _opened(
-    transport: AsyncTransport, path: str, offset: int, length: int | None
+    transport: AsyncTransport, path: str, offset: int, length: float | None
 ) -> AsyncGenerator[AsyncReading[bytes]]:
     stream = await _open_read(transport, path, offset, length)
     try:
@@ -166,73 +188,167 @@ def _command_failed(prefix: str, stderr: bytes) -> ExecdError:
 
 
 class AsyncFiles:
-    """The sandbox's files. A path is absolute, or relative to execd's root."""
+    """The sandbox's files, as ``sandbox.files``.
+
+    A path is absolute, or relative to execd's root.
+    """
 
     def __init__(self, transport: AsyncTransport) -> None:
+        """Make the files of a sandbox. Use ``sb.files``.
+
+        Args:
+            transport: The connection it sends on.
+        """
         self._transport = transport
 
     async def stat(self, path: str, *, etag: bool = False) -> FileStat | None:
-        """What is at ``path``, or ``None`` when nothing is (a missing parent, a broken link, a path
-        below a file). ``etag`` hashes the whole file, for ``write(if_match=)``."""
-        op = _api.stat_file(path=path, etag=None if etag else False)
+        """Say what is at a path.
+
+        Args:
+            path: The path.
+            etag: Hash the whole file, for ``write(if_match=)``. Left out, no ``etag``.
+
+        Returns:
+            What is there, or ``None`` when nothing is: a missing parent, a broken link, a path
+            below a file.
+        """
+        op = _api.stat_file(path=text(path, "path"), etag=None if etag else False)
         try:
             answer = await self._transport.send(op, silence=_SILENCE)
         except (RemoteFileNotFoundError, RemoteNotADirectoryError):
             return None
         return _stat(answer)
 
-    async def read(self, path: str, *, max_bytes: int = MAX_READ) -> str:
-        """The whole file as UTF-8 text, with U+FFFD for what is not and no byte-order mark."""
+    async def read(self, path: str, *, max_bytes: float | None = None) -> str:
+        """Read the whole file as UTF-8 text, with U+FFFD for what is not and no byte-order mark.
+
+        Example:
+            ```python
+            config = await sandbox.files.read("/etc/hosts")
+            ```
+
+        Args:
+            path: The file.
+            max_bytes: The most to hold. Left out, 64 MiB; ``math.inf``: no limit.
+
+        Returns:
+            The text.
+
+        Raises:
+            RemoteFileNotFoundError: Nothing is at ``path``.
+            TooLargeError: The file is over ``max_bytes``: use ``open``.
+        """
         data = await self.read_bytes(path, max_bytes=max_bytes)
         if len(data) > LARGE:
             return await transfer.off_loop(data.decode, "utf-8-sig", "replace")
         return data.decode("utf-8-sig", "replace")
 
     async def read_bytes(
-        self, path: str, *, offset: int = 0, length: int | None = None, max_bytes: int = MAX_READ
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        length: float | None = None,
+        max_bytes: float | None = None,
     ) -> bytes:
-        """The file's bytes: all of them, or at most ``length`` from ``offset``. One request, so
-        one version of the file. A symlink is followed; a directory, FIFO or device is refused.
+        """Read the file's bytes, in one request and so of one version of it.
 
-        More than ``max_bytes`` is ``TooLargeError``: use ``open`` for a large file."""
+        A symlink is followed; a directory, FIFO or device is refused.
+
+        Args:
+            path: The file.
+            offset: Where to start. Left out, the start.
+            length: The most bytes from ``offset``. Left out, or ``math.inf``: to the end.
+            max_bytes: The most to hold. Left out, 64 MiB; ``math.inf``: no limit.
+
+        Returns:
+            The bytes; empty for an ``offset`` past the end.
+
+        Raises:
+            RemoteFileNotFoundError: Nothing is at ``path``.
+            TooLargeError: Over ``max_bytes``: use ``open``.
+        """
+        most = limit(max_bytes, "max_bytes")
+        most = MAX_READ if most is None else most
         parts: list[bytes] = []
         size = 0
         async with self.open(path, offset=offset, length=length) as chunks:
             async for chunk in chunks:
                 size += len(chunk)
-                if size > max_bytes:
-                    raise TooLargeError(f"{path} is over {max_bytes} bytes: read it with open()")
+                if size > most:
+                    raise TooLargeError(f"{path} is over {most} bytes: read it with open()")
                 parts.append(chunk)
         if size > LARGE:
             return await transfer.off_loop(b"".join, parts)
         return b"".join(parts)
 
     def open(
-        self, path: str, *, offset: int = 0, length: int | None = None
+        self, path: str, *, offset: int = 0, length: float | None = None
     ) -> compat.AbstractAsyncContextManager[AsyncReading[bytes]]:
-        """``read_bytes`` in chunks as they arrive: nothing holds the file. A file that is cut
-        short on the way is a ``TransportError``."""
+        """Read a file in chunks as they arrive: nothing holds the whole of it.
+
+        Example:
+            ```python
+            async with sandbox.files.open("/var/log/big") as chunks:
+                async for chunk in chunks:
+                    out.write(chunk)
+            ```
+
+        Args:
+            path: The file.
+            offset: Where to start. Left out, the start.
+            length: The most bytes from ``offset``. Left out, or ``math.inf``: to the end.
+
+        Returns:
+            A context manager giving the chunks.
+
+        Raises:
+            RemoteFileNotFoundError: Nothing is at ``path``.
+            TransportError: The file was cut short on the way.
+        """
         return _opened(self._transport, path, offset, length)
 
     async def write(
         self,
         path: str,
-        data: transfer.Source,
+        data: transfer.AsyncWriteData,
         *,
         if_match: str | None = None,
         create_only: bool = False,
     ) -> FileStat:
-        """Replace the file's content, atomically, making missing parent directories. It keeps the
-        file's owner and mode, and writes through symlinks. The answer is the new ``stat``, with
-        its ``etag``.
+        """Replace a file's content, atomically, making missing parent directories.
 
-        ``data`` is text (sent as UTF-8), bytes, a binary file, or an iterable of bytes. The last
-        two are sent as they are read, never held whole, and never sent again; if reading them
-        fails, that error is raised and the old file is kept. A write that is broken off waits for
-        the read of the source it is in.
+        It keeps the file's owner and mode, and writes through symlinks. ``path`` and ``data`` are
+        in the order every write call has.
 
-        ``if_match``: write only if the file's ETag is still this one. ``create_only``: write only
-        if nothing is there. Otherwise ``PreconditionFailedError``, and nothing is written."""
+        Example:
+            ```python
+            await sandbox.files.write("/work/notes.txt", "hello")
+            with open("model.bin", "rb") as source:
+                await sandbox.files.write("/work/model.bin", source)
+            ```
+
+        Args:
+            path: The file.
+            data: Text (sent as UTF-8), bytes, a binary file, or an iterable of bytes. The last two
+                are sent as they are read, never held whole and never sent again. A write that is
+                broken off waits for the read of the source it is in.
+            if_match: Write only if the file's ETag is still this one. Left out, whatever is there.
+            create_only: Write only if nothing is there. Left out, replace what is.
+
+        Returns:
+            The new ``stat``, with its ``etag``.
+
+        Raises:
+            PreconditionFailedError: ``if_match`` or ``create_only`` did not hold: nothing was
+                written.
+            OSError: ``data`` could not be read: the old file is kept.
+            TransportError: The connection broke; ``nothing_written`` says whether it can have
+                been applied.
+        """
+        text(path, "path")
+        if if_match is not None:
+            text(if_match, "if_match")
         if if_match is not None and create_only:
             raise InvalidRequestError("give if_match or create_only, not both")
         only: Literal["*"] | None = "*" if create_only else None
@@ -247,8 +363,10 @@ class AsyncFiles:
             body = data.tobytes()
         elif isinstance(data, (bytes, bytearray)):
             body = bytes(data)
-        else:
+        elif transfer.is_stream(data):
             source = data
+        else:
+            raise InvalidTypeError("data is text, bytes, a binary file, or an iterable of bytes")
         try:
             if source is None:
                 op = _api.write_file(path=path, if_match=if_match, if_none_match=only)
@@ -269,28 +387,51 @@ class AsyncFiles:
         path: str,
         *,
         glob: str | None = None,
-        depth: int | None = None,
+        depth: float | None = None,
         limit: int | None = None,
         ignore: bool = False,
     ) -> Listing:
-        """The entries of a directory, hidden ones included. ``depth`` is 1 unless a ``glob`` is
-        given; ``limit`` is 1000 unless given, at most 10000. ``ignore`` leaves out what
-        ``.gitignore`` names, and ``.git``. Listing a file is ``RemoteNotADirectoryError``.
+        """List a directory, hidden entries included.
 
-        Look at ``truncated`` and ``skipped_unreadable``: the list may not be all there is."""
-        _count("depth", depth)
-        _count("limit", limit)
+        The list may not be all there is: see ``truncated`` and ``skipped_unreadable``.
+
+        Args:
+            path: The directory.
+            glob: Keep what matches. Left out, everything.
+            depth: How deep to go; ``math.inf`` for all of it. Left out, 1, or all with a ``glob``.
+            limit: The most entries, at most 10000. Left out, 1000.
+            ignore: Leave out what ``.gitignore`` names, and ``.git``. Left out, they are listed.
+
+        Returns:
+            The entries.
+
+        Raises:
+            RemoteFileNotFoundError: Nothing is at ``path``.
+            RemoteNotADirectoryError: ``path`` is a file.
+        """
+        deep = size_of(depth, "depth")
         op = _api.list_files(
-            path=path, glob=glob, depth=depth, limit=limit, ignore=None if ignore else False
+            path=text(path, "path"),
+            glob=None if glob is None else text(glob, "glob"),
+            depth=None if deep is None else int(min(deep, _ALL_DEPTHS)),
+            limit=_optional(limit, "limit"),
+            ignore=None if ignore else False,
         )
         answer = await self._transport.send(op, silence=_SILENCE)
         return Listing(
             entries=tuple(
-                DirEntry(path=e.path, kind=e.kind, size=e.size, symlink=e.symlink)
+                DirEntry(
+                    path=e.path,
+                    kind=known(e.kind, ENTRY_KINDS) or "unknown",
+                    api_kind=e.kind,
+                    size=e.size,
+                    symlink=e.symlink,
+                )
                 for e in answer.entries
             ),
             truncated=answer.truncated,
-            truncated_by=answer.truncated_by,
+            truncated_by=_cut(answer.truncated_by),
+            api_truncated_by=answer.truncated_by,
             skipped_unreadable=answer.skipped_unreadable or 0,
         )
 
@@ -307,22 +448,42 @@ class AsyncFiles:
         limit: int | None = None,
         ignore: bool = True,
     ) -> SearchResult:
-        """Search file contents under ``path`` for a regular expression (Rust's syntax), or plain
-        text with ``literal``. Binary files are skipped, and so are ignored files and ``.git``
-        unless ``ignore`` is false. ``limit`` counts matching lines, 100 unless given. A bad
-        pattern or glob is ``InvalidQueryError``."""
-        _count("before", before)
-        _count("after", after)
-        _count("limit", limit)
+        """Search the contents of files. Binary files are skipped.
+
+        Example:
+            ```python
+            found = await sandbox.files.search("TODO", path="/work", glob="*.py")
+            for match in found.matches:
+                print(match.path, match.line, match.text)
+            ```
+
+        Args:
+            pattern: A regular expression, in Rust's syntax.
+            path: The file or directory to search.
+            literal: ``pattern`` is plain text. Left out, a regular expression.
+            ignore_case: Match either case. Left out, case counts.
+            glob: Search the files that match. Left out, all of them.
+            before: Lines of context before each match. Left out, none.
+            after: Lines of context after each match. Left out, none.
+            limit: The most matching lines, at most 10000. Left out, 100.
+            ignore: Skip ignored files and ``.git``. Left out, they are skipped.
+
+        Returns:
+            The matches.
+
+        Raises:
+            InvalidQueryError: The pattern or glob is refused.
+            RemoteFileNotFoundError: Nothing is at ``path``.
+        """
         op = _api.search_files(
-            path=path,
-            q=pattern,
+            path=text(path, "path"),
+            q=text(pattern, "pattern"),
             literal=True if literal else None,
             ignore_case=True if ignore_case else None,
-            glob=glob,
-            before=before,
-            after=after,
-            limit=limit,
+            glob=None if glob is None else text(glob, "glob"),
+            before=_optional(before, "before"),
+            after=_optional(after, "after"),
+            limit=_optional(limit, "limit"),
             ignore=None if ignore else False,
         )
         answer = await self._transport.send(op, silence=_SILENCE)
@@ -332,26 +493,45 @@ class AsyncFiles:
                 for m in answer.matches
             ),
             truncated=answer.truncated,
-            truncated_by=answer.truncated_by,
+            truncated_by=_cut(answer.truncated_by),
+            api_truncated_by=answer.truncated_by,
             skipped_unreadable=answer.skipped_unreadable or 0,
         )
 
     async def delete(self, path: str, *, recursive: bool = False) -> None:
-        """Delete a file, symlink or directory: the path itself goes, never a link's target. A
-        directory that is not empty needs ``recursive``. A missing path is an error. A path that is
-        only slashes, or ends in ``.`` or ``..``, is refused."""
+        """Delete a file, symlink or directory: the path itself goes, never a link's target.
+
+        A path that is only slashes, or ends in ``.`` or ``..``, is refused.
+
+        Args:
+            path: What to delete.
+            recursive: Delete a directory with what is in it. Left out, only an empty one.
+
+        Raises:
+            RemoteFileNotFoundError: Nothing is at ``path``.
+            ConflictError: The directory is not empty.
+        """
+        text(path, "path")
         if not path or _NOT_AN_ENTRY.search(path):
             raise InvalidRequestError(f"path must name an entry, not {path!r}")
         op = _api.delete_file(path=path, recursive=True if recursive else None)
         await self._transport.send(op, silence=_SILENCE)
 
     async def mkdir(self, path: str) -> None:
-        """``mkdir -p``: making what is there is fine."""
+        """Make a directory and its parents, as ``mkdir -p``: making what is there is fine.
+
+        Args:
+            path: The directory.
+
+        Raises:
+            RemoteNotADirectoryError: A file is in the way.
+            PermissionDeniedError: It may not be made.
+        """
         try:
             op = _api.exec_(
                 _api.ExecRequest(
                     command="mkdir",
-                    args=["-p", "--", path],
+                    args=["-p", "--", text(path, "path")],
                     timeout_ms=int(_MKDIR_TIMEOUT * 1000),
                 )
             )

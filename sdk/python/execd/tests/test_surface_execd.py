@@ -67,9 +67,9 @@ def test_what_is_kept_and_seen_is_read_back(execd_url: str) -> None:
     job = jobs.start(["sh", "-c", "printf abcdef"])
     job.wait()
     with pytest.raises(InvalidRequestError) as e:
-        job.keep(num=1, notify=Notify("ftp://example.test/x", TOKEN))
-    assert TOKEN not in str(e.value) and TOKEN not in repr(Notify("http://x/", TOKEN))
-    job.keep(num=7, kind="bash", notify=Notify("http://127.0.0.1:9/hook", TOKEN))
+        job.keep(num=1, notify=Notify("ftp://example.test/x", token=TOKEN))
+    assert TOKEN not in str(e.value) and TOKEN not in repr(Notify("http://x/", token=TOKEN))
+    job.keep(num=7, kind="bash", notify=Notify("http://127.0.0.1:9/hook", token=TOKEN))
     job.mark_seen(3)
     info = job.info()
     assert (info.kept, info.num, info.kind, info.seen) == (True, 7, "bash", 3)

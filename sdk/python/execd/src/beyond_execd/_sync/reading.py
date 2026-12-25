@@ -12,13 +12,21 @@ T = TypeVar("T")
 
 
 class Reading(Generic[T]):
-    """What arrives, iterated once. Leave the ``with`` block, call ``close``, or drop it, to
-    let the connection go.
+    """What arrives, iterated once.
+
+    Leave the ``with`` block, call ``close``, or drop it, to let the connection go.
 
     A read that is broken off closes it too. The next one then raises: it is never taken for the
-    end."""
+    end.
+
+    """
 
     def __init__(self, items: Generator[T]) -> None:
+        """Wrap what arrives. The client makes these.
+
+        Args:
+            items: Where it comes from.
+        """
         self._items = items
         self._inside = False
 
@@ -42,6 +50,7 @@ class Reading(Generic[T]):
         return item
 
     def close(self) -> None:
+        """Let the connection go."""
         self._items.close()
 
     def __enter__(self) -> Self:

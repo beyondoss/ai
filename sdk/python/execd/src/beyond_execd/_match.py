@@ -1,5 +1,7 @@
-"""Find a string or a pattern in text that arrives in pieces, holding only what a match could still
-begin in. Pure."""
+"""Find a string or a pattern in text that arrives in pieces.
+
+It holds only what a match could still begin in. Pure.
+"""
 
 from __future__ import annotations
 
@@ -12,11 +14,14 @@ REGEXP_WINDOW: Final = 16 * 1024
 
 
 class Matcher:
-    """Looks for ``pattern`` in the text pushed to it. Push everything that has arrived at once: one
-    push is one search.
+    r"""Looks for ``pattern`` in the text pushed to it.
+
+    Push everything that has arrived at once: one push is one search.
 
     For a regular expression it holds one character more than ``REGEXP_WINDOW``: the extra one is
-    context, so ``^`` and ``\\b`` see what came before the held text, and the search starts after it."""
+    context, so ``^`` and ``\\b`` see what came before the held text, and the search starts after it.
+
+    """
 
     def __init__(self, pattern: str | re.Pattern[str]) -> None:
         self._pattern = pattern
@@ -47,7 +52,9 @@ class Matcher:
         return None
 
     def gap(self) -> None:
-        """Output was lost here: nothing before it may join what comes after, and what comes after
-        starts no line."""
+        """Note that output was lost here.
+
+        Nothing before it may join what comes after, and what comes after starts no line.
+        """
         context = "" if isinstance(self._pattern, str) else "\0"
         self._held, self._cut = context, bool(context)

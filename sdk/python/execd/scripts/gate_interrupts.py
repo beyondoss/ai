@@ -1,5 +1,7 @@
-"""The interrupt and cancel gate: ``Ctrl-C`` (a ``SIGALRM`` that raises ``KeyboardInterrupt``) at
-random moments of thousands of calls, then tasks cancelled at random moments.
+"""The interrupt and cancel gate.
+
+``Ctrl-C`` (a ``SIGALRM`` that raises ``KeyboardInterrupt``) at random moments of thousands of
+calls, then tasks cancelled at random moments.
 
 ``python scripts/gate_interrupts.py [--hits N] [--seconds S] [--only SCHEME:KIND:THREADS ...]``, on
 Linux, with ``CERT`` and ``KEY`` naming a certificate for 127.0.0.1 and ``SSL_CERT_FILE`` its CA.

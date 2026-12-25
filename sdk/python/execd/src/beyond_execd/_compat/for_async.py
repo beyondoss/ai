@@ -33,13 +33,13 @@ from .._weakly import Weakly
 
 __all__ = [
     "AbstractAsyncContextManager",
+    "AsyncConnecting",
+    "AsyncTokenFn",
     "Background",
     "Clients",
-    "Connecting",
     "Lease",
     "Lock",
     "Reader",
-    "TokenFn",
     "background",
     "before",
     "connecting",
@@ -60,8 +60,8 @@ class _Closes(Protocol):
 
 D = TypeVar("D", bound=_Closes)
 
-#: A function that gives a bearer token. The async client also takes one that is awaited.
-TokenFn: TypeAlias = Callable[[], str] | Callable[[], Awaitable[str]]
+AsyncTokenFn: TypeAlias = Callable[[], str] | Callable[[], Awaitable[str]]
+"""A function that gives a bearer token. It may be ``async``."""
 
 
 #: A generator as a context manager.
@@ -77,7 +77,7 @@ async def run_in_thread(fn: Callable[[*Ts], R], *args: *Ts) -> R:
     return await asyncio.to_thread(fn, *args)
 
 
-async def fetch_token(source: TokenFn) -> object:
+async def fetch_token(source: AsyncTokenFn) -> object:
     """What ``source`` gives. It is called off the loop, so a blocking one holds nothing up."""
     given = await asyncio.to_thread(source)
     return await given if inspect.isawaitable(given) else given
@@ -131,8 +131,11 @@ _UNMARKED = nullcontext()
 
 
 class Lease(Generic[C]):
-    """One client of the library. (The blocking one marks its calls, against ``Ctrl-C``; a
-    cancelled task leaves the library in order.)"""
+    """One client of the library.
+
+    (The blocking one marks its calls, against ``Ctrl-C``; a cancelled task leaves the library in
+    order.)
+    """
 
     def __init__(self, client: C) -> None:
         self.client = client
@@ -151,8 +154,10 @@ class _Held(Generic[C]):
 async def _until_shutdown(
     held: dict[asyncio.AbstractEventLoop, _Held[D]], loop: asyncio.AbstractEventLoop
 ) -> AsyncGenerator[None]:
-    """``shutdown_asyncgens()``, which ``asyncio.run`` calls, closes this generator: the one way to
-    hear, while the loop still runs, that it is ending."""
+    """Close this loop's client when ``shutdown_asyncgens()`` closes this generator.
+
+    ``asyncio.run`` calls it: the one way to hear, while the loop still runs, that it is ending.
+    """
     try:
         yield
     finally:
@@ -179,8 +184,10 @@ def _close_on(loop: asyncio.AbstractEventLoop, held: _Held[D]) -> None:
 
 
 def _close_elsewhere(held: dict[asyncio.AbstractEventLoop, _Held[D]]) -> None:
-    """Ask each loop to close its own client. A loop that is closed can close nothing: its client
-    is dropped."""
+    """Ask each loop to close its own client.
+
+    A loop that is closed can close nothing: its client is dropped.
+    """
     while held:
         loop, mine = held.popitem()
         if not loop.is_closed():
@@ -190,8 +197,11 @@ def _close_elsewhere(held: dict[asyncio.AbstractEventLoop, _Held[D]]) -> None:
 
 
 class Clients(Generic[D]):
-    """A client for each event loop, made on first use: a connection belongs to the loop that made
-    it. ``asyncio.run`` closes its loop's client as it ends."""
+    """A client for each event loop, made on first use.
+
+    A connection belongs to the loop that made it. ``asyncio.run`` closes its loop's client as it
+    ends.
+    """
 
     def __init__(self, make: Callable[[], D]) -> None:
         self._make = make
@@ -282,10 +292,15 @@ def background(run: Callable[[], Coroutine[object, object, None]]) -> Background
     return Background(run)
 
 
-class Connecting(Generic[D]):
+class AsyncConnecting(Generic[D]):
     """A connection being made: ``await`` it, or ``async with`` it to close it on the way out."""
 
     def __init__(self, opening: Coroutine[object, object, D]) -> None:
+        """Wrap a connection being made. ``connect`` does.
+
+        Args:
+            opening: What makes it.
+        """
         self._opening = opening
         self._opened: D | None = None
 
@@ -301,5 +316,5 @@ class Connecting(Generic[D]):
             await self._opened.aclose()
 
 
-def connecting(opening: Coroutine[object, object, D]) -> Connecting[D]:
-    return Connecting(opening)
+def connecting(opening: Coroutine[object, object, D]) -> AsyncConnecting[D]:
+    return AsyncConnecting(opening)

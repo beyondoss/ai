@@ -199,7 +199,7 @@ def test_an_unknown_state_is_given_with_the_sandboxs_word() -> None:
 
     with fake(handle) as server:
         (info,) = client(server.url).jobs.list()
-    assert (info.state, info.raw_state, info.end) == ("unknown", "hibernating", None)
+    assert (info.state, info.api_state, info.end) == ("unknown", "hibernating", None)
 
 
 # ---- leaving a stream ----------------------------------------------------------------------------

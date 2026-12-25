@@ -25,7 +25,6 @@ from beyond_execd import (
     RemoteIOError,
     Sandbox,
     Transfer,
-    _local,
     _tar,
 )
 from beyond_execd._local import Download, extract
@@ -125,7 +124,7 @@ def test_a_hostile_member_is_refused(
 def test_a_name_windows_reads_otherwise_is_refused_there(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    monkeypatch.setattr(_local, "_WINDOWS", True)
+    monkeypatch.setattr("beyond_execd._local._WINDOWS", True)
     with pytest.raises(ProtocolError, match="Windows"):
         extract(archive([file(name)]), tmp_path)
     assert os.listdir(tmp_path) == []
@@ -185,7 +184,7 @@ def test_a_download_that_is_damaged_raises(tmp_path: Path) -> None:
         Sandbox(sync_transport.Transport(server.url)) as sb,
         pytest.raises(ProtocolError, match="damaged"),
     ):
-        sb.download("/x", tmp_path / "out")
+        sb.download("/x", to=tmp_path / "out")
 
 
 # ---- against a real execd ----------------------------------------------------------------------
@@ -227,13 +226,13 @@ def test_a_tree_round_trips(execd_url: str, tmp_path: Path) -> None:
     src, remote, back = tmp_path / "src", tmp_path / "remote", tmp_path / "back"
     make_tree(src)
     with Sandbox.connect(execd_url) as sb:
-        up = sb.upload(src, str(remote))
-        down = sb.download(str(remote), back)
+        up = sb.upload(src, to=str(remote))
+        down = sb.download(str(remote), to=back)
         assert up == down and (up.files, up.dirs, up.links) == (7, 2, 2)
         assert tree(src) == tree(remote) == tree(back)
-        sb.upload([src / "a b.txt", str(src / "sub") + "/"], str(tmp_path / "picked"))
+        sb.upload([src / "a b.txt", str(src / "sub") + "/"], to=str(tmp_path / "picked"))
         assert sorted(tree(tmp_path / "picked")) == ["a b.txt", "sub", "sub/s"]
-        one = sb.download(str(remote / "-rf"), tmp_path / "one")
+        one = sb.download(str(remote / "-rf"), to=tmp_path / "one")
         assert one.files == 1 and (tmp_path / "one" / "-rf").read_bytes() == b"dash"
 
 
@@ -243,7 +242,7 @@ def test_a_tree_round_trips_async(execd_url: str, tmp_path: Path) -> None:
 
     async def run() -> tuple[Transfer, Transfer]:
         async with AsyncSandbox.connect(execd_url) as sb:
-            return await sb.upload(src, str(remote)), await sb.download(str(remote), back)
+            return await sb.upload(src, to=str(remote)), await sb.download(str(remote), to=back)
 
     up, down = asyncio.run(run())
     assert up == down and tree(src) == tree(back)
@@ -257,18 +256,18 @@ def test_what_a_copy_refuses(execd_url: str, tmp_path: Path) -> None:
     (tmp_path / "taken" / "x").mkdir(parents=True)
     with Sandbox.connect(execd_url) as sb:
         with pytest.raises(ArchiveConflictError):
-            sb.upload(src, str(tmp_path / "taken"))
+            sb.upload(src, to=str(tmp_path / "taken"))
         # A local failure is Python's own, and nothing is written.
         with pytest.raises(FileNotFoundError) as e:
-            sb.upload(tmp_path / "missing", str(tmp_path / "d"))
+            sb.upload(tmp_path / "missing", to=str(tmp_path / "d"))
         assert not isinstance(e.value, RemoteFileNotFoundError)
         with pytest.raises(NotADirectoryError):
-            sb.upload(tmp_path / "f", str(tmp_path / "d"))
+            sb.upload(tmp_path / "f", to=str(tmp_path / "d"))
         os.mkfifo(src / "zz-pipe")
         with pytest.raises(InvalidRequestError, match="pipe"):
-            sb.upload(src, str(tmp_path / "d"))
+            sb.upload(src, to=str(tmp_path / "d"))
         with pytest.raises(RemoteFileNotFoundError):
-            sb.download(str(tmp_path / "nope"), tmp_path / "back")
+            sb.download(str(tmp_path / "nope"), to=tmp_path / "back")
         assert not (tmp_path / "back").exists() and not (tmp_path / "d").exists()
 
 
@@ -279,8 +278,8 @@ def test_a_file_that_fails_mid_way_leaves_nothing(execd_url: str, tmp_path: Path
     os.mkfifo(src / "b-pipe")
     with Sandbox.connect(execd_url) as sb:
         with pytest.raises(InvalidRequestError, match="pipe"):
-            sb.upload(src, str(tmp_path / "d"))
-        sb.upload([src / "a"], str(tmp_path / "e"))
+            sb.upload(src, to=str(tmp_path / "d"))
+        sb.upload([src / "a"], to=str(tmp_path / "e"))
     assert not (tmp_path / "d").exists()
 
 
@@ -330,9 +329,9 @@ def test_a_copy_of_many_files_does_not_hold_the_loop(execd_url: str, tmp_path: P
     async def run() -> None:
         async with AsyncSandbox.connect(execd_url) as sb:
             baseline = await longest_gap(busy)
-            up = await longest_gap(lambda: sb.upload(src, str(tmp_path / "remote")))
+            up = await longest_gap(lambda: sb.upload(src, to=str(tmp_path / "remote")))
             down = await longest_gap(
-                lambda: sb.download(str(tmp_path / "remote"), tmp_path / "back")
+                lambda: sb.download(str(tmp_path / "remote"), to=tmp_path / "back")
             )
         allowed = max(0.020, 3 * baseline)
         print(f"gaps ms: baseline {baseline * 1e3:.1f} up {up * 1e3:.1f} down {down * 1e3:.1f}")

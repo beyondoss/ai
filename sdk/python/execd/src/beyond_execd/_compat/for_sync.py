@@ -51,12 +51,12 @@ S = TypeVar("S", bound=_Shuts)
 #: A parent's clients, never finalised in a child: that could speak on the parent's sockets.
 _kept: list[object] = []
 
-#: A function that gives a bearer token.
 TokenFn: TypeAlias = Callable[[], str]
+"""A function that gives a bearer token."""
 
 
-#: What ``connect`` returns: the connected object itself. (The async one has a ``Connecting``.)
 Connecting: TypeAlias = Annotated[C, "connected"]
+"""What ``connect`` returns: the client itself."""
 
 
 def sleep(seconds: float) -> None:
@@ -116,9 +116,12 @@ def connecting(opened: C) -> C:
 
 
 class _Call:
-    """One entry into the library, marked until it ends cleanly. ``Ctrl-C`` can land between a
-    lock of the library being taken and the block that releases it, so a mark that stays says that
-    its client may hold a lock for good. An ``Exception`` is a clean end."""
+    """One entry into the library, marked until it ends cleanly.
+
+    ``Ctrl-C`` can land between a lock of the library being taken and the block that releases it, so
+    a mark that stays says that its client may hold a lock for good. An ``Exception`` is a clean
+    end.
+    """
 
     __slots__ = ("_handled", "_marks")
 
@@ -188,9 +191,11 @@ def _close_all(held: dict[bool, Lease[S]]) -> None:
 
 
 class Clients(Generic[S]):
-    """``KeyboardInterrupt`` lands only in the main thread, so the main thread has a client of its
-    own, and all other threads share one. Each is made on first use. One that a call was
-    interrupted in is dropped for a new one."""
+    """A client for the main thread and one for all others, made on first use.
+
+    ``KeyboardInterrupt`` lands only in the main thread, so it has its own. One that a call was
+    interrupted in is dropped for a new one.
+    """
 
     def __init__(self, make: Callable[[], S]) -> None:
         self._make = make
@@ -290,8 +295,10 @@ class Reader:
         self._lock = threading.Lock()
 
     def close(self) -> None:
-        """No more reads: the connection may be given to another request, so the deadline must not
-        touch it."""
+        """Stop reading: the connection may be given to another request.
+
+        So the deadline must not touch it.
+        """
         with self._lock:
             self._over = True
         if self._done is not None and self._done.locked():

@@ -1,5 +1,6 @@
-"""The shell of the job kernel (``crates/job-client``, proven in Verus): a held stream followed
-across cuts, and a stdin write.
+"""The shell of the job kernel: held streams followed across cuts, and stdin writes.
+
+The kernel is ``crates/job-client``, proven in Verus.
 
 Each is one loop: step the kernel, do what it says through the transport, feed it what happened. No
 status table, offset sum, retry count or time constant lives here; ``tests/test_no_decision.py`` fails
@@ -42,6 +43,7 @@ from ..models import JobEnd, Reconnecting
 from .transport import MAX_ANSWER, AsyncStream, AsyncTransport, Refusal
 
 OnReconnecting = Callable[[Reconnecting], object]
+"""Called each time a lost connection is tried again."""
 
 A = TypeVar("A")
 #: How a line of any job stream is decoded.
@@ -94,8 +96,10 @@ Event = Attached | Started | Output | Gap | Ended
 
 @dataclass(slots=True)
 class Term:
-    """The latest size a terminal handle set, shared by the handle and every stream it follows with
-    (0 and 0: none known)."""
+    """The latest size a terminal handle set.
+
+    It is shared by the handle and every stream it follows with (0 and 0: none known).
+    """
 
     cols: int = 0
     rows: int = 0
@@ -103,8 +107,10 @@ class Term:
 
 @dataclass(frozen=True, slots=True)
 class Launch:
-    """A job to start. ``op`` is the whole request, made once: every send of it carries the same
-    key."""
+    """A job to start.
+
+    ``op`` is the whole request, made once: every send of it carries the same key.
+    """
 
     op: _api.Operation[_api.JobStarted, _api.Frame]
     key: str
@@ -269,8 +275,14 @@ async def follow(
     heartbeat: int | None = None,
     on_reconnecting: OnReconnecting | None = None,
 ) -> AsyncGenerator[list[Event]]:
-    """The job's events, a list for each read of the stream, to its end. Closing it detaches. A start
-    gives ``Started`` first; an end that was taken is ``Ended``, the last."""
+    """The job's events, a list for each read of the stream, to its end.
+
+    Closing it detaches. A start gives ``Started`` first; an end that was taken is ``Ended``, the
+    last.
+
+    Yields:
+        The events of one read, never an empty list.
+    """
     k = K.load()
     policy = _policy(what, heartbeat or 0)
     launch = what if isinstance(what, Launch) else None
@@ -532,9 +544,9 @@ async def _write_once(
             event = K.WriteEvent.answered(
                 got.status,
                 int(got.retry_after or 0),
-                said == "stdin_closed",
-                written,
-                _STDIN_WORDS.get(said, ""),
+                closed=said == "stdin_closed",
+                written=written,
+                error=_STDIN_WORDS.get(said, ""),
             )
             return _Wrote(event, written=written, refused=got)
         try:
@@ -546,10 +558,13 @@ async def _write_once(
     try:
         result = op.answer(data)
     except UNREADABLE:
-        return _Wrote(K.WriteEvent.answered(got.status, 0, False, None, ""), cut=True)
+        return _Wrote(
+            K.WriteEvent.answered(got.status, 0, closed=False, written=None, error=""), cut=True
+        )
     closed = result.closed is True
     return _Wrote(
-        K.WriteEvent.answered(got.status, 0, closed, result.written, ""), written=result.written
+        K.WriteEvent.answered(got.status, 0, closed=closed, written=result.written, error=""),
+        written=result.written,
     )
 
 
@@ -564,8 +579,14 @@ async def write_stdin(
     eof: bool,
     limit: K.Limit,
 ) -> Write:
-    """Write ``data`` at stdin position ``at``. A busy sandbox, a cut and a short write are waited out
-    and sent again from the first byte the sandbox does not hold."""
+    """Write ``data`` at stdin position ``at``.
+
+    A busy sandbox, a cut and a short write are waited out and sent again from the first byte the
+    sandbox does not hold.
+
+    Returns:
+        How the write came out.
+    """
     out = Write()
     length = len(data)
     op: _api.Operation[_api.StdinResult, Never] | None = None

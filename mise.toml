@@ -622,7 +622,7 @@ PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async
 """
 
 [tasks."check:py"]
-description = "beyond-execd: the generated module and the sync client are current, ruff format and lint, no Any/cast/ignore comment, mypy --strict and pyright strict over everything, the programs that must not type-check, and every public type known."
+description = "beyond-execd: the generated module and the sync client are current, ruff format and lint, no Any/cast/ignore comment, mypy --strict and pyright strict over everything, the programs that must not type-check, a docstring for every public name and parameter, and every public type known."
 depends = ["install:py"]
 run = """
 set -e
@@ -636,6 +636,7 @@ python ../tools/sync_twin.py src/beyond_execd/_async src/beyond_execd/_sync --na
 mypy
 pyright
 python typecheck/run.py
+python ../tools/docstrings.py beyond_execd --generated beyond_execd._api --around ../tools/around.py
 pyright --verifytypes beyond_execd --ignoreexternal
 """
 

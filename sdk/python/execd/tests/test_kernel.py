@@ -90,7 +90,7 @@ def test_an_input_longer_than_the_buffer_is_refused_and_the_library_is_unharmed(
 
 def test_a_mark_longer_than_32_is_refused_by_the_codec() -> None:
     with pytest.raises(ProtocolError):
-        K.Frame.started("a" * 33, False)
+        K.Frame.started("a" * 33, stdin=False)
 
 
 def test_every_action_the_kernel_makes_decodes() -> None:
@@ -102,7 +102,7 @@ def test_every_action_the_kernel_makes_decodes() -> None:
     for ev in (
         K.Event.GO,
         K.Event.answered(200, 0),
-        K.Event.frame(K.Frame.started("00ff1a", True)),
+        K.Event.frame(K.Frame.started("00ff1a", stdin=True)),
         K.Event.frame(K.Frame.output(3)),
         K.Event.frame(K.Frame.gap(2)),
         K.Event.frame(K.Frame.shell_exit(1)),
@@ -160,9 +160,12 @@ def test_a_step_costs_microseconds_not_milliseconds() -> None:
 def test_the_frame_encodings_are_the_codec_layout() -> None:
     assert K.Frame.output(5) == b"\2" + struct.pack("<Q", 5)
     assert K.Frame.exit(-1, 9) == b"\5" + struct.pack("<ii", -1, 9)
-    assert K.Frame.started("ab", True) == b"\1\2ab" + b"\0" * 30 + b"\1\0\0"
-    assert K.Frame.started("ab", False, False, True) == b"\1\2ab" + b"\0" * 30 + b"\0\0\1"
-    assert K.Frame.started("ab", False, True) == b"\1\2ab" + b"\0" * 30 + b"\0\1\0"
+    assert K.Frame.started("ab", stdin=True) == b"\1\2ab" + b"\0" * 30 + b"\1\0\0"
+    assert (
+        K.Frame.started("ab", stdin=False, pty=False, key=True)
+        == b"\1\2ab" + b"\0" * 30 + b"\0\0\1"
+    )
+    assert K.Frame.started("ab", stdin=False, pty=True) == b"\1\2ab" + b"\0" * 30 + b"\0\1\0"
 
 
 def test_the_kernel_reads_a_cursor_and_refuses_a_malformed_one() -> None:

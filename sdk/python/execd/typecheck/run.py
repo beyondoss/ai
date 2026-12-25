@@ -1,17 +1,23 @@
-"""``python typecheck/run.py``: pyright and mypy over ``wrong.py``. Each must report an error on every
-line marked ``# wrong`` and on no other."""
+"""``python typecheck/run.py``: pyright and mypy over ``wrong.py``.
+
+Each must report an error on every line marked ``# wrong`` and on no other. On a line marked
+``# wrong: name`` the message must say ``name``.
+"""
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import msgspec
 from readme import PREAMBLE, blocks
 
 HERE = Path(__file__).resolve().parent
+_MARK = re.compile(r"# wrong(?:: (?P<name>\w+))?$")
 
 
 class _Position(msgspec.Struct):
@@ -26,6 +32,7 @@ class _Diagnostic(msgspec.Struct):
     file: str
     severity: str
     range: _Range
+    message: str
 
 
 class _Pyright(msgspec.Struct):
@@ -36,6 +43,7 @@ class _Mypy(msgspec.Struct):
     file: str
     line: int
     severity: str
+    message: str
 
 
 def _run(*command: str) -> str:
@@ -45,36 +53,48 @@ def _run(*command: str) -> str:
     return done.stdout
 
 
-def _pyright(target: Path) -> set[int]:
+def _pyright(target: Path) -> dict[int, str]:
     out = _run(
         sys.executable, "-m", "pyright", "--outputjson", "--pythonpath", sys.executable, str(target)
     )
     found = msgspec.json.decode(out, type=_Pyright).diagnostics
-    return {d.range.start.line + 1 for d in found if d.severity == "error"}
+    return _by_line((d.range.start.line + 1, d.message) for d in found if d.severity == "error")
 
 
-def _mypy(target: Path) -> set[int]:
+def _mypy(target: Path) -> dict[int, str]:
     out = _run(sys.executable, "-m", "mypy", "--output=json", str(target))
     found = [
         msgspec.json.decode(line, type=_Mypy) for line in out.splitlines() if line.startswith("{")
     ]
-    return {d.line for d in found if d.severity == "error" and d.file.endswith(target.name)}
+    return _by_line(
+        (d.line, d.message) for d in found if d.severity == "error" and d.file.endswith(target.name)
+    )
+
+
+def _by_line(said: Iterable[tuple[int, str]]) -> dict[int, str]:
+    lines: dict[int, str] = {}
+    for line, message in said:
+        lines[line] = f"{lines.get(line, '')}\n{message}"
+    return lines
 
 
 def main() -> None:
     target = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "wrong.py"
-    wrong = {
-        n for n, line in enumerate(target.read_text().splitlines(), 1) if line.endswith("# wrong")
-    }
+    marks = (_MARK.search(line) for line in target.read_text().splitlines())
+    wrong = {n: mark["name"] for n, mark in enumerate(marks, 1) if mark}
     failed = False
     for name, check in (("pyright", _pyright), ("mypy", _mypy)):
         errors = check(target)
-        for line in sorted(wrong - errors):
+        refused = wrong.keys() & errors.keys()
+        for line in sorted(wrong.keys() - errors.keys()):
             print(f"{name}: {target.name}:{line} type-checks and must not")
-        for line in sorted(errors - wrong):
+        for line in sorted(errors.keys() - wrong.keys()):
             print(f"{name}: {target.name}:{line} is refused and is right")
-        failed |= errors != wrong
-        print(f"{name}: {len(wrong & errors)} of {len(wrong)} wrong programs refused")
+        unnamed = [n for n in sorted(refused) if wrong[n] and f'"{wrong[n]}"' not in errors[n]]
+        for line in unnamed:
+            print(f"{name}: {target.name}:{line} does not name {wrong[line]!r}: {errors[line]}")
+        failed |= errors.keys() != wrong.keys() or bool(unnamed)
+        print(f"{name}: {len(refused)} of {len(wrong)} wrong programs refused")
     failed |= _readme()
     raise SystemExit(1 if failed else 0)
 

@@ -2,8 +2,8 @@
 
 The library is ``crates/job-client-ffi`` built as a ``cdylib``: the same function the Rust SDK links and
 the TypeScript SDK runs as WASM, behind one integer ABI (``crates/job-client-ffi/src/codec.rs``). This
-file is its codec: bytes in, bytes out. It decides nothing. ``_held.py`` does the I/O the kernel's
-actions name.
+file is its codec: bytes in, bytes out. It decides nothing. ``_async/follow.py`` does the I/O the
+kernel's actions name.
 
 A wheel carries the library in ``_native/``; a source checkout builds it with ``mise run build:py-kernel``.
 A library that is missing, or whose ABI is not the one this codec speaks, is an ``ImportError`` at first
@@ -104,7 +104,7 @@ class Frame:
         return b"\0" + _mark(mark) + struct.pack("<Q", from_)
 
     @staticmethod
-    def started(mark: str, stdin: bool, pty: bool = False, key: bool = False) -> bytes:
+    def started(mark: str, *, stdin: bool, pty: bool = False, key: bool = False) -> bytes:
         return b"\1" + _mark(mark) + bytes([stdin, pty, key])
 
     @staticmethod
@@ -171,10 +171,17 @@ class WriteEvent:
 
     @staticmethod
     def answered(
-        status: int, retry_after_s: int, closed: bool, written: int | None, error: str
+        status: int, retry_after_s: int, *, closed: bool, written: int | None, error: str
     ) -> bytes:
-        """An answer. ``error`` is the ``error`` text of a refusal's JSON body (empty when it has none): the
-        kernel reads it. Kept within the buffer: the longest text the endpoint writes is far shorter."""
+        """An answer.
+
+        ``error`` is the ``error`` text of a refusal's JSON body (empty when it has none): the
+        kernel reads it. Kept within the buffer: the longest text the endpoint writes is far
+        shorter.
+
+        Returns:
+            The event, encoded for the kernel.
+        """
         head = struct.pack("<BHIBB", 1, status, retry_after_s, 0, closed)
         found = b"\0" if written is None else b"\1" + struct.pack("<Q", written)
         return head + found + error.encode("utf-8")[:64]
@@ -566,10 +573,17 @@ class Kernel:
         sandbox_id: str,
         ours: str,
     ) -> str:
-        """Whose word a refusal is: the backend's own answer that the sandbox is gone (``"sandbox_gone"``),
-        Beyond's front saying the session has ended (``"session_ended"``), or neither (``"none"``). The kernel's
-        ``authority``, proven; this only encodes the parsed fields. A field longer than the call's buffer holds is
-        none of the answers the kernel recognises, so the answer is not authoritative: it fails closed."""
+        """Say whose word a refusal is.
+
+        The backend's own answer that the sandbox is gone (``"sandbox_gone"``), Beyond's front
+        saying the session has ended (``"session_ended"``), or neither (``"none"``). The kernel's
+        ``authority``, proven; this only encodes the parsed fields. A field longer than the call's
+        buffer holds is none of the answers the kernel recognises, so the answer is not
+        authoritative: it fails closed.
+
+        Returns:
+            ``"sandbox_gone"``, ``"session_ended"`` or ``"none"``.
+        """
         fields = [f.encode("utf-8") for f in (message, code_text, sandbox_id, ours)]
         if any(len(f) > MAX_FIELD for f in fields):
             return "none"
@@ -589,9 +603,7 @@ class Kernel:
     def decode_cursor(self, cursor: str) -> tuple[str, str, str, int]:
         """The (scope, id, mark, offset) a cursor names, read by the kernel; anything else is refused."""
         r = _Rd(self._call("jc_decode_cursor", cursor.encode("utf-8")))
-        out: list[str] = []
-        for _ in range(3):
-            out.append(r.take_bytes(r.u8()).decode("ascii"))
+        out = [r.take_bytes(r.u8()).decode("ascii") for _ in range(3)]
         return out[0], out[1], out[2], r.take("<Q")
 
 
@@ -638,8 +650,10 @@ def wait_s(until_ms: int, deadline_ms: int | None = None) -> float:
 
 
 class Limit:
-    """The caller's timeout, on the shell's clock. The kernel's `Deadline` event is what ends a handle;
-    this only says when the shell sends it."""
+    """The caller's timeout, on the shell's clock.
+
+    The kernel's `Deadline` event is what ends a handle; this only says when the shell sends it.
+    """
 
     __slots__ = ("ends_ms",)
 
@@ -655,8 +669,14 @@ class Limit:
         return None if self.ends_ms is None else self.ends_ms / 1000
 
     def server_wait_ms(self) -> int:
-        """How long the sandbox may wait on a stdin write: a little less than is left, so that its
-        answer, which says how much was taken, arrives before this side stops listening."""
+        """How long the sandbox may wait on a stdin write.
+
+        A little less than is left, so that its answer, which says how much was taken, arrives
+        before this side stops listening.
+
+        Returns:
+            The time in milliseconds.
+        """
         if self.ends_ms is None:
             return STDIN_WAIT_MS
         left = max(self.ends_ms - now_ms(), 0)
@@ -695,8 +715,13 @@ def end_of(code: int, signal: int | None, ended: int | None) -> JobEnd:
 
 
 def authority_of(k: Kernel, status: int, body: bytes, ours: str) -> str:
-    """Whose word a refusal is. A body that is not a JSON object, or a field of another type, is a
-    field that is not there."""
+    """Whose word a refusal is.
+
+    A body that is not a JSON object, or a field of another type, is a field that is not there.
+
+    Returns:
+        ``"sandbox_gone"``, ``"session_ended"`` or ``"none"``.
+    """
     try:
         said = msgspec.json.decode(body, type=dict[str, object])
     except UNREADABLE:
@@ -735,8 +760,14 @@ def bad_line(note: str) -> Line:
 
 
 def read_line(line: bytes, decode: Callable[[bytes], _api.Frame], sent_key: str) -> Line:
-    """``line`` for the facts the kernel decides on. Never raises. Which member counts when a line has
-    several is the wire's: an error, the first frames, output, a gap, the shell's exit, the end."""
+    """``line`` for the facts the kernel decides on.
+
+    Never raises. Which member counts when a line has several is the wire's: an error, the first
+    frames, output, a gap, the shell's exit, the end.
+
+    Returns:
+        The frame and what was read from it.
+    """
     if not line.strip():
         return Line(Frame.HEARTBEAT)
     try:
@@ -752,7 +783,9 @@ def _read_frame(said: _api.Frame, sent_key: str) -> Line:
         return Line(Frame.attached(said.attached.mark, said.attached.from_))
     if said.started is not None:
         echoed = bool(sent_key) and said.key == sent_key
-        frame = Frame.started(said.mark or "", said.stdin is True, said.pty is not None, echoed)
+        frame = Frame.started(
+            said.mark or "", stdin=said.stdin is True, pty=said.pty is not None, key=echoed
+        )
         return Line(frame, pid=said.started, name=said.name, run=said.run)
     data = said.stdout if said.stdout is not None else said.stderr
     if data is not None:

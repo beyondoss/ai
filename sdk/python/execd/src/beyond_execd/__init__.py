@@ -3,18 +3,31 @@
     with Sandbox.connect(url, token=token) as sb:
         print(sb.exec(["uname", "-a"], check=True).stdout_text)
 
-``AsyncSandbox`` is the same with ``await``. Every failure is an ``ExecdError``."""
+``AsyncSandbox`` is the same with ``await``. Every failure is an ``ExecdError``.
+"""
 
 from importlib.metadata import version as _version
 
-from ._async.job import AsyncPipedJob, AsyncPtyJob
-from ._async.logs import AsyncLogStream
+from ._args import Duration
+from ._async.files import AsyncFiles
+from ._async.follow import OnReconnecting
+from ._async.job import AsyncJob, AsyncJobStdin, AsyncPipedJob, AsyncPtyJob, Gaps
+from ._async.jobs import AsyncJobs
+from ._async.logs import AsyncLogStream, When
 from ._async.reading import AsyncReading
 from ._async.sandbox import AsyncSandbox
-from ._sync.job import PipedJob, PtyJob
+from ._compat.for_async import AsyncConnecting, AsyncTokenFn
+from ._compat.for_sync import Connecting, TokenFn
+from ._compat.transfer_for_async import AsyncWriteData
+from ._compat.transfer_for_sync import WriteData
+from ._local import LocalPath
+from ._sync.files import Files
+from ._sync.job import Job, JobStdin, PipedJob, PtyJob
+from ._sync.jobs import Jobs
 from ._sync.logs import LogStream
 from ._sync.reading import Reading
 from ._sync.sandbox import Sandbox
+from ._words import EntryKind, FieldType, TruncatedBy
 from .errors import (
     ArchiveConflictError,
     AuthError,
@@ -25,9 +38,11 @@ from .errors import (
     DiskFullError,
     EndedBeforeOutputError,
     EndpointError,
+    ErrorCode,
     ExecdError,
     InvalidQueryError,
     InvalidRequestError,
+    InvalidTypeError,
     JobExistsError,
     JobFailedError,
     JobGoneError,
@@ -108,14 +123,22 @@ from .models import (
 )
 
 __version__ = _version("beyond-execd")
+"""The version of this package."""
 
 __all__ = [
     "ArchiveConflictError",
+    "AsyncConnecting",
+    "AsyncFiles",
+    "AsyncJob",
+    "AsyncJobStdin",
+    "AsyncJobs",
     "AsyncLogStream",
     "AsyncPipedJob",
     "AsyncPtyJob",
     "AsyncReading",
     "AsyncSandbox",
+    "AsyncTokenFn",
+    "AsyncWriteData",
     "AuthError",
     "BusyError",
     "CalculationOp",
@@ -124,17 +147,26 @@ __all__ = [
     "CommandFailedError",
     "ConflictError",
     "ConnectError",
+    "Connecting",
     "DirEntry",
     "DiskFullError",
+    "Duration",
     "EndedBeforeOutputError",
     "EndpointError",
+    "EntryKind",
+    "ErrorCode",
     "ExecResult",
     "ExecdError",
     "Exit",
+    "FieldType",
     "FileStat",
+    "Files",
     "Frame",
+    "Gaps",
     "InvalidQueryError",
     "InvalidRequestError",
+    "InvalidTypeError",
+    "Job",
     "JobEnd",
     "JobExistsError",
     "JobExited",
@@ -146,9 +178,12 @@ __all__ = [
     "JobLost",
     "JobRunningError",
     "JobState",
+    "JobStdin",
+    "Jobs",
     "KeyConflictError",
     "Killed",
     "Listing",
+    "LocalPath",
     "LogCalculation",
     "LogCapped",
     "LogCounts",
@@ -165,6 +200,7 @@ __all__ = [
     "LogValue",
     "NotOfferedError",
     "Notify",
+    "OnReconnecting",
     "OutputLostError",
     "OutputTooLargeError",
     "PartialUploadError",
@@ -203,9 +239,13 @@ __all__ = [
     "SurvivorsError",
     "TerminalStalledError",
     "TimedOut",
+    "TokenFn",
     "TooLargeError",
     "Transfer",
     "TransportError",
+    "TruncatedBy",
     "WaitTimeoutError",
+    "When",
+    "WriteData",
     "__version__",
 ]

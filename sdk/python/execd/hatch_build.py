@@ -35,6 +35,8 @@ def bash() -> str:
 
 
 class NativeKernel(BuildHookInterface[BuilderConfig]):
+    """Builds the native kernel library into the wheel."""
+
     PLUGIN_NAME = "custom"
 
     def initialize(self, version: str, build_data: dict[str, object]) -> None:

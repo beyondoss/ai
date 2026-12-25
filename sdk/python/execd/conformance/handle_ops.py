@@ -47,7 +47,7 @@ def _pty(size: R.PtySize | None) -> PtySize | None:
 
 
 def _notify(to: R.NotifyTo | None) -> Notify | None:
-    return None if to is None else Notify(to.url, to.token)
+    return None if to is None else Notify(to.url, token=to.token)
 
 
 def _started(j: PipedJob | PtyJob | AsyncPipedJob | AsyncPtyJob, pty: PtySize | None) -> Answer:

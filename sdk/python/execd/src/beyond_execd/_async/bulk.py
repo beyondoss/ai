@@ -1,13 +1,16 @@
-"""``upload`` and ``download``: whole trees as a tar over ``/v1/files/archive``."""
+"""What ``upload`` and ``download`` of a sandbox do: whole trees as a tar over ``/v1/files/archive``."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncGenerator, Generator, Sequence
 from typing import Final
 
 from .. import _api
+from .._args import text
 from .._compat import transfer_for_async as transfer
 from .._local import Download, LocalPath, Upload
+from ..errors import InvalidTypeError
 from ..models import Transfer
 from .transport import AsyncTransport
 
@@ -23,61 +26,63 @@ async def _body(first: bytes | None, rest: Generator[bytes]) -> AsyncGenerator[b
         first = await transfer.off_loop(next, rest, None)
 
 
-class AsyncTransferMethods:
-    """``upload`` and ``download`` of a sandbox."""
+def _is_paths(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray))
 
-    _transport: AsyncTransport
 
-    async def upload(self, sources: LocalPath | Sequence[LocalPath], remote_dir: str) -> Transfer:
-        """Copy into the sandbox directory ``remote_dir`` (created if missing): a local
-        directory's contents, or each path of a list under its own name. What has the same name is
-        replaced and the rest is kept: all of it, or nothing. A file where a directory is, or the
-        reverse, is ``ArchiveConflictError``.
+def _local(value: object, name: str) -> None:
+    if not isinstance(value, (str, os.PathLike)):
+        raise InvalidTypeError(f"{name} is a path: a str, or a PathLike")
 
-        The tree is read as it is sent. A local file's ``OSError`` is raised as it is, and nothing
-        is written."""
-        archive = Upload(sources)
-        chunks = archive.chunks()
+
+async def upload(
+    transport: AsyncTransport, sources: LocalPath | Sequence[LocalPath], to: str
+) -> Transfer:
+    """What ``upload`` of a sandbox does."""
+    if isinstance(sources, (str, os.PathLike)):
+        pass
+    elif _is_paths(sources):
+        for source in sources:
+            _local(source, "every source")
+    else:
+        raise InvalidTypeError("sources is a directory, or a list of paths")
+    archive = Upload(sources)
+    chunks = archive.chunks()
+    try:
+        # Before the request: a source that is not there sends nothing.
+        first = await transfer.off_loop(next, chunks, None)
+        body = _body(first, chunks)
         try:
-            # Before the request: a source that is not there sends nothing.
-            first = await transfer.off_loop(next, chunks, None)
-            body = _body(first, chunks)
-            try:
-                await self._transport.upload(
-                    _api.write_archive(path=remote_dir), body, silence=_SILENCE
-                )
-            finally:
-                await body.aclose()
+            await transport.upload(_api.write_archive(path=text(to, "to")), body, silence=_SILENCE)
         finally:
-            chunks.close()
-        return archive.transfer()
+            await body.aclose()
+    finally:
+        chunks.close()
+    return archive.transfer()
 
-    async def download(self, remote_path: str, local_dir: LocalPath) -> Transfer:
-        """Copy ``remote_path`` (a directory's contents, or one file) into ``local_dir``, created if
-        missing. The sandbox is not trusted: nothing is written through a link or outside
-        ``local_dir``, and links that lead out are skipped and listed.
 
-        It is extracted as it arrives. An archive that is damaged or does not arrive whole raises;
-        what was extracted before that stays."""
-        stream = await self._transport.open_stream(
-            _api.read_archive(path=remote_path), silence=_SILENCE
-        )
+async def download(transport: AsyncTransport, path: str, to: LocalPath) -> Transfer:
+    """What ``download`` of a sandbox does."""
+    _local(to, "to")
+    stream = await transport.open_stream(
+        _api.read_archive(path=text(path, "path")), silence=_SILENCE
+    )
+    try:
+        download = await transfer.off_loop(Download, to)
         try:
-            download = await transfer.off_loop(Download, local_dir)
-            try:
-                held: list[bytes] = []
-                size = 0
-                while (chunk := await stream.read()) is not None:
-                    held.append(chunk)
-                    size += len(chunk)
-                    if size >= _BATCH:
-                        await transfer.off_loop(download.feed, b"".join(held))
-                        held.clear()
-                        size = 0
-                if held:
+            held: list[bytes] = []
+            size = 0
+            while (chunk := await stream.read()) is not None:
+                held.append(chunk)
+                size += len(chunk)
+                if size >= _BATCH:
                     await transfer.off_loop(download.feed, b"".join(held))
-                return await transfer.off_loop(download.finish)
-            finally:
-                download.close()
+                    held.clear()
+                    size = 0
+            if held:
+                await transfer.off_loop(download.feed, b"".join(held))
+            return await transfer.off_loop(download.finish)
         finally:
-            await stream.aclose()
+            download.close()
+    finally:
+        await stream.aclose()

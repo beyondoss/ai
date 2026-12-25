@@ -1,5 +1,8 @@
-"""Fails on what turns a type checker off: ``Any``, ``cast`` and a comment that silences a checker or
-the linter. ``python scripts/no_escapes.py PATH...``"""
+"""Fails on what turns a type checker off.
+
+That is ``Any``, ``cast`` and a comment that silences a checker or the linter. ``python
+scripts/no_escapes.py PATH...``
+"""
 
 from __future__ import annotations
 

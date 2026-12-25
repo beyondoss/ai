@@ -1,5 +1,6 @@
-"""The tar subset of FILES-OVER-EXEC.md 5.8: headers for an upload, and a strict reader that is
-pushed a download as it arrives. Pure: no I/O.
+"""The tar subset of FILES-OVER-EXEC.md 5.8.
+
+Headers for an upload, and a strict reader that is pushed a download as it arrives. Pure: no I/O.
 
 The standard library's ``tarfile`` writes and decodes each header (``TarInfo``), but it does not
 read the archive: it pulls from a file, and it takes a damaged header for the end of the archive.
@@ -53,8 +54,13 @@ def pad(size: int) -> bytes:
 
 
 def header(member: Member) -> bytes:
-    """The header of a member, after its ``L``/``K`` members when a name is long. ``name`` is
-    relative, with no trailing slash."""
+    """The header of a member, after its ``L``/``K`` members when a name is long.
+
+    ``name`` is relative, with no trailing slash.
+
+    Returns:
+        The blocks to write before its data.
+    """
     info = tarfile.TarInfo(member.name.decode(_ENCODING, _ERRORS))
     info.type = member.kind
     info.mode = member.mode & 0o777
@@ -78,7 +84,7 @@ class _Overrides:
 
 
 def _pax(text: bytes, into: _Overrides) -> None:
-    """``LEN KEY=VALUE\\n`` records."""
+    r"""``LEN KEY=VALUE\\n`` records."""
     at = 0
     while at < len(text):
         space = text.find(b" ", at)

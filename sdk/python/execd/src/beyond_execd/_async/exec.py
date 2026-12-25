@@ -1,4 +1,4 @@
-"""Commands that end with their request: ``exec``, ``shell`` and ``stream``."""
+"""Commands that end with their request: what ``exec``, ``shell`` and ``stream`` of a sandbox do."""
 
 from __future__ import annotations
 
@@ -7,14 +7,21 @@ import math
 import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Final
 
 import msgspec
 
 from .. import _api
-from .._args import Duration, command, seconds
+from .._args import Duration, command, environment, is_a, seconds, text
 from .._compat import for_async as compat
-from ..errors import InvalidRequestError, ProtocolError, TooLargeError, TransportError
+from ..errors import (
+    InvalidRequestError,
+    InvalidTypeError,
+    ProtocolError,
+    TooLargeError,
+    TransportError,
+)
 from ..models import (
     ExecResult,
     Exit,
@@ -38,8 +45,11 @@ _GRACE: Final = 30.0
 
 
 @dataclass(frozen=True, slots=True)
-class _Call:
-    """A command made into a request. (Its ``repr`` shows no body, so no environment.)"""
+class Call:
+    """A command made into a request.
+
+    (Its ``repr`` shows no body, so no environment.)
+    """
 
     op: _api.Operation[_api.ExecResult, _api.Frame]
     argv: tuple[str, ...]
@@ -54,12 +64,22 @@ def _base64(data: bytes) -> str:
     return binascii.b2a_base64(data, newline=False).decode("ascii")
 
 
+def _bytes(stdin: bytes | str) -> bytes:
+    if isinstance(stdin, str):
+        return stdin.encode()
+    if not is_a(stdin, (bytes, bytearray, memoryview)):
+        stdin = b""
+        raise InvalidTypeError("stdin is bytes or a str")
+    return bytes(memoryview(stdin))
+
+
 def _operation(
     argv: tuple[str, ...],
     cwd: str | None,
     env: Mapping[str, str] | None,
     stdin: bytes | str | None,
     timeout: float | None,
+    *,
     stream: bool,
 ) -> _api.Operation[_api.ExecResult, _api.Frame]:
     try:
@@ -68,10 +88,8 @@ def _operation(
                 command=argv[0],
                 args=list(argv[1:]),
                 cwd=cwd,
-                env=dict(env) if env else None,
-                stdin=None
-                if stdin is None
-                else _base64(stdin.encode() if isinstance(stdin, str) else stdin),
+                env=environment(env),
+                stdin=None if stdin is None else _base64(_bytes(stdin)),
                 timeout_ms=None if timeout is None else math.ceil(timeout * 1000),
                 stream=True if stream else None,
             )
@@ -83,24 +101,46 @@ def _operation(
         env = stdin = None
 
 
-async def _call(
+async def prepare(
     argv: list[str] | tuple[str, ...],
     cwd: str | None,
     env: Mapping[str, str] | None,
     stdin: bytes | str | None,
     timeout: Duration | None,
-) -> _Call:
+) -> Call:
+    """``exec``'s command made into a request. Nothing is sent."""
     try:
         words = command(argv)
         limit = seconds(timeout, "timeout")
         has_env = bool(env)
-        if stdin is not None and len(stdin) > LARGE:
-            op = await compat.run_in_thread(_operation, words, cwd, env, stdin, limit, False)
+        if cwd is not None:
+            text(cwd, "cwd")
+        if stdin is not None and is_a(stdin, (str, bytes)) and len(stdin) > LARGE:
+            op = await compat.run_in_thread(
+                partial(_operation, words, cwd, env, stdin, limit, stream=False)
+            )
         else:
-            op = _operation(words, cwd, env, stdin, limit, False)
-        return _Call(op, words, limit, has_env)
+            op = _operation(words, cwd, env, stdin, limit, stream=False)
+        return Call(op, words, limit, has_env)
     finally:
         env = stdin = None
+
+
+def prepare_stream(
+    argv: list[str] | tuple[str, ...],
+    cwd: str | None,
+    env: Mapping[str, str] | None,
+    timeout: Duration | None,
+) -> Call:
+    """``stream``'s command made into a request. Nothing is sent."""
+    try:
+        words = command(argv)
+        limit = seconds(timeout, "timeout")
+        if cwd is not None:
+            text(cwd, "cwd")
+        return Call(_operation(words, cwd, env, None, limit, stream=True), words, limit, bool(env))
+    finally:
+        env = None
 
 
 def _processes(
@@ -149,7 +189,7 @@ async def _frames(stream: AsyncStream[_api.Frame]) -> AsyncGenerator[Frame]:
 
 
 @compat.contextmanager
-async def _streaming(transport: AsyncTransport, call: _Call) -> AsyncGenerator[AsyncReading[Frame]]:
+async def streaming(transport: AsyncTransport, call: Call) -> AsyncGenerator[AsyncReading[Frame]]:
     deadline = call.deadline()
     if call.has_env:
         await transport.prove(deadline)
@@ -164,84 +204,20 @@ async def _streaming(transport: AsyncTransport, call: _Call) -> AsyncGenerator[A
             await frames.aclose()
 
 
-class AsyncExecMethods:
-    """``exec``, ``shell`` and ``stream`` of a sandbox."""
-
-    _transport: AsyncTransport
-
-    async def exec(
-        self,
-        argv: list[str] | tuple[str, ...],
-        *,
-        cwd: str | None = None,
-        env: Mapping[str, str] | None = None,
-        stdin: bytes | str | None = None,
-        timeout: Duration | None = None,
-        check: bool = False,
-    ) -> ExecResult:
-        """Run a program and wait for it. ``argv`` is the program and its arguments: no shell reads
-        them (``shell`` does).
-
-        A command that fails is a result, not an exception, unless ``check`` is set. ``timeout``
-        kills it in the sandbox; the result then has ``timed_out``. No more than 16 MiB of output
-        is returned: more is ``TooLargeError``, after the command ran."""
-        try:
-            call = await _call(argv, cwd, env, stdin, timeout)
-        finally:
-            env = stdin = None
-        return await self._run(call, check)
-
-    async def shell(
-        self,
-        script: str,
-        *,
-        cwd: str | None = None,
-        env: Mapping[str, str] | None = None,
-        stdin: bytes | str | None = None,
-        timeout: Duration | None = None,
-        check: bool = False,
-    ) -> ExecResult:
-        """``exec`` of ``sh -c script``: pipes, ``&&`` and globs work."""
-        try:
-            call = await _call(("sh", "-c", script), cwd, env, stdin, timeout)
-        finally:
-            env = stdin = None
-        return await self._run(call, check)
-
-    async def _run(self, call: _Call, check: bool) -> ExecResult:
-        deadline = call.deadline()
-        if call.has_env:
-            await self._transport.prove(deadline)
-        answer = await self._transport.send(call.op, deadline=deadline, cap=_MAX_BODY)
-        if len(answer.stdout) + len(answer.stderr) > MAX_OUTPUT:
-            raise TooLargeError("the command ran, and its output is over 16 MiB")
-        result = ExecResult(
-            argv=call.argv,
-            exit_code=answer.exit_code,
-            stdout=answer.stdout,
-            stderr=answer.stderr,
-            timed_out=bool(answer.timed_out),
-            background=_processes(answer.background),
-        )
-        return result.check() if check else result
-
-    def stream(
-        self,
-        argv: list[str] | tuple[str, ...],
-        *,
-        cwd: str | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout: Duration | None = None,
-    ) -> compat.AbstractAsyncContextManager[AsyncReading[Frame]]:
-        """Run a program and read what it writes as it writes it. Leaving the block kills it.
-
-        The last frame is ``Exit``, ``Killed`` or ``TimedOut``; a stream that ends without one is
-        a ``TransportError``."""
-        try:
-            words = command(argv)
-            limit = seconds(timeout, "timeout")
-            op = _operation(words, cwd, env, None, limit, True)
-            call = _Call(op, words, limit, bool(env))
-        finally:
-            env = None
-        return _streaming(self._transport, call)
+async def run(transport: AsyncTransport, call: Call, *, check: bool) -> ExecResult:
+    """Send a prepared command and wait for its result."""
+    deadline = call.deadline()
+    if call.has_env:
+        await transport.prove(deadline)
+    answer = await transport.send(call.op, deadline=deadline, cap=_MAX_BODY)
+    if len(answer.stdout) + len(answer.stderr) > MAX_OUTPUT:
+        raise TooLargeError("the command ran, and its output is over 16 MiB")
+    result = ExecResult(
+        argv=call.argv,
+        exit_code=answer.exit_code,
+        stdout=answer.stdout,
+        stderr=answer.stderr,
+        timed_out=bool(answer.timed_out),
+        background=_processes(answer.background),
+    )
+    return result.check() if check else result
