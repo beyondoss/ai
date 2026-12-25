@@ -454,6 +454,7 @@ _STDIN_WORDS = {
     "no_stdin": "the job has no stdin",
     "terminal_hung_up": "the terminal hung up",
     "stdin_closed": "stdin is closed",
+    "stale_writer": "another writer has the job's stdin",
 }
 
 

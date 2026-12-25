@@ -31,7 +31,7 @@ from .errors import UNREADABLE, ProtocolError
 from .models import JobEnd, JobExited, JobKilled, JobLost
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 9
+ABI_VERSION = 10
 #: Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 96
@@ -76,8 +76,10 @@ WRITE_FAULTS = (
     "sandbox_gone",
     "session_ended",
     "cancelled",
+    "stale",
+    "not_offered",
 )
-_WSTATE = 29
+_WSTATE = 40
 
 _LIB_NAMES = {
     "linux": "libjob_client_ffi.so",
@@ -184,7 +186,8 @@ class WriteEvent:
         """
         head = struct.pack("<BHIBB", 1, status, retry_after_s, 0, closed)
         found = b"\0" if written is None else b"\1" + struct.pack("<Q", written)
-        return head + found + error.encode("utf-8")[:64]
+        # No fence: only a take is answered with one, and this client sends none.
+        return head + found + b"\0" + error.encode("utf-8")[:64]
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,7 +526,8 @@ class Kernel:
 
     def write_state(self, at: int, end: int) -> bytes:
         """A stdin write of the stream positions ``at`` to ``end``, not yet sent."""
-        return self._call("jc_write_state", struct.pack("<QQ", at, end))
+        # The position is known, no take is owed and no fence is held.
+        return self._call("jc_write_state", struct.pack("<BQQBB", 1, at, end - at, 0, 0))
 
     def write_step(
         self, state: bytes, event: bytes, now_ms: int, draw: int
@@ -536,6 +540,7 @@ class Kernel:
             tag = r.u8()
             if tag == 0:
                 actions.append(WriteSend(r.take("<Q")))
+                r.take_bytes(9)  # the fence, never one: see `write_state`
             elif tag == 1:
                 actions.append(WriteSleep(r.take("<Q")))
             elif tag == 2:
