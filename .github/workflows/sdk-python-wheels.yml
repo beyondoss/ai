@@ -1,5 +1,5 @@
 name: Python SDK wheels
-# Builds beyond-sandbox's platform wheels: the pure-Python package plus the job client's kernel
+# Builds beyond-execd's platform wheels: the pure-Python package plus the job client's kernel
 # (crates/job-client-ffi, proven in Verus) as a native library that Python loads with ctypes. The library needs
 # no CPython ABI, so each platform gets one `py3-none-<platform>` wheel, not one per Python version. There is no
 # sdist and no pure-Python fallback: a platform with no wheel fails to install.
@@ -13,7 +13,7 @@ name: Python SDK wheels
 on:
   pull_request:
     paths:
-      - "sdk/python/sandbox/**"
+      - "sdk/python/execd/**"
       - "crates/job-client/**"
       - "crates/job-client-ffi/**"
       - ".github/workflows/sdk-python-wheels.yml"
@@ -48,8 +48,8 @@ jobs:
         shell: bash
         run: |
           VERSION=${GITHUB_REF_NAME#sdk/python/v}
-          sed -i.bak "s/^version = .*/version = \"$VERSION\"/" sdk/python/sandbox/pyproject.toml
-          rm sdk/python/sandbox/pyproject.toml.bak
+          sed -i.bak "s/^version = .*/version = \"$VERSION\"/" sdk/python/execd/pyproject.toml
+          rm sdk/python/execd/pyproject.toml.bak
       # macOS and Windows build on the runner, which has rustup; Linux builds in a container, which installs it.
       - name: Install the pinned compiler
         if: runner.os != 'Linux'
@@ -57,7 +57,7 @@ jobs:
         run: rustup toolchain install "$(cat crates/job-client-ffi/toolchain)" --profile minimal
       - uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: sdk/python/sandbox
+          package-dir: sdk/python/execd
           output-dir: wheelhouse
         env:
           CIBW_BUILD: ${{ matrix.build }}
@@ -80,7 +80,7 @@ jobs:
     steps:
       - run: test "${{ needs.wheel.result }}" = success
   publish:
-    name: publish beyond-sandbox
+    name: publish beyond-execd
     needs: wheels
     if: startsWith(github.ref, 'refs/tags/sdk/python/v')
     runs-on: ubuntu-24.04
