@@ -4,7 +4,7 @@ Run commands, move files and keep long-running jobs in a sandbox that runs
 [`execd`](https://github.com/beyondoss/ai/tree/main/crates/execd), from TypeScript.
 
 This package does not create or delete sandboxes. That is the
-[Beyond SDK](https://github.com/beyondoss/sdk), which is not released yet.
+[Beyond SDK](https://github.com/beyondoss/sdk).
 
 ## Install
 
