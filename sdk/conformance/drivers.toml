@@ -15,13 +15,13 @@ run = "node sdk/ts/sandbox/dist/driver.mjs"
 
 [[driver]]
 name = "python"
-build = "crates/job-client-ffi/build-native.sh"
-run = "env PYTHONPATH=sdk/python/sandbox/src python3 -m beyond_sandbox.driver"
+build = "crates/job-client-ffi/build-native.sh && uv sync -q --locked --project sdk/python/execd"
+run = "env PYTHONPATH=sdk/python/execd sdk/python/execd/.venv/bin/python -m conformance"
 
 [[driver]]
 name = "python-async"
-build = "crates/job-client-ffi/build-native.sh"
-run = "env PYTHONPATH=sdk/python/sandbox/src python3 -m beyond_sandbox.driver --async"
+build = "crates/job-client-ffi/build-native.sh && uv sync -q --locked --project sdk/python/execd"
+run = "env PYTHONPATH=sdk/python/execd sdk/python/execd/.venv/bin/python -m conformance --async"
 
 # The MCP server, through a real MCP session: the driver spawns `sandbox-mcp` (built beside it) and
 # implements each op by calling its tools. `exec_stream` has no tool and is
