@@ -191,7 +191,7 @@ def test_stat_list_and_delete(execd_url: str, tmp_path: Path) -> None:
 def test_search_and_mkdir(execd_url: str, tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("one\nTODO two\nthree\n")
     with Sandbox.connect(execd_url) as sb:
-        got = sb.files.search(str(tmp_path), "todo", ignore_case=True, before=1)
+        got = sb.files.search("todo", path=str(tmp_path), ignore_case=True, before=1)
         assert [(m.path, m.line, m.is_match) for m in got.matches] == [
             ("a.py", 1, False),
             ("a.py", 2, True),

@@ -296,9 +296,9 @@ class AsyncFiles:
 
     async def search(
         self,
-        path: str,
         pattern: str,
         *,
+        path: str,
         literal: bool = False,
         ignore_case: bool = False,
         glob: str | None = None,

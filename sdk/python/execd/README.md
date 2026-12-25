@@ -81,7 +81,7 @@ sb.files.write("/tmp/demo/notes.txt", "one\ntwo\n")
 
 for entry in sb.files.list("/tmp/demo").entries:
     print(entry)
-for match in sb.files.search("two", "/tmp/demo").matches:
+for match in sb.files.search("two", path="/tmp/demo").matches:
     print(match)
 ```
 

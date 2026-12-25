@@ -106,7 +106,7 @@ def right_files(sb: Sandbox) -> None:
     if found is not None:
         found.mtime.year.bit_length()
     sb.files.list("a", depth=2).entries[0].path.upper()
-    sb.files.search("a", "x").matches[0].line.bit_length()
+    sb.files.search("x", path="a").matches[0].line.bit_length()
     sb.files.delete("a", recursive=True)
     sb.upload("dir", "/w").files.bit_length()
     sb.upload([Path("a"), Path("b")], "/w")
@@ -132,6 +132,7 @@ def files_are_typed(sb: Sandbox) -> None:
     _ = sb.files.stat("a").size  # wrong
     sb.files.read_bytes("a", 1)  # wrong
     sb.files.list("a").sort()  # wrong
+    sb.files.search("x", "a")  # wrong
     sb.files.read("a").decode()  # wrong
     sb.files.open("a").read()  # wrong
     sb.upload(b"dir", "/w")  # wrong
