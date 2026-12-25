@@ -30,10 +30,12 @@ from beyond_execd import (
     _api,
 )
 from beyond_execd._async import exec as async_exec
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.job import AsyncJob
 from beyond_execd._async.transport import AsyncTransport
 from beyond_execd._endpoint import Endpoint
 from beyond_execd._sync import exec as sync_exec
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.job import Job
 from beyond_execd._sync.transport import Transport
 
@@ -62,13 +64,13 @@ def lines(*sent: bytes) -> Handler:
 
 
 def both(handler: Handler, sync: Callable[[Sandbox], object], kind: type[BaseException]) -> None:
-    with fake(handler) as server, Sandbox(Transport(server.url)) as sb, pytest.raises(kind):
+    with fake(handler) as server, Sandbox(Transport(Direct(server.url))) as sb, pytest.raises(kind):
         sync(sb)
 
 
 def waits(handler: Handler, kind: type[BaseException]) -> None:
     with fake(handler) as server:
-        transport = Transport(server.url)
+        transport = Transport(Direct(server.url))
         with Sandbox(transport), pytest.raises(kind):
             Job(transport, "default", "j", mark="ab12").wait(timeout=5)
     both_async(handler, "wait", kind)
@@ -76,7 +78,7 @@ def waits(handler: Handler, kind: type[BaseException]) -> None:
 
 def both_async(handler: Handler, call: str, kind: type[BaseException]) -> None:
     async def run(url: str) -> None:
-        transport = AsyncTransport(url)
+        transport = AsyncTransport(AsyncDirect(url))
         async with AsyncSandbox(transport) as sb:
             if call == "exec":
                 await sb.exec(["x"])
@@ -103,7 +105,7 @@ def both_async(handler: Handler, call: str, kind: type[BaseException]) -> None:
 )
 def test_retry_after_is_ascii_digits_capped_at_a_day(said: str, taken: float | None) -> None:
     handler = answers(error_body("overloaded"), 429, (f"Retry-After: {said}",))
-    with fake(handler) as server, Sandbox(Transport(server.url)) as sb:
+    with fake(handler) as server, Sandbox(Transport(Direct(server.url))) as sb:
         with pytest.raises(ExecdError) as e:
             sb.exec(["x"])
         assert e.value.retry_after == taken
@@ -165,7 +167,7 @@ def _slow_token() -> str:
 def test_a_start_counts_the_token_function_and_then_sends_nothing() -> None:
     with fake(ok_exec) as server:
         with (
-            Sandbox(Transport(server.url, token=_slow_token)) as sb,
+            Sandbox(Transport(Direct(server.url, token=_slow_token))) as sb,
             pytest.raises(RequestTimeoutError),
         ):
             sb.jobs.start(["x"], timeout=0.3)
@@ -174,7 +176,7 @@ def test_a_start_counts_the_token_function_and_then_sends_nothing() -> None:
 
 def test_an_async_start_cuts_the_token_function() -> None:
     async def run(url: str) -> float:
-        async with AsyncSandbox(AsyncTransport(url, token=_slow_token)) as sb:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(url, token=_slow_token))) as sb:
             began = time.monotonic()
             with pytest.raises(RequestTimeoutError):
                 await sb.jobs.start(["x"], timeout=0.3)
@@ -190,12 +192,12 @@ def test_an_exec_counts_the_token_function(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(async_exec, "_GRACE", 0.0)
 
     async def run(url: str) -> None:
-        async with AsyncSandbox(AsyncTransport(url, token=_slow_token)) as sb:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(url, token=_slow_token))) as sb:
             await sb.exec(["x"], timeout=0.3)
 
     with fake(ok_exec) as server:
         with (
-            Sandbox(Transport(server.url, token=_slow_token)) as sb,
+            Sandbox(Transport(Direct(server.url, token=_slow_token))) as sb,
             pytest.raises(RequestTimeoutError),
         ):
             sb.exec(["x"], timeout=0.3)
@@ -213,7 +215,7 @@ def test_a_start_and_a_write_do_not_wait_past_their_time_for_the_proof() -> None
     """The one request that proves ``/v1`` is never answered."""
 
     async def run(url: str) -> None:
-        transport = AsyncTransport(url)
+        transport = AsyncTransport(AsyncDirect(url))
         async with AsyncSandbox(transport) as sb:
             with pytest.raises(RequestTimeoutError):
                 await sb.jobs.start(["x"], timeout=0.5)
@@ -224,7 +226,7 @@ def test_a_start_and_a_write_do_not_wait_past_their_time_for_the_proof() -> None
 
     with fake(_mute) as server:
         began = time.monotonic()
-        transport = Transport(server.url)
+        transport = Transport(Direct(server.url))
         with Sandbox(transport) as sb:
             with pytest.raises(RequestTimeoutError):
                 sb.jobs.start(["x"], timeout=0.5)
@@ -266,7 +268,7 @@ def test_a_forked_child_finds_stdin_free() -> None:
             conn.answer(b'{"written":1,"closed":false}')
         return True
 
-    with fake(writes) as server, contextlib.closing(Transport(server.url)) as transport:
+    with fake(writes) as server, contextlib.closing(Transport(Direct(server.url))) as transport:
         job = Job(transport, "default", "j", mark="ab12", fresh_stdin=True)
 
         def held() -> None:
@@ -289,7 +291,7 @@ def _waits(conn: Conn, seen: Seen) -> bool:
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_a_child_reading_the_parents_stream_is_not_told_it_ended() -> None:
-    with fake(_waits) as server, contextlib.closing(Transport(server.url)) as transport:
+    with fake(_waits) as server, contextlib.closing(Transport(Direct(server.url))) as transport:
         op = _api.exec_(_api.ExecRequest(command="x", stream=True))
         with transport.stream(op) as stream:
             assert stream.next_frame() is not None
@@ -314,7 +316,7 @@ def test_the_async_client_works_under_a_second_loop_and_in_two_at_once() -> None
         return first + (await sb.exec(["x"])).stdout
 
     with fake(ok_exec) as server:
-        sb = AsyncSandbox(AsyncTransport(server.url))
+        sb = AsyncSandbox(AsyncTransport(AsyncDirect(server.url)))
         assert asyncio.run(once(sb, False)) == b"hihi"
         assert asyncio.run(once(sb, False)) == b"hihi"
         got: list[bytes] = []
@@ -352,7 +354,7 @@ def test_no_generated_request_shows_a_secret() -> None:
 
 def test_a_cancelled_read_of_a_stream_is_not_taken_for_its_end() -> None:
     async def run(url: str) -> None:
-        async with AsyncSandbox(AsyncTransport(url)) as sb, sb.stream(["x"]) as frames:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(url))) as sb, sb.stream(["x"]) as frames:
             assert await anext(frames) == Stdout(b"x")
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(frames), 0.2)
@@ -372,7 +374,7 @@ def test_loopback_never_goes_through_the_environments_proxy(
     host: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def run(url: str) -> None:
-        async with AsyncSandbox(AsyncTransport(url, token="tok")) as sb:
+        async with AsyncSandbox(AsyncTransport(AsyncDirect(url, token="tok"))) as sb:
             await sb.exec(["x"])
 
     with fake(ok_exec) as proxy, fake(ok_exec) as server:
@@ -382,7 +384,7 @@ def test_loopback_never_goes_through_the_environments_proxy(
         monkeypatch.setenv("HTTP_PROXY", proxy.url)
         monkeypatch.setenv("ALL_PROXY", proxy.url)
         url = f"http://{host}:{server.port}/"
-        with Sandbox(Transport(url, token="tok")) as sb:
+        with Sandbox(Transport(Direct(url, token="tok"))) as sb:
             sb.exec(["x"])
         asyncio.run(run(url))
         assert proxy.requests == []
@@ -408,13 +410,15 @@ def test_what_is_loopback(url: str, pattern: str | None) -> None:
 LEFTOVERS = """
 import asyncio, gc, sys
 from beyond_execd import AsyncSandbox, Sandbox
+from beyond_execd._async.front import AsyncDirect
+from beyond_execd._sync.front import Direct
 from beyond_execd._async.transport import AsyncTransport
 from beyond_execd._sync.transport import Transport
 
 url = sys.argv[1]
-never_closed = Sandbox(Transport(url))
+never_closed = Sandbox(Transport(Direct(url)))
 never_closed.exec(["x"])
-dropped = Sandbox(Transport(url))
+dropped = Sandbox(Transport(Direct(url)))
 dropped.exec(["x"])
 del dropped
 gc.collect()
@@ -422,12 +426,12 @@ gc.collect()
 async def use(sb):
     await sb.exec(["x"])
 
-kept = AsyncSandbox(AsyncTransport(url))
+kept = AsyncSandbox(AsyncTransport(AsyncDirect(url)))
 asyncio.run(use(kept))
 asyncio.run(use(kept))
 
 async def drop():
-    await use(AsyncSandbox(AsyncTransport(url)))
+    await use(AsyncSandbox(AsyncTransport(AsyncDirect(url))))
     gc.collect()
     await asyncio.sleep(0.05)
 

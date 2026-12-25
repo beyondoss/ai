@@ -46,6 +46,10 @@ def _loopback(host: str) -> str | None:
     return f"all://{host}"
 
 
+#: What ``_loopback`` gives for the usual names of this machine.
+LOOPBACKS = frozenset({"all://localhost", "all://127.0.0.1", "all://[::1]"})
+
+
 class Endpoint:
     """The sandbox's exec URL. The routes are beside it."""
 

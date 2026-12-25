@@ -38,7 +38,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from fake import Conn, Fake, Seen
 
 from beyond_execd import AsyncSandbox, Sandbox
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 ONE = b'{"exit_code":0,"stdout":"%s","stderr":""}' % base64.b64encode(b"x" * 20000)
@@ -205,7 +207,7 @@ class Others:
 def interrupts(scheme: str, kind: str, threads: int, hits: int, seconds: float) -> bool:
     url, process = server(scheme)
     gate = Gate(f"{scheme} {kind} {threads} thread(s)")
-    sb = Sandbox(Transport(url, token="t"))
+    sb = Sandbox(Transport(Direct(url, token="t")))
     others = Others(sb, kind, threads - 1)
     began = time.perf_counter()
     for _ in range(50):
@@ -297,7 +299,7 @@ def interrupts(scheme: str, kind: str, threads: int, hits: int, seconds: float) 
 
 async def cancels(scheme: str, rounds: int) -> bool:
     url, process = server(scheme)
-    sb = AsyncSandbox(AsyncTransport(url, token="t"))
+    sb = AsyncSandbox(AsyncTransport(AsyncDirect(url, token="t")))
 
     async def one(kind: str) -> None:
         if kind == "stream":

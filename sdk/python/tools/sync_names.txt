@@ -19,3 +19,5 @@ AsyncPtyJob PtyJob
 AsyncTokenFn TokenFn
 AsyncConnecting Connecting
 AsyncWriteData WriteData
+AsyncDirect Direct
+AsyncFront Front

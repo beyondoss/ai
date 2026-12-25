@@ -22,6 +22,7 @@ from beyond_execd import (
     Stdout,
     TransportError,
 )
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 HI = b'{"stdout":"aGk="}\n'
@@ -85,7 +86,7 @@ def authorizations(server: Fake) -> list[str | None]:
 
 def test_the_bearer_is_sent_and_without_a_token_none_is() -> None:
     with fake(ok_exec) as server:
-        Sandbox(Transport(server.url, token="t")).exec(["x"])
+        Sandbox(Transport(Direct(server.url, token="t"))).exec(["x"])
         client(server.url).exec(["x"])
     assert authorizations(server) == ["Bearer t", None]
 
@@ -98,7 +99,7 @@ def test_a_fixed_token_is_not_tried_again(status: int) -> None:
 
     with fake(handle) as server:
         with pytest.raises(AuthError):
-            Sandbox(Transport(server.url, token="t")).exec(["x"])
+            Sandbox(Transport(Direct(server.url, token="t"))).exec(["x"])
         assert len(server.requests) == 1
 
 
@@ -109,7 +110,7 @@ def test_a_403_asks_for_no_new_token() -> None:
 
     with fake(handle) as server:
         with pytest.raises(AuthError):
-            Sandbox(Transport(server.url, token=lambda: "t")).exec(["x"])
+            Sandbox(Transport(Direct(server.url, token=lambda: "t"))).exec(["x"])
         assert len(server.requests) == 1
 
 

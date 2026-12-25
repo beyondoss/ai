@@ -45,20 +45,22 @@ from beyond_execd import (
 )
 from beyond_execd._async import exec as async_exec
 from beyond_execd._async import transport as async_transport
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._compat import for_sync
 from beyond_execd._sync import exec as sync_exec
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 SPEC = Path(__file__).resolve().parents[4] / "crates" / "execd" / "src" / "rest" / "openapi.json"
 
 
 def client(url: str, **kw: str) -> Sandbox:
     """Without ``connect``'s first request."""
-    return Sandbox(sync_transport.Transport(url, token=kw.get("token")))
+    return Sandbox(sync_transport.Transport(Direct(url, token=kw.get("token"))))
 
 
 def aclient(url: str, **kw: str) -> AsyncSandbox:
-    return AsyncSandbox(async_transport.AsyncTransport(url, token=kw.get("token")))
+    return AsyncSandbox(async_transport.AsyncTransport(AsyncDirect(url, token=kw.get("token"))))
 
 
 def frame(text: bytes) -> bytes:
@@ -214,7 +216,7 @@ def test_an_interrupt_during_connect_leaves_nothing_open() -> None:
 def test_leaving_the_block_closes_a_stream_still_referenced() -> None:
     """The block closes it, not the collector: the reference is held over the exit."""
     with fake(silent_stream) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         op = _api.exec_(_api.ExecRequest(command="x"))
         with transport.stream(op) as held:
             held.next_line()
@@ -227,7 +229,7 @@ def test_leaving_the_block_closes_a_stream_still_referenced() -> None:
 
 def test_leaving_the_block_closes_an_async_stream_still_referenced() -> None:
     async def run(url: str, seen: Callable[[], bool]) -> bool:
-        transport = async_transport.AsyncTransport(url)
+        transport = async_transport.AsyncTransport(AsyncDirect(url))
         try:
             async with transport.stream(_api.exec_(_api.ExecRequest(command="x"))) as held:
                 await held.next_line()
@@ -330,7 +332,7 @@ def test_an_answer_that_never_begins_has_a_limit(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(sync_transport, "HEAD_LIMIT", 0.5)
     monkeypatch.setattr(sync_transport, "SILENCE", 0.5)
     with fake(never) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         began = time.monotonic()
         with pytest.raises(RequestTimeoutError):
             transport.try_open(_api.list_jobs(), silence=0.5)
@@ -341,7 +343,7 @@ def test_an_async_answer_that_never_begins_has_a_limit(monkeypatch: pytest.Monke
     monkeypatch.setattr(async_transport, "HEAD_LIMIT", 0.5)
 
     async def run(url: str) -> None:
-        transport = async_transport.AsyncTransport(url)
+        transport = async_transport.AsyncTransport(AsyncDirect(url))
         try:
             await transport.try_open(_api.list_jobs(), silence=0.5)
         finally:
@@ -356,7 +358,7 @@ def test_an_async_answer_that_never_begins_has_a_limit(monkeypatch: pytest.Monke
 
 def test_a_deadline_ends_the_wait_for_an_answer() -> None:
     with fake(never) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         began = time.monotonic()
         with pytest.raises(RequestTimeoutError):
             transport.try_open(_api.list_jobs(), deadline=began + 0.5)
@@ -369,7 +371,7 @@ def test_a_deadline_ends_the_wait_for_an_answer() -> None:
 @pytest.mark.parametrize("handler", [silent_stream, beating_stream], ids=["silent", "beating"])
 def test_a_deadline_ends_a_sync_read(handler: Callable[[Conn, Seen], bool]) -> None:
     with fake(handler) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         began = time.monotonic()
         with (
             pytest.raises(RequestTimeoutError),
@@ -384,7 +386,7 @@ def test_a_deadline_ends_a_sync_read(handler: Callable[[Conn, Seen], bool]) -> N
 @pytest.mark.parametrize("handler", [silent_stream, beating_stream], ids=["silent", "beating"])
 def test_a_deadline_ends_an_async_read(handler: Callable[[Conn, Seen], bool]) -> None:
     async def run(url: str) -> None:
-        transport = async_transport.AsyncTransport(url)
+        transport = async_transport.AsyncTransport(AsyncDirect(url))
         op = _api.exec_(_api.ExecRequest(command="x"))
         try:
             async with transport.stream(op, deadline=time.monotonic() + 0.7) as s:
@@ -415,7 +417,7 @@ def test_the_silence_limit_is_the_bodys(proxied: bool, monkeypatch: pytest.Monke
         if proxied:
             _proxy_env(monkeypatch, server.url)
             url = "http://sandbox.invalid/"
-        transport = sync_transport.Transport(url)
+        transport = sync_transport.Transport(Direct(url))
         began = time.monotonic()
         op = _api.exec_(_api.ExecRequest(command="x"))
         with (
@@ -429,7 +431,7 @@ def test_the_silence_limit_is_the_bodys(proxied: bool, monkeypatch: pytest.Monke
 
 def test_the_async_silence_limit_is_the_bodys() -> None:
     async def run(url: str) -> None:
-        transport = async_transport.AsyncTransport(url)
+        transport = async_transport.AsyncTransport(AsyncDirect(url))
         try:
             async with transport.stream(
                 _api.exec_(_api.ExecRequest(command="x")), silence=0.5
@@ -486,7 +488,7 @@ def wants_the_second_token(conn: Conn, seen: Seen) -> bool:
 def test_a_401_asks_for_a_new_token_once() -> None:
     tokens = iter(["t1", "t2", "t3"])
     with fake(wants_the_second_token) as server:
-        sb = Sandbox(sync_transport.Transport(server.url, token=lambda: next(tokens)))
+        sb = Sandbox(sync_transport.Transport(Direct(server.url, token=lambda: next(tokens))))
         assert sb.exec(["x"]).stdout == b"hi"
         assert len(server.requests) == 2
         sb.exec(["y"])
@@ -500,7 +502,9 @@ def test_an_async_401_asks_for_a_new_token_once() -> None:
         return next(tokens)
 
     async def run(url: str) -> None:
-        async with AsyncSandbox(async_transport.AsyncTransport(url, token=token)) as sb:
+        async with AsyncSandbox(
+            async_transport.AsyncTransport(AsyncDirect(url, token=token))
+        ) as sb:
             await sb.exec(["x"])
 
     with fake(wants_the_second_token) as server:
@@ -512,7 +516,7 @@ def test_an_async_401_asks_for_a_new_token_once() -> None:
 def test_a_streamed_body_is_not_sent_again_on_401() -> None:
     tokens = iter(["t1", "t2"])
     with fake(wants_the_second_token) as server:
-        transport = sync_transport.Transport(server.url, token=lambda: next(tokens))
+        transport = sync_transport.Transport(Direct(server.url, token=lambda: next(tokens)))
         with pytest.raises(AuthError):
             transport.upload(_api.write_file(path="/a"), iter([b"data"]))
         assert len(server.requests) == 1
@@ -530,7 +534,7 @@ def takes(conn: Conn, seen: Seen) -> bool:
 
 def test_a_streamed_body_arrives_and_its_answer_is_decoded() -> None:
     with fake(takes) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         stat = transport.upload(_api.write_file(path="/a"), iter([b"da", b"ta"]))
         assert (stat.size, server.requests[0].body) == (4, b"data")
         assert server.requests[0].headers["content-type"] == "application/octet-stream"
@@ -548,7 +552,7 @@ def test_the_sources_own_error_passes_through() -> None:
         raise mine
 
     async def run(url: str) -> None:
-        transport = async_transport.AsyncTransport(url)
+        transport = async_transport.AsyncTransport(AsyncDirect(url))
         try:
             await transport.upload(_api.write_file(path="/a"), abody())
         finally:
@@ -556,7 +560,7 @@ def test_the_sources_own_error_passes_through() -> None:
 
     with fake(takes) as server:
         with pytest.raises(PermissionError) as sync_error:
-            sync_transport.Transport(server.url).upload(_api.write_file(path="/a"), body())
+            sync_transport.Transport(Direct(server.url)).upload(_api.write_file(path="/a"), body())
         assert sync_error.value is mine
         with pytest.raises(PermissionError) as async_error:
             asyncio.run(run(server.url))
@@ -568,11 +572,11 @@ def test_a_cut_upload_says_whether_the_body_left_whole() -> None:
         return False
 
     with fake(drops) as server:
-        transport = sync_transport.Transport(server.url)
+        transport = sync_transport.Transport(Direct(server.url))
         with pytest.raises(TransportError) as whole:
             transport.upload(_api.write_file(path="/a"), iter([b"data"]))
         assert not whole.value.nothing_written
-    closed = sync_transport.Transport("http://127.0.0.1:1/")
+    closed = sync_transport.Transport(Direct("http://127.0.0.1:1/"))
     with pytest.raises(ConnectError) as none:
         closed.upload(_api.write_file(path="/a"), iter([b"data"]))
     assert none.value.nothing_written and none.value.retryable
@@ -584,7 +588,7 @@ def test_a_refusal_is_a_value_for_try_open() -> None:
         return True
 
     with fake(busy) as server:
-        got = sync_transport.Transport(server.url).try_open(_api.list_jobs())
+        got = sync_transport.Transport(Direct(server.url)).try_open(_api.list_jobs())
         assert isinstance(got, sync_transport.Refusal)
         assert (got.status, got.code, got.retry_after) == (503, "overloaded", 7.0)
         assert got.error.retryable
@@ -832,7 +836,9 @@ def test_no_refused_setting_shows_a_secret(caplog: pytest.LogCaptureFixture) -> 
 
 
 def test_a_token_functions_bad_token_is_not_shown() -> None:
-    sb = Sandbox(sync_transport.Transport("http://127.0.0.1:1/", token=lambda: TOKEN + "\n"))
+    sb = Sandbox(
+        sync_transport.Transport(Direct("http://127.0.0.1:1/", token=lambda: TOKEN + "\n"))
+    )
     with pytest.raises(AuthError) as e:
         sb.exec(["x"])
     assert "SECRETSECRET" not in shown(e.value)

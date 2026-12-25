@@ -47,7 +47,9 @@ from beyond_execd import (
     TransportError,
     WaitTimeoutError,
 )
+from beyond_execd._async.front import AsyncDirect
 from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 from . import bulk_ops, exec_ops, file_ops, job_ops
@@ -224,14 +226,14 @@ class Driver:
     def _sync(self) -> SyncClient:
         if self._client is None:
             token = _token(self._token_cmd) if self._token_cmd else self._bearer
-            transport = Transport(self._url, token=token)
+            transport = Transport(Direct(self._url, token=token))
             self._client = SyncClient(Sandbox(transport), transport)
         return self._client
 
     def _async(self) -> AsyncClient:
         if self._aclient is None:
             token = _async_token(self._token_cmd) if self._token_cmd else self._bearer
-            transport = AsyncTransport(self._url, token=token)
+            transport = AsyncTransport(AsyncDirect(self._url, token=token))
             self._aclient = AsyncClient(AsyncSandbox(transport), transport)
         return self._aclient
 

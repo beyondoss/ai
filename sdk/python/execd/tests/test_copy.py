@@ -29,6 +29,7 @@ from beyond_execd import (
 )
 from beyond_execd._local import Download, extract
 from beyond_execd._sync import transport as sync_transport
+from beyond_execd._sync.front import Direct
 
 
 def archive(members: list[tuple[str, bytes, bytes, str]]) -> bytes:
@@ -181,7 +182,7 @@ def test_a_download_that_is_damaged_raises(tmp_path: Path) -> None:
 
     with (
         fake(short) as server,
-        Sandbox(sync_transport.Transport(server.url)) as sb,
+        Sandbox(sync_transport.Transport(Direct(server.url))) as sb,
         pytest.raises(ProtocolError, match="damaged"),
     ):
         sb.download("/x", to=tmp_path / "out")
