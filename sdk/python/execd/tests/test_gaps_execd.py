@@ -127,14 +127,14 @@ def test_deletes_files_and_directories(execd_url: str, tmp_path: object) -> None
 
 def test_names_a_job_bounds_its_output_and_counts_its_lines(execd_url: str) -> None:
     sb = connect(execd_url, "name")
-    start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+    start = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
     script = """echo '{"level":"error","ms":5}'; echo '{"level":"info","ms":7}'"""
     job = sb.jobs.start("sh", ["-c", script], name="web", retain_bytes=16 * 1024 * 1024)
     job.wait()
     info = job.info()
     assert (info.name, info.run) == ("web", 1)
     assert "level" in [f.name for f in sb.log_fields(job="web").fields]
-    end = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
+    end = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=1)
     counts = sb.log_counts(start, end, calculations=[LogCalculation("count")])
     assert counts.series[0].total == 2
 
@@ -146,7 +146,7 @@ def test_async_has_the_same(execd_url: str, tmp_path: object) -> None:
         await job.wait()
         assert (await job.info()).name == "aio"
         assert (await sb.log_fields()).more is False
-        now = dt.datetime.now(dt.timezone.utc)
+        now = dt.datetime.now(dt.UTC)
         counts = await sb.log_counts(now - dt.timedelta(minutes=2), now + dt.timedelta(minutes=1))
         assert counts.granularity_seconds >= 60
         await sb.files.write(f"{tmp_path}/f", b"x")

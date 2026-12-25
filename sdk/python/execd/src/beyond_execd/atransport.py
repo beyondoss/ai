@@ -7,6 +7,7 @@ framing and protocol code with the sync transport and differs only in how bytes 
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import ssl
 import time
@@ -144,7 +145,7 @@ class _Response:
             wait = left if silence is None else min(left, silence)
         try:
             self._p.feed(await asyncio.wait_for(self._r.read(65536), wait))
-        except asyncio.TimeoutError:
+        except builtins.TimeoutError:
             if self._deadline is not None and time.monotonic() >= self._deadline:
                 raise self._late() from None
             raise TransportError(
@@ -375,7 +376,7 @@ class AsyncHttpTransport:
                 # Connecting is quick: without a command's deadline it still has one of its own.
                 _wire.SILENCE_S if deadline is None else max(deadline - time.monotonic(), 0.001),
             )
-        except asyncio.TimeoutError:
+        except builtins.TimeoutError:
             raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:
             raise ConnectError(f"exec endpoint {self.url} unreachable: {e}") from None
@@ -390,7 +391,7 @@ class AsyncHttpTransport:
             )
             while not parsed.head_done:
                 await resp.fill(None)
-        except asyncio.TimeoutError:
+        except builtins.TimeoutError:
             await resp.close()
             raise TimeoutError(f"exec endpoint {self.url} timed out: {overdue}") from None
         except OSError as e:

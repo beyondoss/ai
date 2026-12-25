@@ -6,7 +6,7 @@ kernel's (``_held.py``)."""
 from __future__ import annotations
 
 import codecs
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from . import _kernel as K
@@ -41,7 +41,7 @@ def signal_name(n: int) -> str:
 
 
 def _at(seconds: int | None) -> datetime | None:
-    return None if not seconds else datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return None if not seconds else datetime.fromtimestamp(seconds, tz=UTC)
 
 
 #: execd's status for a job whose end nobody saw: no exit status is negative.
@@ -74,8 +74,8 @@ def info_of(w: JobInfoWire) -> JobInfo:
         label=w.label,
         pty=Pty(w.pty.cols, w.pty.rows) if w.pty is not None else None,
         end=end,
-        started_at=datetime.fromtimestamp(w.started, tz=timezone.utc),
-        ended_at=datetime.fromtimestamp(w.ended, tz=timezone.utc) if w.ended else None,
+        started_at=datetime.fromtimestamp(w.started, tz=UTC),
+        ended_at=datetime.fromtimestamp(w.ended, tz=UTC) if w.ended else None,
         kept=w.kept,
         num=w.num,
         kind=w.kind,

@@ -9,7 +9,7 @@ description = "Run commands in a sandbox, and read, write and search its files, 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = []
+dependencies = ["msgspec>=0.23"]
 classifiers = [
   "Typing :: Typed",
   "Programming Language :: Python :: 3",
@@ -21,8 +21,13 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/beyondoss/ai"
 
-[project.optional-dependencies]
-dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5"]
+[dependency-groups]
+dev = ["pytest>=8", "mypy>=2.1", "ruff>=0.17"]
+
+[tool.uv]
+# Nothing published in the last three days, and no source builds of dependencies.
+exclude-newer = "3 days"
+no-build = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/beyond_execd"]
@@ -34,12 +39,19 @@ path = "hatch_build.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# `conformance` sits beside the tests and is not installed.
+pythonpath = ["."]
 addopts = "-ra"
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "conformance"]
 mypy_path = "src"
+
+[tool.pyright]
+typeCheckingMode = "strict"
+include = ["src", "conformance"]
+extraPaths = ["src", "."]
 
 [tool.ruff]
 line-length = 100

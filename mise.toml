@@ -5,6 +5,8 @@ yamlfmt = "latest"
 # Runs `@beyond.dev/tools` (sdk/ts/agent-tools-mcp) for the agent's agent_tools_mcp tests, and builds its binary.
 bun = "1.4.4"
 cargo-binstall = "latest"
+# The Python client's environment, from its uv.lock (sdk/python/execd).
+uv = "0.14.0"
 "cargo:cross" = "latest"
 # nats-server for the e2e harness (real JetStream KV backing slipstream).
 "github:nats-io/nats-server" = "latest"
@@ -604,19 +606,10 @@ cargo test -q -p beyond-sandbox-conformance --test differential -- --include-ign
 # ---- python client: beyond-execd (sdk/python/execd) ---------------------------------------------
 
 [tasks."install:py"]
-description = "Install beyond-execd and its dev tools into sdk/python/execd/.venv (uv when present, else venv + pip), and build its native kernel (build:py-kernel)."
+description = "Install beyond-execd and its dev tools into sdk/python/execd/.venv from uv.lock, and build its native kernel (build:py-kernel)."
 depends = ["build:py-kernel"]
-run = """
-set -e
-cd sdk/python/execd
-if command -v uv >/dev/null 2>&1; then
-  uv venv -q --allow-existing .venv
-  uv pip install -q --python .venv/bin/python -e '.[dev]'
-else
-  [ -x .venv/bin/python ] || python3 -m venv .venv
-  .venv/bin/pip install -q -e '.[dev]'
-fi
-"""
+run = "uv sync --locked"
+dir = "sdk/python/execd"
 
 [tasks."check:py"]
 description = "beyond-execd: ruff format and lint, mypy --strict."

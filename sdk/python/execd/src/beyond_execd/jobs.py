@@ -22,7 +22,16 @@ import builtins
 import re
 import threading
 import uuid
-from typing import Any, AsyncIterator, Callable, Generator, Literal, Sequence, overload
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Literal,
+    Sequence,
+    overload,
+)
 
 from . import _jobs, _wire
 from . import _kernel as K
@@ -704,7 +713,7 @@ class AsyncJob(_Handle):
         gaps: Gaps = "report",
         heartbeat_seconds: int | None = None,
         on_reconnecting: OnReconnecting | None = None,
-    ) -> AsyncIterator[Chunk]:
+    ) -> AsyncGenerator[Chunk, None]:
         """As :meth:`Job.output`. Cancelling the task or leaving the loop detaches; the job runs on."""
         start = (
             (await self.info()).seen

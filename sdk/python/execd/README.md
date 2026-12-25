@@ -31,7 +31,7 @@ results = await asyncio.gather(sb.exec("uname"), sb.files.read_text("/work/a.txt
 It speaks the exec protocol (one `POST` per command; streaming; sandbox-native jobs), as
 served by [`execd`](../../../crates/execd) or any endpoint that implements it. Behaviour is specified
 by [FILES-OVER-EXEC.md](../../conformance/FILES-OVER-EXEC.md) and proven by the shared conformance
-matrix (`mise run test:clients`), which runs this package's driver (sync and async) against every
+matrix (`mise run test:clients`), which runs a driver for this package (`conformance/`, sync and async) against every
 backend next to the Rust, MCP and TypeScript clients.
 
 ## Three layers, each usable alone
@@ -424,7 +424,7 @@ in `_scripts.py` are generated from the reference (`scripts/gen_scripts.py`, che
 ## Develop
 
 ```sh
-mise run install:py    # .venv with the dev tools (uv if present, else venv + pip), and the native kernel
+mise run install:py    # .venv from uv.lock with the dev tools, and the native kernel
 mise run check:py      # ruff format + lint, mypy --strict
 mise run test:py       # pytest; loopback tests run a real execd
 mise run test:py-broken-kernel  # the handle against a kernel with 429 changed to 428: red, as it must be

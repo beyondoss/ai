@@ -11,7 +11,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -243,7 +243,7 @@ def test_limit_is_the_most_lines_in_all_and_the_cursor_goes_on(serve: Serve) -> 
 
 def test_all_scopes_takes_no_scope_and_a_datetime_needs_a_zone(serve: Serve) -> None:
     sb, s = serve(0)
-    list(sb.logs(all_scopes=True, job="web", since=datetime(2026, 12, 22, tzinfo=timezone.utc)))
+    list(sb.logs(all_scopes=True, job="web", since=datetime(2026, 12, 22, tzinfo=UTC)))
     assert s.seen[0]["all_scopes"] == ["true"] and "scope" not in s.seen[0]
     assert s.seen[0]["since"] == ["2026-12-22T00:00:00+00:00"]
     with pytest.raises(InvalidRequestError):

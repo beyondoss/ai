@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -10,29 +11,34 @@ from typing import Any
 
 import pytest
 
-from beyond_execd import driver
+from conformance.driver import Driver
 
-SRC = str(Path(__file__).resolve().parents[1] / "src")
+ROOT = Path(__file__).resolve().parents[1]
+PATH = os.pathsep.join([str(ROOT / "src"), str(ROOT)])
 
 
-def ask(d: driver.Driver, **req: Any) -> dict[str, Any]:
-    answer: dict[str, Any] = d.handle(json.dumps(req))
-    return answer
+def answer(line: bytes) -> dict[str, Any]:
+    out: dict[str, Any] = json.loads(line)
+    return out
+
+
+def ask(d: Driver, **req: Any) -> dict[str, Any]:
+    return answer(d.handle(json.dumps(req)))
 
 
 @pytest.fixture
-def d(monkeypatch: pytest.MonkeyPatch) -> driver.Driver:
+def d(monkeypatch: pytest.MonkeyPatch) -> Driver:
     monkeypatch.setenv("CONFORMANCE_URL", "http://127.0.0.1:1/")  # nothing listens: never reached
-    return driver.Driver(use_async=False)
+    return Driver(use_async=False)
 
 
-def test_hello_does_not_reach_the_endpoint(d: driver.Driver) -> None:
+def test_hello_does_not_reach_the_endpoint(d: Driver) -> None:
     out = ask(d, id=1, op="hello")
     assert out["id"] == 1 and out["ok"]["driver"] == "python" and out["ok"]["protocol"] == 1
     assert "exec" in out["ok"]["ops"] and "search" in out["ok"]["ops"]
 
 
-def test_an_unknown_op_is_unsupported_never_a_silent_pass(d: driver.Driver) -> None:
+def test_an_unknown_op_is_unsupported_never_a_silent_pass(d: Driver) -> None:
     for op in ("upload_tar", "remove", "frobnicate", ""):
         assert ask(d, id="x", op=op)["error"]["kind"] == "unsupported", op
 
@@ -60,26 +66,24 @@ def test_an_unknown_op_is_unsupported_never_a_silent_pass(d: driver.Driver) -> N
         {"op": "job_remove", "scope": "s", "jobs": ["Bad"]},
     ],
 )
-def test_a_bad_request_is_invalid_request_and_sends_nothing(
-    d: driver.Driver, req: dict[str, Any]
-) -> None:
+def test_a_bad_request_is_invalid_request_and_sends_nothing(d: Driver, req: dict[str, Any]) -> None:
     # the endpoint is unreachable, so anything sent would be a `transport` error instead
     assert ask(d, id=0, **req)["error"]["kind"] == "invalid_request"
 
 
-def test_a_line_that_is_not_json_is_answered(d: driver.Driver) -> None:
-    assert d.handle("not json")["error"]["kind"] == "invalid_request"
+def test_a_line_that_is_not_json_is_answered(d: Driver) -> None:
+    assert answer(d.handle("not json"))["error"]["kind"] == "invalid_request"
 
 
-def test_unreachable_is_a_transport_error(d: driver.Driver) -> None:
+def test_unreachable_is_a_transport_error(d: Driver) -> None:
     assert ask(d, id=0, op="exec", command="true")["error"]["kind"] == "transport"
     assert ask(d, id=0, op="capabilities")["error"]["kind"] == "transport"
 
 
 def run_driver(*args: str, stdin: str) -> list[dict[str, Any]]:
     p = subprocess.run(
-        [sys.executable, "-m", "beyond_execd.driver", *args], input=stdin, capture_output=True,
-        text=True, timeout=60, env={"PYTHONPATH": SRC, "CONFORMANCE_URL": "http://127.0.0.1:1/"},
+        [sys.executable, "-m", "conformance", *args], input=stdin, capture_output=True,
+        text=True, timeout=60, env={"PYTHONPATH": PATH, "CONFORMANCE_URL": "http://127.0.0.1:1/"},
     )  # fmt: skip
     assert p.returncode == 0, p.stderr
     return [json.loads(line) for line in p.stdout.splitlines()]
@@ -99,16 +103,14 @@ def test_the_driver_speaks_the_job_mark(
     """DRIVER.md ``job_marks``: mark on start and list, ``attached`` on attach, ``running`` and
     ``mismatch`` on remove, the feature in ``hello``."""
     monkeypatch.setenv("CONFORMANCE_URL", execd_url)
-    drv = driver.Driver(use_async=use_async)
+    drv = Driver(use_async=use_async)
 
     def call(**req: Any) -> dict[str, Any]:
         if use_async:
             import asyncio
 
-            answer: dict[str, Any] = asyncio.run(drv.ahandle(json.dumps(req)))
-        else:
-            answer = drv.handle(json.dumps(req))
-        return answer
+            return answer(asyncio.run(drv.ahandle(json.dumps(req))))
+        return answer(drv.handle(json.dumps(req)))
 
     assert "job_marks" in call(id=0, op="hello")["ok"]["features"]
     scope = "drvmark" + ("a" if use_async else "s")
