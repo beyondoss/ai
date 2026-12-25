@@ -234,8 +234,10 @@ def serve() -> Iterator[Serve]:
         entries = [line(i) for i in range(n)] if isinstance(n, int) else n
         s = Server(entries, list(script))
         made.append(s)
-        opened.append(Sandbox(Transport(Direct(s.url))))
-        return opened[-1], s
+        sb = Sandbox(Transport(Direct(s.url)))
+        # Threads call this at once: the last one opened may be another's.
+        opened.append(sb)
+        return sb, s
 
     yield make
     for sb in opened:
