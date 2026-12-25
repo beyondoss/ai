@@ -40,6 +40,7 @@ from ..errors import (
     TerminalStalledError,
     TransportError,
     WaitTimeoutError,
+    from_elsewhere,
 )
 from ..models import JobEnd, Reconnecting
 from .transport import MAX_ANSWER, Refusal, Stream, Transport
@@ -231,7 +232,7 @@ def _open(
     try:
         got = transport.try_open(op, silence=K.seconds(silence_ms), deadline=deadline)
         if isinstance(got, Refusal):
-            if isinstance(got.error, NotOfferedError):
+            if isinstance(got.error, NotOfferedError) or from_elsewhere(got.error):
                 raise got.error
             authority = K.authority_of(k, got.status, got.body, transport.sandbox_id or "")
             event = K.Event.answered(got.status, int(got.retry_after or 0), authority)
@@ -263,6 +264,8 @@ def _remove(
     except (TransportError, RequestTimeoutError):
         return _Answer(K.Event.BROKE)
     except ExecdError as e:
+        if from_elsewhere(e):
+            raise
         return _Answer(K.Event.answered(e.status or 0, 0), refused=Refusal(0, e.code, None, e))
     return _Answer(K.Event.succeeded())
 
@@ -549,6 +552,8 @@ def _write_once(
         got = transport.try_open(op, deadline=limit.at)
         if isinstance(got, Refusal):
             said = got.code
+            if from_elsewhere(got.error):
+                raise got.error
             if said == "mark_mismatch":
                 raise JobGoneError(
                     f"job {job}: the id names another job now", job_id=job, code="mark_mismatch"

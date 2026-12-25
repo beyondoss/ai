@@ -92,9 +92,10 @@ class Refused:
     """An answer that a front may know the reason of.
 
     Attributes:
-        status: The HTTP status: 401, 403, 409 or 503.
+        status: The HTTP status: 401, 403, 404, 409 or 503.
         code: The error code in the answer, as it was given. An answer with none has one that stands
-            for the status.
+            for the status. A 404 is always ``endpoint``: one of the sandbox's own, such as for a
+            file or a job that is not there, is never told.
         retry_after: The seconds its ``Retry-After`` asked for, or ``None``.
         attempt: How many times the request has been sent, this one included.
     """
