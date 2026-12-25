@@ -7,6 +7,7 @@ import asyncio
 import io
 import os
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -120,10 +121,12 @@ def test_a_source_that_fails_keeps_the_old_file(execd_url: str, tmp_path: Path) 
     with Sandbox.connect(execd_url) as sb:
         with pytest.raises(Broke):
             sb.files.write(str(path), pieces())
-        # The write holds the path until execd has dropped what it staged: this waits for it.
-        sb.files.write(str(tmp_path / "other"), "x")
+        # execd drops what it staged once it sees the request cut, which may be after this.
+        end = time.monotonic() + 10
+        while len(os.listdir(tmp_path)) > 1 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert os.listdir(tmp_path) == ["f"]
         assert sb.files.read(str(path)) == "old"
-        assert sorted(os.listdir(tmp_path)) == ["f", "other"]
 
 
 def test_a_cancelled_write_keeps_the_old_file(execd_url: str, tmp_path: Path) -> None:
