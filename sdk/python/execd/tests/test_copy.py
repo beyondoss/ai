@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from beyond_execd._sync.front import Direct
 from fake import Conn, Seen, fake
 
 from beyond_execd import (
@@ -181,7 +182,7 @@ def test_a_download_that_is_damaged_raises(tmp_path: Path) -> None:
 
     with (
         fake(short) as server,
-        Sandbox(sync_transport.Transport(server.url)) as sb,
+        Sandbox(sync_transport.Transport(Direct(server.url))) as sb,
         pytest.raises(ProtocolError, match="damaged"),
     ):
         sb.download("/x", to=tmp_path / "out")

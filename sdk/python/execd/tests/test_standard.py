@@ -10,6 +10,7 @@ import pickle
 from collections.abc import Callable
 
 import pytest
+from beyond_execd._sync.front import Direct
 from fake import Conn, Seen, error_body, fake, ok_exec
 
 from beyond_execd import (
@@ -25,7 +26,7 @@ from beyond_execd._sync.transport import Transport
 
 
 def client(url: str) -> Sandbox:
-    return Sandbox(Transport(url, token="s3cret"))
+    return Sandbox(Transport(Direct(url, token="s3cret")))
 
 
 # ---- left out, and no limit --------------------------------------------------------------------

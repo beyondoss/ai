@@ -1,0 +1,217 @@
+"""What stands in front of a sandbox: asked for every attempt, told of refusals, and its own errors
+pass. Sync and async."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import pytest
+from fake import Conn, Handler, Seen, error_body, fake, ok_exec
+
+from beyond_execd import (
+    Address,
+    AsyncSandbox,
+    ConflictError,
+    ExecdError,
+    InvalidRequestError,
+    Outgoing,
+    Refused,
+    RequestTimeoutError,
+    Sandbox,
+)
+from beyond_execd._async.job import AsyncJob
+from beyond_execd._async.transport import AsyncTransport
+from beyond_execd._sync.job import Job
+from beyond_execd._sync.transport import Transport
+
+SECRET = "SECRETSECRET"
+
+
+class MovedError(Exception):
+    """The front's own."""
+
+
+@dataclass
+class Script:
+    """A front for both clients: ``addresses`` in turn, the last one for good."""
+
+    addresses: list[Address]
+    again: Callable[[Refused], bool] = lambda _: True
+    fails_at: int = 0
+    asked: list[Outgoing] = field(default_factory=list[Outgoing])
+    told: list[tuple[Outgoing, Refused, Address]] = field(
+        default_factory=list[tuple[Outgoing, Refused, Address]]
+    )
+
+    def address(self, request: Outgoing, deadline: float | None) -> Address:
+        del deadline
+        self.asked.append(request)
+        if len(self.asked) == self.fails_at:
+            raise MovedError
+        return self.addresses[min(len(self.asked), len(self.addresses)) - 1]
+
+    def answered(
+        self, request: Outgoing, refused: Refused, address: Address, deadline: float | None
+    ) -> bool:
+        del deadline
+        self.told.append((request, refused, address))
+        return self.again(refused)
+
+
+@dataclass
+class AsyncScript:
+    script: Script
+    slow: float = 0.0
+
+    async def address(self, request: Outgoing, deadline: float | None) -> Address:
+        await asyncio.sleep(self.slow)
+        return self.script.address(request, deadline)
+
+    async def answered(
+        self, request: Outgoing, refused: Refused, address: Address, deadline: float | None
+    ) -> bool:
+        return self.script.answered(request, refused, address, deadline)
+
+
+def key(value: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {value}", "Beyond-Traffic-Access-Token": SECRET}
+
+
+def refuses_once(status: int, code: str) -> Handler:
+    left = [1]
+
+    def handler(conn: Conn, seen: Seen) -> bool:
+        if left:
+            left.pop()
+            conn.answer(error_body(code), status, ("Retry-After: 3",))
+            return True
+        return ok_exec(conn, seen)
+
+    return handler
+
+
+def test_making_one_sends_nothing_and_a_command_sends_only_itself() -> None:
+    with fake(ok_exec) as server:
+        script = Script([Address(server.url, key("a"))])
+        with Sandbox.behind(script) as sb:
+            assert server.requests == []
+            assert sb.exec(["x"]).stdout_text == "hi"
+        (seen,) = server.requests
+        assert seen.headers["authorization"] == "Bearer a"
+        assert seen.headers["beyond-traffic-access-token"] == SECRET
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "unauthorized"), (403, "forbidden"), (409, "conflict"), (503, "unavailable")],
+)
+def test_a_refusal_is_sent_again_to_a_new_address(status: int, code: str) -> None:
+    async def run(script: Script) -> None:
+        async with AsyncSandbox.behind(AsyncScript(script)) as sb:
+            assert (await sb.exec(["x"])).stdout_text == "hi"
+
+    def blocking(script: Script) -> None:
+        with Sandbox.behind(script) as sb:
+            assert sb.exec(["x"]).stdout_text == "hi"
+
+    def looped(script: Script) -> None:
+        asyncio.run(run(script))
+
+    for call in (blocking, looped):
+        with fake(refuses_once(status, code)) as first, fake(ok_exec) as second:
+            script = Script([Address(first.url, key("a")), Address(second.url, key("b"))])
+            call(script)
+            assert [s.headers["authorization"] for s in first.requests] == ["Bearer a"]
+            assert [s.headers["authorization"] for s in second.requests] == ["Bearer b"]
+        ((request, refused, address),) = script.told
+        assert refused == Refused(status, code, 3.0, 1)
+        assert address is script.addresses[0]
+        assert script.asked == [request, request]
+
+
+def test_a_refusal_that_is_the_clients_is_raised() -> None:
+    with fake(refuses_once(409, "conflict")) as server:
+        script = Script([Address(server.url)], again=lambda _: False)
+        with Sandbox.behind(script) as sb, pytest.raises(ConflictError):
+            sb.exec(["x"])
+        assert len(server.requests) == 1
+
+
+def test_a_start_shows_its_key_and_an_upload_that_it_goes_once() -> None:
+    def busy(conn: Conn, seen: Seen) -> bool:
+        conn.answer(error_body("unavailable"), 503)
+        return True
+
+    with fake(busy) as server:
+        script = Script([Address(server.url)], again=lambda _: False)
+        with Sandbox.behind(script) as sb:
+            with pytest.raises(ExecdError):
+                sb.jobs.start(["x"], idempotency_key="mine", timeout=0.5)
+            assert {r.idempotency_key for r in script.asked} == {"mine"}
+            assert not any(r.once for r in script.asked)
+            script.told.clear()
+            with pytest.raises(ExecdError):
+                sb.files.write("/x", iter([b"a"]))
+            assert script.asked[-1].once
+            assert script.told == []
+
+
+def cut_job(conn: Conn, seen: Seen) -> bool:
+    """A followed job whose stream is dropped as soon as it is attached."""
+    conn.stream()
+    conn.chunk(b'{"attached":{"mark":"ab12","from":0}}\n')
+    return False
+
+
+def test_the_fronts_error_ends_a_follow_as_it_is() -> None:
+    async def run(script: Script) -> None:
+        transport = AsyncTransport(AsyncScript(script))
+        async with AsyncSandbox(transport):
+            async for _ in AsyncJob(transport, "default", "j", mark="ab12").output():
+                pass
+
+    def blocking(script: Script) -> None:
+        transport = Transport(script)
+        with Sandbox(transport):
+            for _ in Job(transport, "default", "j", mark="ab12").output():
+                pass
+
+    def looped(script: Script) -> None:
+        asyncio.run(run(script))
+
+    for call in (blocking, looped):
+        with fake(cut_job) as server:
+            script = Script([Address(server.url)], fails_at=3)
+            with pytest.raises(MovedError):
+                call(script)
+            assert len(script.asked) == 3
+
+
+def test_a_slow_front_is_cut_at_the_deadline() -> None:
+    async def run(url: str) -> float:
+        front = AsyncScript(Script([Address(url)]), slow=5)
+        async with AsyncSandbox.behind(front) as sb:
+            began = time.monotonic()
+            with pytest.raises(RequestTimeoutError):
+                await sb.jobs.start(["x"], timeout=0.3)
+            return time.monotonic() - began
+
+    with fake(ok_exec) as server:
+        assert asyncio.run(run(server.url)) < 2
+        assert server.requests == []
+
+
+def test_an_address_shows_no_secret() -> None:
+    address = Address("https://h/exec/", key("a"))
+    assert repr(address) == "Address('https://h/exec/')"
+    for url, headers in [
+        (f"https://h/?k={SECRET}", {}),
+        ("http://127.0.0.9/", {}),
+        ("https://h/", {"x": SECRET + "\n"}),
+    ]:
+        with pytest.raises(InvalidRequestError) as e:
+            Address(url, headers)
+        assert SECRET not in repr(e.value) + str(e.value)

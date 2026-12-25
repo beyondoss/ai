@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from beyond_execd._sync.front import Direct
 from readme import PREAMBLE, blocks
 
 from beyond_execd import _api
@@ -21,7 +22,7 @@ def web_job(execd_url: str) -> None:
     """The job named ``web`` the log examples read."""
     script = """echo '{"level":"warn","ms":5}'; echo '{"level":"info","ms":7}'"""
     body = _api.JobStartRequest(id="readme-web", name="web", command="sh", args=["-c", script])
-    transport = Transport(execd_url)
+    transport = Transport(Direct(execd_url))
     transport.send(_api.start_job(body, scope="default"))
     transport.close()
 

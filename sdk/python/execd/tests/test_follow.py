@@ -51,6 +51,7 @@ from beyond_execd import (
     WaitTimeoutError,
 )
 from beyond_execd._compat import for_sync
+from beyond_execd._sync.front import Direct
 from beyond_execd._sync.transport import Transport
 
 
@@ -318,7 +319,7 @@ def front(status: int, said: dict[str, object]) -> Route:
 
 def test_the_fronts_answer_for_a_deleted_sandbox_ends_the_handle() -> None:
     with fake(front(502, GONE)) as server:
-        sb = Sandbox(Transport(server.url, sandbox_id="box1"))
+        sb = Sandbox(Transport(Direct(server.url), sandbox_id="box1"))
         with pytest.raises(SandboxGoneError):
             sb.jobs.get("j").wait(timeout=20)
 
@@ -334,7 +335,7 @@ def test_a_busy_front_or_another_sandboxs_answer_keeps_the_handle_waiting(
     said: dict[str, object],
 ) -> None:
     with fake(front(502, said)) as server:
-        sb = Sandbox(Transport(server.url, sandbox_id="box1"))
+        sb = Sandbox(Transport(Direct(server.url), sandbox_id="box1"))
         with pytest.raises(WaitTimeoutError):
             sb.jobs.get("j").wait(timeout=1.2)
 

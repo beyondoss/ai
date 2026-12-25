@@ -12,6 +12,7 @@ For maintainers. Users read [README.md](README.md).
 | `_compat/`                               | what differs: sleep, lock, thread, deadline, background task. One async and one sync file.                                                                                                |
 | `models.py`, `errors.py`                 | what a caller sees: frozen dataclasses, one error base                                                                                                                                    |
 | `_words.py`                              | the words the sandbox answers with, and `known()`, which reads a new one as `"unknown"`                                                                                                   |
+| `_front.py`                              | what a front and the client say to each other: an address, a request, a refusal                                                                                                           |
 | `_args.py`, `_endpoint.py`, `_weakly.py` | checks of arguments; where a sandbox is; weak sets with no callback                                                                                                                       |
 | `_local.py`, `_tar.py`                   | the local half of a copy: the archive, read and written                                                                                                                                   |
 | `_match.py`, `_text.py`                  | pure helpers: a search in output, UTF-8 cut across reads                                                                                                                                  |
@@ -19,14 +20,21 @@ For maintainers. Users read [README.md](README.md).
 
 Only `_async/transport.py` touches `httpx2`. It refuses redirects and compressed answers, honours
 proxy variables (never for a loopback URL, which would hand a proxy the token), and gives a forked
-child connections and locks of its own. A request that could have run is never sent again, except
-once after a `401` with a fresh token.
+child connections and locks of its own. A request that could have run is never sent again, unless
+the front says that it did not run.
+
+A front (`_async/front.py`, values in `_front.py`) says where each attempt goes and with which
+headers, and is asked about every `401`, `403`, `409` and `503` before the client reads it. `connect`
+has one of its own, `AsyncDirect`: one URL, and one retry of a `401` with a fresh token. Every request
+goes through `AsyncTransport._opened`, reopened follows included, so nothing else knows of fronts. A
+front's errors are not `ExecdError`, which is why no follow takes one for a cut connection. A client
+made with `behind` sends no `/v1` proof: whoever wrote the front knows what the sandbox runs.
 
 Clients: blocking code has one for the main thread and one for the others; async code has one for
 each event loop, closed by the loop's `shutdown_asyncgens` (which `asyncio.run` calls). A client that
 was never closed is closed when it is collected or the process ends.
 
-A call's deadline covers the token function (cut when async, only counted when blocking), the `/v1`
+A call's deadline covers the front and its token function (cut when async, only counted when blocking), the `/v1`
 proof and the wait for a lock. One thing it cannot cover: blocking code, while an answer's head
 arrives, has `httpx2`'s limit for each read, and neither its `trace` extension nor its network stream
 gives the socket of a reused connection. A server that drips its head outlasts the deadline.

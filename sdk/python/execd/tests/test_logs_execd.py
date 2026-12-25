@@ -18,6 +18,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import pytest
+from beyond_execd._sync.front import Direct
 
 from beyond_execd import (
     AsyncLogStream,
@@ -57,7 +58,7 @@ class Jobs:
     """The jobs of one scope, by the generated operations."""
 
     def __init__(self, url: str, scope: str) -> None:
-        self.transport = Transport(url)
+        self.transport = Transport(Direct(url))
         self.scope = scope
 
     def start(self, script: str) -> str:
