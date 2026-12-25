@@ -612,12 +612,17 @@ run = "uv sync --locked"
 dir = "sdk/python/execd"
 
 [tasks."gen:py"]
-description = "Regenerate beyond-execd's types and operations (src/beyond_execd/_api.py) from execd's openapi.json."
+description = "Regenerate beyond-execd's types and operations (src/beyond_execd/_api.py) from execd's openapi.json, and the sync client (_sync) from the async one (_async)."
 depends = ["install:py"]
-run = "sdk/python/tools/gen.sh"
+run = """
+set -e
+sdk/python/tools/gen.sh
+cd sdk/python/execd
+PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async src/beyond_execd/_sync --names ../tools/sync_names.txt
+"""
 
 [tasks."check:py"]
-description = "beyond-execd: the generated module is current, ruff format and lint, mypy --strict."
+description = "beyond-execd: the generated module and the sync client are current, ruff format and lint, mypy --strict, pyright strict on the new core, and the programs that must not type-check."
 depends = ["install:py"]
 run = """
 set -e
@@ -625,7 +630,12 @@ sdk/python/tools/gen.sh --check
 cd sdk/python/execd
 .venv/bin/ruff format --config pyproject.toml --check . ../tools
 .venv/bin/ruff check --config pyproject.toml . ../tools
+PATH="$PWD/.venv/bin:$PATH" python ../tools/sync_twin.py src/beyond_execd/_async src/beyond_execd/_sync --names ../tools/sync_names.txt --check
 .venv/bin/mypy
+# The modules still to be replaced are not at zero yet: pyright reads what is.
+src=src/beyond_execd
+.venv/bin/pyright $src/_async $src/_sync $src/_compat $src/__init__.py $src/_args.py $src/_endpoint.py $src/errors.py $src/models.py $src/_api.py conformance ../tools/wiregen
+.venv/bin/python typecheck/run.py
 """
 
 [tasks."test:py-broken-kernel"]
