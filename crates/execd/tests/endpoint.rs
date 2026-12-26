@@ -484,6 +484,42 @@ async fn an_observer_sees_authenticated_requests_and_an_unset_one_costs_nothing(
         .await;
 }
 
+/// A read of a running job leaves its newest segment open for the next one. The job then writes that segment out of
+/// its retention and ends at once: what a read finds from there on is what is kept, not the deleted segment.
+#[tokio::test]
+async fn a_segment_read_and_then_deleted_as_the_job_ends_is_gone() {
+    let (server, _dir) = start(|o| o.job_output_retention = 100_000).await;
+    let addr = server.local_addr();
+    let files = tempfile::tempdir().unwrap();
+    let go = files.path().join("go");
+    let script = format!(
+        "printf 0123456789; until [ -e {} ]; do sleep 0.01; done; head -c 1000000 /dev/zero",
+        go.display()
+    );
+    let mut req = run("sh", &["-c", &script]);
+    req["job"] = json!({ "op": "start", "scope": "s", "id": "01", "hold": false, "label": "" });
+    post(addr, &[], &req).await;
+    let mut read = run("true", &[]);
+    read["job"] = json!({ "op": "read", "scope": "s", "id": "01", "offset": 0, "max": 10 });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while post(addr, &[], &read).await.json()["end"] != 10 {
+        assert!(tokio::time::Instant::now() < deadline, "never printed");
+    }
+    std::fs::write(&go, "").unwrap();
+    // Nothing is asked meanwhile: each question of a running job looks at its log, which lets go of it too.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = post(addr, &[], &read).await.json();
+    assert_eq!(
+        (&after["state"], &after["end"]),
+        (&json!("ended"), &json!(1_000_010))
+    );
+    let kept = 1_000_010 - after["offset"].as_u64().unwrap();
+    assert!(kept < 100_000 + (320 << 10), "kept {kept}");
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
+}
+
 /// The job table keeps what the retention says and reads the rest back as a gap.
 #[tokio::test]
 async fn job_output_past_the_retention_is_a_gap() {
