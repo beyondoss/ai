@@ -1260,6 +1260,7 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
     };
     let mut looked = true;
     if let Some(at) = at {
+        let warm = at.warm.clone();
         let mut failed = 0u32;
         while let Err(e) = look_at(at.clone(), &mut look).await {
             if locked(cell).k.removed {
@@ -1276,6 +1277,8 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
             }
             tokio::time::sleep(read_backoff(failed)).await;
         }
+        // No look comes after this one to let go of a segment that was deleted since a reader opened it.
+        locked(&warm).looked(look.place, false);
     }
     {
         let mut j = locked(cell);
