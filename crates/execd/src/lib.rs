@@ -348,12 +348,16 @@ pub struct Options {
     pub state_dir: Option<PathBuf>,
     /// The cgroup (a `cgroup2` directory, absolute) that everything execd starts for a caller is born
     /// under: each job's and command's own cgroup is made inside it, and what has none (file and
-    /// archive helpers, an unfenced job) joins it. Its limits then cover all of it and none of execd.
-    /// [`serve`] fails if it cannot be used, and a start whose child cannot move into it fails: nothing
-    /// runs outside it. Do not enable controllers for its children (`cgroup.subtree_control`): a
-    /// process could not join it. `None` (the default): execd's own cgroup, and jobs where it can make
+    /// archive helpers, an unfenced job) one that they share there. Its limits then cover all of it and none of execd.
+    /// [`serve`] fails if it cannot be used, and a start whose child cannot move into its own fails: nothing
+    /// runs outside it, and execd puts no process in it directly, so its children may have controllers. `None` (the default): execd's own cgroup, and jobs where it can make
     /// none run unfenced.
     pub cgroup_parent: Option<PathBuf>,
+    /// Turn the kernel's memory controller on for the cgroups made under [`Options::cgroup_parent`], so that a
+    /// command and a job say whether they ran out of memory (`oom_killed`). It sets no limit. Only for a parent that
+    /// nobody else puts a process in: the kernel lets none join it from then on. Where it cannot be turned on, one
+    /// line says so and `oom_killed` is absent. `false` by default; nothing without a named parent.
+    pub cgroup_memory: bool,
     /// The most output a one-shot answer carries; see [`MAX_RESPONSE_BYTES`].
     pub max_response_bytes: usize,
     /// The most a request may carry; see [`MAX_REQUEST_BYTES`].
@@ -439,6 +443,7 @@ impl Options {
             jobs_dir: None,
             state_dir: None,
             cgroup_parent: None,
+            cgroup_memory: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_request_bytes: MAX_REQUEST_BYTES,
             observer: None,
@@ -474,6 +479,7 @@ impl std::fmt::Debug for Options {
             .field("jobs_dir", &self.jobs_dir)
             .field("state_dir", &self.state_dir)
             .field("cgroup_parent", &self.cgroup_parent)
+            .field("cgroup_memory", &self.cgroup_memory)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("observer", &self.observer.is_some())
@@ -948,7 +954,10 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .map_or_else(ledger::Ledger::disabled, ledger::Ledger::at);
     let ledger_on = ledger.enabled();
     // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
-    let cgroups = Arc::new(fence::Base::open(opts.cgroup_parent.as_deref())?);
+    let cgroups = Arc::new(fence::Base::open(
+        opts.cgroup_parent.as_deref(),
+        opts.cgroup_memory,
+    )?);
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
     let jobs = jobs::Jobs::new(activity.clone(), ledger)
         .bounded(opts.running_bytes, opts.job_output_retention as u64);

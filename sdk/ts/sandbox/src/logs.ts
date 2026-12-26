@@ -651,6 +651,8 @@ function entryOf(v: unknown): LogEntry {
       };
       const signal = may(e.signal, isNumber, v);
       if (signal !== undefined) out.signal = signal;
+      const oom = may(e.oom_killed, isBoolean, v);
+      if (oom !== undefined) out.oom_killed = oom;
       const scope = may(e.scope, isString, v);
       if (scope !== undefined) out.scope = scope;
       return out;

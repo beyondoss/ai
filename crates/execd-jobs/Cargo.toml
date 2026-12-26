@@ -239,4 +239,5 @@ mut_ledger_appends_after_failure = [] # a log a write or sync failed on is appen
 mut_ledger_sync_clears_debt = [] # a later pass clears a failed sync nothing rewrote (PS4)
 mut_unvouched_output_ended = [] # a row says ended over output whose sync failed (PS6)
 mut_ledger_appends_after_restart = [] # a restart appends to the log it read (PS2)
+mut_oom_blames_next = [] # an earlier command's kill in a kept cgroup is told of the next one (F7)
 mut_unfenced_start_unnamed = [] # an unkeyed start with no cgroup writes nothing before its spawn (F6)

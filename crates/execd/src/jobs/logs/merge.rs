@@ -332,6 +332,7 @@ impl Reader {
             run: src.run,
             code: fin.map(|f| f.code.unwrap_or(-1)),
             signal: fin.and_then(|f| f.signal),
+            oom_killed: fin.and_then(|f| f.oom_killed),
             bytes,
             mark: src.mark.as_deref(),
             scope: self.scope.is_none().then_some(src.scope.as_str()),

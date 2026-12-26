@@ -592,6 +592,7 @@ const UNREACHED: &[(&str, &[&str])] = &[
     (
         "only as execd starts or recovers, which no operation does",
         &[
+            "cgroup.memory",
             "keeper.socket",
             "keeper.spawn",
             "keeper.start",

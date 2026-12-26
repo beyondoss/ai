@@ -86,6 +86,7 @@ pub(super) enum Step {
 pub(super) struct Fin {
     pub(super) code: Option<i32>,
     pub(super) signal: Option<i32>,
+    pub(super) oom_killed: Option<bool>,
     pub(super) end_ns: u64,
 }
 
@@ -721,6 +722,7 @@ impl Src {
                     Fin {
                         code: j.k.named().1,
                         signal: j.k.signal(),
+                        oom_killed: j.oom_killed(),
                         end_ns: j.end_ns,
                     }
                 })

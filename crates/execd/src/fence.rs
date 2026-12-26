@@ -8,15 +8,20 @@
 //!
 //! **Layout.** Each job gets `<base>/job-<owner>-<mark>`, with `<base>` the cgroup execd was told to
 //! start everything under (`Options::cgroup_parent`), else its own (`/proc/self/cgroup`), and `<owner>` the server's ledger (so a restart finds its own, and no
-//! other execd's). No controller is enabled on these children: membership, `cgroup.kill` and
-//! `cgroup.events` are core files, and the no-internal-processes rule does not apply, so the memory
-//! limits of the cgroup above (the sandbox's workload cgroup) still cover every job.
+//! other execd's). The fence needs no controller on these children: membership, `cgroup.kill` and
+//! `cgroup.events` are core files. The limits of the cgroup above (the sandbox's workload cgroup)
+//! cover every job.
 //!
-//! **What decides** is `job_kernel::fence` (Verus, F1 to F5); this module reads and writes the
+//! **Out of memory.** Where `memory` is on for the children of `<base>` ([`Base::open`]), each has a
+//! `memory.events`, and what the kernel killed in it is told of its job ([`oom_killed`]). A cgroup whose
+//! children have that controller can hold no process itself, so under a named parent what has no cgroup
+//! of its own goes in one that execd makes there ([`SHARED`]), never in the parent.
+//!
+//! **What decides** is `job_kernel::fence` (Verus, F1 to F7); this module reads and writes the
 //! files and reports what it saw.
 //!
 //! **Everything execd starts** takes a [`Join`] from [`Base::join`]: its job's cgroup, else the
-//! named parent. A terminal's keeper belongs in its job's cgroup: the job's kill must reach it and
+//! named parent's [`SHARED`]. A terminal's keeper belongs in its job's cgroup: the job's kill must reach it and
 //! the session it starts, and it is the job's work, not execd's.
 //!
 //! **Not fenced.** Where a cgroup cannot be made (a read-only or missing cgroupfs, no delegation,
@@ -27,7 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -51,6 +56,8 @@ pub(crate) struct Fence {
     /// not a process of the job: a signal to the job's processes skips it (0: none). The keeper is what
     /// tells execd how the shell ended, so a `SIGINT` that killed it would end the job with no status.
     keeper: std::sync::atomic::AtomicI32,
+    /// The kills the kernel had counted in it when it was given to its job: a kept one has had others.
+    oom_before: AtomicU64,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Fence>>> {
@@ -63,7 +70,7 @@ const CGROUP2: i64 = 0x6367_7270;
 
 /// Where a server puts everything it starts: the cgroup it was told to
 /// ([`crate::Options::cgroup_parent`]), else its own. Jobs' cgroups are made under it, and what has
-/// none of its own joins the named one. The only maker of a [`Join`], which every spawn takes
+/// none of its own joins [`SHARED`] in the named one. The only maker of a [`Join`], which every spawn takes
 /// (`crate::proc`), so no process execd starts can be left out.
 pub(crate) struct Base {
     dir: Result<PathBuf, String>,
@@ -85,10 +92,13 @@ pub(crate) struct Join {
 
 impl Base {
     /// `named`: the cgroup everything is started under. It must be a `cgroup2` directory that this
-    /// process can move a child into and make cgroups under, or this is an error: execd never runs a
+    /// process can make cgroups under and move a child into those, or this is an error: execd never runs a
     /// command outside a cgroup it was told to use. `None`: execd's own, read from
     /// `/proc/self/cgroup`, where a failure leaves jobs unfenced.
-    pub fn open(named: Option<&Path>) -> io::Result<Self> {
+    ///
+    /// `memory`: have the kernel count memory for each cgroup made under `named`
+    /// ([`crate::Options::cgroup_memory`]). A parent that refuses it is used without.
+    pub fn open(named: Option<&Path>, memory: bool) -> io::Result<Self> {
         let dir = match named {
             Some(d) => {
                 probe(d).map_err(|why| {
@@ -97,6 +107,16 @@ impl Base {
                         format!("cannot use the cgroup {}: {why}", d.display()),
                     )
                 })?;
+                if memory
+                    && let Err(e) = fault::io(At::CgroupMemory, Who::Path(d), || {
+                        fs::write(d.join("cgroup.subtree_control"), "+memory")
+                    })
+                {
+                    crate::log_warn!(
+                        "commands and jobs do not say whether they ran out of memory: cannot turn on the memory controller under {}: {e}",
+                        d.display()
+                    );
+                }
                 Ok(d.to_path_buf())
             }
             None => own(),
@@ -114,13 +134,13 @@ impl Base {
         })
     }
 
-    /// What a child is to join: `fence`'s cgroup, else the named parent, else nothing. An error is a
+    /// What a child is to join: `fence`'s cgroup, else the named parent's [`SHARED`], else nothing. An error is a
     /// spawn that must not happen.
     pub fn join(&self, fence: Option<&Fence>) -> io::Result<Join> {
         let procs = match (fence, &self.dir) {
             (Some(f), _) => Some(procs_of(&f.dir)?),
             (None, Ok(dir)) if self.named && !cfg!(feature = "mut_unfenced_left_outside") => {
-                Some(procs_of(dir)?)
+                Some(procs_of(&dir.join(SHARED))?)
             }
             _ => None,
         };
@@ -150,6 +170,10 @@ fn own() -> Result<PathBuf, String> {
     Ok(Path::new(ROOT).join(rel))
 }
 
+/// The cgroup under a named parent for what has none of its own: the file and archive helpers, and a command
+/// or a job that could not be fenced. Made once ([`probe`]) and left there, for the next execd too.
+const SHARED: &str = "execd-shared";
+
 /// The name of a probe's cgroup, before its execd's pid.
 const PROBE: &str = "execd-probe-";
 
@@ -175,7 +199,7 @@ fn sweep_probes(dir: &Path) {
 }
 
 /// Whether the named parent can be used: a `cgroup2` directory, where a cgroup with the files a
-/// fence needs can be made and a child can move in.
+/// fence needs can be made, and [`SHARED`], which a child can move into.
 fn probe(dir: &Path) -> Result<(), String> {
     if !dir.is_absolute() {
         return Err("not an absolute path".into());
@@ -207,12 +231,21 @@ fn probe(dir: &Path) -> Result<(), String> {
     if let Some(f) = missing {
         return Err(format!("{f} is missing from a cgroup under it"));
     }
-    let procs = procs_of(dir).map_err(|e| format!("cannot open cgroup.procs: {e}"))?;
+    let shared = dir.join(SHARED);
+    match fault::io(At::CgroupMkdir, Who::Path(&shared), || {
+        fs::create_dir(&shared)
+    }) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(format!("cannot make {SHARED} under it: {e}"));
+        }
+        _ => {}
+    }
+    let procs = procs_of(&shared).map_err(|e| format!("cannot open cgroup.procs: {e}"))?;
     crate::proc::probe_join(&Join {
         procs: Some(procs),
         reset_oom: false,
     })
-    .map_err(|e| format!("a process cannot move into it: {e}"))
+    .map_err(|e| format!("a process cannot move into a cgroup under it: {e}"))
 }
 
 /// Who a server's job cgroups belong to: a hash of its state directory, so a restarted execd finds
@@ -273,6 +306,7 @@ impl Base {
                 dir,
                 changed: Arc::new(Wake::default()),
                 keeper: std::sync::atomic::AtomicI32::new(0),
+                oom_before: AtomicU64::new(0),
             }))
         })();
         match made {
@@ -310,18 +344,23 @@ impl Base {
         rx.await.ok().flatten()
     }
 
-    /// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
-    /// one that is not has its members killed and is removed, so nothing a command left is ever lent on.
+    /// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool, with the
+    /// kills counted in it so far; one that is not, or whose count cannot be read, has its members killed and
+    /// is removed, so nothing a command left, nor a kill of it, is ever lent on.
     pub fn give_back(&self, mark: &str) {
         let f = locked(registry()).remove(mark);
         let Some(f) = f else { return };
-        let mut pool = locked(&self.pool);
-        if f.empty() && pool.len() < POOL_MAX {
-            pool.push(f);
-        } else {
-            drop(pool);
-            drop(f.retire(mark));
+        if f.empty()
+            && let Ok(kills) = f.oom_kills()
+        {
+            f.oom_before.store(kills.unwrap_or(0), Ordering::Relaxed);
+            let mut pool = locked(&self.pool);
+            if pool.len() < POOL_MAX {
+                pool.push(f);
+                return;
+            }
         }
+        drop(f.retire(mark));
     }
 }
 
@@ -331,6 +370,14 @@ const POOL_MAX: usize = 16;
 /// The job's cgroup, if it has one that is up.
 pub(crate) fn of(mark: &str) -> Option<Arc<Fence>> {
     locked(registry()).get(mark).cloned()
+}
+
+/// Whether the job `mark` ran out of memory so far: the kernel killed a process in its cgroup. Asked at its end,
+/// before its cgroup is let go. `None`: that is not known (unfenced, or no memory controller there).
+pub(crate) fn oom_killed(mark: &str) -> Option<bool> {
+    let f = of(mark)?;
+    let now = f.oom_kills().ok().flatten();
+    kernel::oom_killed(f.oom_before.load(Ordering::Relaxed), now)
 }
 
 impl Base {
@@ -354,6 +401,7 @@ impl Base {
             dir,
             changed: Arc::new(Wake::default()),
             keeper: std::sync::atomic::AtomicI32::new(0),
+            oom_before: AtomicU64::new(0),
         });
         locked(registry()).insert(mark.to_string(), f.clone());
         Some(f)
@@ -377,6 +425,7 @@ impl Base {
                     dir: e.path(),
                     changed: Arc::new(Wake::default()),
                     keeper: std::sync::atomic::AtomicI32::new(0),
+                    oom_before: AtomicU64::new(0),
                 };
                 f.kill_and_remove(mark);
                 killed += 1;
@@ -422,6 +471,18 @@ impl Fence {
             Ok(t) => t.lines().any(|l| l.trim() == "populated 0"),
             // A directory that is gone holds nothing.
             Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    /// The processes the kernel has killed in the cgroup for want of memory, those of cgroups below it
+    /// included. `None`: it does not count here (no memory controller).
+    fn oom_kills(&self) -> io::Result<Option<u64>> {
+        match fs::read_to_string(self.dir.join("memory.events")) {
+            Ok(t) => Ok(t
+                .lines()
+                .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

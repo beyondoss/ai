@@ -70,6 +70,9 @@ pub(crate) struct Row<'a> {
     pub notify_lost: bool,
     /// The `keep`'s number; `null` for a held start.
     pub num: Option<u64>,
+    /// Whether the kernel killed any of the job for want of memory, once it ended; absent where that is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oom_killed: Option<bool>,
     #[serde(rename = "outputEnd")]
     pub output_end: u64,
     #[serde(rename = "outputStart")]
@@ -98,6 +101,8 @@ pub(crate) struct ReadBody<'a> {
     pub data: B64<'a>,
     pub end: u64,
     pub offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oom_killed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pty: Option<Pty>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -275,6 +275,7 @@ async fn run(
     opts.jobs_dir = cli.jobs_dir.clone();
     opts.state_dir = cli.state_dir.clone();
     opts.cgroup_parent = cli.cgroup_parent.clone();
+    opts.cgroup_memory = cli.cgroup_memory;
     opts.terminals_max = cli.terminals_max;
     opts.retention = cli.retention;
     opts.running_bytes = cli.running_bytes;

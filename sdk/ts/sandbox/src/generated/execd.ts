@@ -510,6 +510,8 @@ export interface components {
             stderr: string;
             /** @description `true` when `timeout_ms` ended the command. Absent otherwise: a program can exit 124 by itself. */
             timed_out?: boolean;
+            /** @description `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted. */
+            oom_killed?: boolean;
             /** @description Present only when the command left processes running. A one-shot is one-shot: every process it started that was still alive when it ended, in its group or gone from it by `setsid`, was killed before this answer. Run a server as a job (`POST /jobs`) instead. */
             background?: {
                 pid: number;
@@ -541,6 +543,8 @@ export interface components {
             signal?: number;
             /** @description Final frame: `timeout_ms` hit; the group is already killed. */
             timed_out?: boolean;
+            /** @description Final frame. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted. */
+            oom_killed?: boolean;
             /** @description Final job frame: epoch second the job ended. */
             ended?: number;
             /** @description Final job frame: `the job is gone` (removed while followed). */
@@ -659,6 +663,8 @@ export interface components {
             code: number | null;
             /** @description Present when a signal killed the shell. */
             signal?: number;
+            /** @description Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted. */
+            oom_killed?: boolean;
             /** @description Epoch seconds. */
             started: number;
             /** @description Epoch seconds; 0 until ended. */
@@ -717,6 +723,8 @@ export interface components {
             state: "running" | "exited" | "ended";
             code: number | null;
             signal?: number;
+            /** @description Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted. */
+            oom_killed?: boolean;
             /** @description Where `data` starts: the requested offset, clamped up to the oldest retained byte. */
             offset: number;
             /** @description The end of the job's output so far (its total length in bytes), not the end of this window: a read bounded by `max` continues from `offset` plus the length of `data`. */
@@ -955,6 +963,8 @@ export interface components {
             code: number;
             /** @description The signal that killed the job. */
             signal?: number;
+            /** @description `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted. */
+            oom_killed?: boolean;
             /** @description With `all_scopes`: the job's scope. */
             scope?: string;
         };

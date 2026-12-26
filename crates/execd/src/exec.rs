@@ -497,6 +497,7 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // waiting) until it had written a full pipe more. The pipes then close, and the readers take
     // what they hold.
     let stopped = stop_background(proc.pg(), &mark).await;
+    let oom = fence::oom_killed(&mark);
     for r in readers.into_iter().flatten() {
         let _ = r.await;
     }
@@ -542,7 +543,7 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
             answer(127, &take(&out), e.to_string().as_bytes())
         }
     };
-    http::json_response(200, &with_background(payload, &stopped))
+    http::json_response(200, &with_oom(with_background(payload, &stopped), oom))
 }
 
 /// A process the command left running when it ended, and which the answer stopped.
@@ -559,6 +560,15 @@ fn with_background(mut payload: Value, stopped: &[Stopped]) -> Value {
             .iter()
             .map(|s| json!({ "pid": s.pid, "argv0": s.argv0 }))
             .collect();
+    }
+    payload
+}
+
+/// The answer with `oom_killed`: whether the kernel killed anything of the command for want of memory
+/// ([`fence::oom_killed`]). Absent where that is not known.
+fn with_oom(mut payload: Value, oom: Option<bool>) -> Value {
+    if let Some(oom) = oom {
+        payload["oom_killed"] = Value::Bool(oom);
     }
     payload
 }
@@ -760,13 +770,13 @@ pub(crate) async fn settle(
     }
 }
 
-fn final_frame(s: ExitStatus, stopped: &[Stopped]) -> Bytes {
+fn final_frame(s: ExitStatus, stopped: &[Stopped], oom: Option<bool>) -> Bytes {
     let payload = match (s.code(), s.signal()) {
         (Some(code), _) => json!({ "exit_code": code }),
         (None, Some(sig)) => json!({ "signal": sig }),
         (None, None) => json!({ "exit_code": -1 }),
     };
-    frame::json(&with_background(payload, stopped))
+    frame::json(&with_oom(with_background(payload, stopped), oom))
 }
 
 /// streaming: frames as the command produces them; the process group dies with the connection.
@@ -847,6 +857,7 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
             // closes; a descendant that outlived the group and keeps one open is let go after the
             // grace (`AfterExit`), which closes the channel.
             exited.send_replace(true);
+            let oom = fence::oom_killed(&mark);
             let mut result = Ok(());
             while let Some(f) = rx.recv().await {
                 if let Err(e) = sink.put(f).await {
@@ -855,7 +866,7 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
                 }
             }
             match result {
-                Ok(()) => match sink.put_final(final_frame(status, &stopped)).await {
+                Ok(()) => match sink.put_final(final_frame(status, &stopped, oom)).await {
                     Ok(()) => StreamEnd::Finished,
                     Err(_) => StreamEnd::Disconnected { killed: true },
                 },
@@ -911,7 +922,10 @@ async fn timed_out(
         r.abort();
     }
     let _ = sink
-        .put_final(frame::json(&json!({ "timed_out": true })))
+        .put_final(frame::json(&with_oom(
+            json!({ "timed_out": true }),
+            fence::oom_killed(mark),
+        )))
         .await;
     StreamEnd::TimedOut
 }

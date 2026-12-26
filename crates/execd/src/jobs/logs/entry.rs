@@ -30,6 +30,8 @@ pub(crate) struct Entry<'a> {
     pub(crate) continued: bool,
     pub(crate) code: Option<i32>,
     pub(crate) signal: Option<i32>,
+    /// An `exited` job ran out of memory, or did not; absent where that is not known.
+    pub(crate) oom_killed: Option<bool>,
     /// A `gap`'s size; absent when it is not known.
     pub(crate) bytes: Option<u64>,
     /// The library's read only.
@@ -86,10 +88,20 @@ impl Entry<'_> {
         flag(out, b",\"partial\":true", self.partial);
         signed(out, b",\"code\":", self.code);
         signed(out, b",\"signal\":", self.signal);
+        self.oom(out);
         number(out, b",\"bytes\":", self.bytes);
         text(out, b",\"mark\":\"", self.mark);
         text(out, b",\"scope\":\"", self.scope);
         out.push(b'}');
+    }
+
+    fn oom(&self, out: &mut Vec<u8>) {
+        flag(out, b",\"oom_killed\":true", self.oom_killed == Some(true));
+        flag(
+            out,
+            b",\"oom_killed\":false",
+            self.oom_killed == Some(false),
+        );
     }
 
     fn document_order(&self, out: &mut Vec<u8>) {
@@ -113,6 +125,7 @@ impl Entry<'_> {
         flag(out, b",\"match\":true", self.matched);
         text(out, b",\"message\":\"", self.message);
         number(out, b",\"offset\":", self.offset);
+        self.oom(out);
         flag(out, b",\"partial\":true", self.partial);
         out.extend_from_slice(b",\"run\":");
         push_u64(out, self.run);

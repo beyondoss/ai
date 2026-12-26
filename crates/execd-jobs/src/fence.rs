@@ -1,7 +1,7 @@
 //! A job's cgroup fence: which processes are the job's, how a kill reaches them, when the job has
 //! ended, and what a restart does with a job's cgroup. `execd` (`fence.rs`, `proc.rs`) performs
 //! what these decide and calls these very functions; what the properties say is in `README.md` (F1
-//! to F6).
+//! to F7).
 //!
 //! A job is *fenced* when execd made a cgroup for it and its first process was born in it: every
 //! process the job starts is in that cgroup whatever it does to its group, its session or its
@@ -109,6 +109,27 @@ pub fn unnamed_intent(keyed: bool, fenced: bool) -> (r: bool)
         return false;
     }
     !keyed && !fenced
+}
+
+/// F7. Whether a command or a job ran out of memory: `Some(true)` exactly when the kernel counted a kill in its
+/// cgroup since it was given it. `before` is the count then (a kept cgroup had other commands), `now` the count at
+/// its end; `None`: it cannot be counted, and nothing is claimed. An exit status never enters: 137 is any `SIGKILL`,
+/// and a shell whose child was killed can exit 0.
+pub fn oom_killed(before: u64, now: Option<u64>) -> (r: Option<bool>)
+    ensures
+        now is None ==> r is None,
+        now is Some ==> r == Some(now->0 > before),
+{
+    match now {
+        None => None,
+        Some(n) => {
+            if cfg!(feature = "mut_oom_blames_next") {
+                Some(n > 0)
+            } else {
+                Some(n > before)
+            }
+        },
+    }
 }
 
 /// What a restart does with a job cgroup it found under its base.
