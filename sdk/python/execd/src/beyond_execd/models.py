@@ -400,6 +400,8 @@ class LogExited:
         run: Which run of that name; 0 for an unnamed job.
         code: Its exit code; -1 when none is known.
         signal: The signal that killed it, or ``None``.
+        oom_killed: Whether the kernel killed any of its processes because memory
+            ran out; ``None`` when the sandbox could not tell.
         scope: The job's scope, with ``all_scopes``.
         type: ``exited``.
     """
@@ -409,6 +411,7 @@ class LogExited:
     run: int
     code: int
     signal: int | None = None
+    oom_killed: bool | None = None
     scope: str | None = None
     type: Literal["exited"] = "exited"
 
