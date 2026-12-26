@@ -52,6 +52,11 @@ export interface RunResult {
    */
   timedOut?: true;
   /**
+   * `true`: the kernel stopped a program in this command for memory, whatever the exit code says. `false`: it did
+   * not. Absent: this server can't tell (exit code 137 alone does not).
+   */
+  oomKilled?: boolean;
+  /**
    * Programs the command left running when it ended. They were killed: a one-shot command's processes end with it,
    * and what should keep running is a job. Absent: it left none, or the sandbox's execd is older than this field.
    */
@@ -70,11 +75,22 @@ export type Frame =
   /** Not final: the command exited with `code` but processes of its group run on. */
   | { type: "shell_exit"; code: number }
   /** Final: the command exited. `background` as in {@link RunResult.background}. */
-  | { type: "exit"; code: number; background?: StoppedProcess[] }
-  /** Final: the command was killed by `signal`. `background` as for `exit`. */
-  | { type: "signal"; signal: number; background?: StoppedProcess[] }
-  /** Final: the endpoint killed the command at `timeoutMs`. */
-  | { type: "timed_out" };
+  | {
+    type: "exit";
+    code: number;
+    /** As {@link RunResult.oomKilled}. */
+    oomKilled?: boolean;
+    background?: StoppedProcess[];
+  }
+  /** Final: the command was killed by `signal`. `oomKilled` and `background` as for `exit`. */
+  | {
+    type: "signal";
+    signal: number;
+    oomKilled?: boolean;
+    background?: StoppedProcess[];
+  }
+  /** Final: the endpoint killed the command at `timeoutMs`. `oomKilled` as for `exit`. */
+  | { type: "timed_out"; oomKilled?: boolean };
 
 /** The state of a job as the sandbox reports it. */
 export type JobState =
@@ -123,6 +139,8 @@ export interface JobInfoWire extends
   code: Schemas["Job"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
   signal?: NonNullable<Schemas["Job"]["signal"]>;
+  /** Of an ended job. As {@link RunResult.oomKilled}. */
+  oomKilled?: boolean;
   /** Present on a terminal job only. */
   pty?: PtyInfo;
 }
@@ -212,6 +230,8 @@ export interface JobChunk extends
   code: Schemas["JobOutput"]["code"];
   /** The signal that killed the shell; absent for a shell that exited, whatever its code. */
   signal?: NonNullable<Schemas["JobOutput"]["signal"]>;
+  /** Of an ended job. As {@link RunResult.oomKilled}. */
+  oomKilled?: boolean;
   data: Uint8Array;
   /** Which bytes of `data` came from stderr, as absolute `[from, len]` offsets; absent when none. */
   stderrRanges?: [number, number][];
@@ -244,9 +264,9 @@ export type JobFrame =
   | { type: "gap"; bytes: number }
   | { type: "shell_exit"; code: number }
   /** Final: the shell exited with `code`; `ended` is when (epoch seconds), absent from an endpoint that does not say. */
-  | { type: "exit"; code: number; ended?: number }
-  /** Final: signal `signal` killed the shell (its status is 128+`signal`); `ended` as for `exit`. */
-  | { type: "signal"; signal: number; ended?: number };
+  | { type: "exit"; code: number; ended?: number; oomKilled?: boolean }
+  /** Final: signal `signal` killed the shell (its status is 128+`signal`); `ended` and `oomKilled` as for `exit`. */
+  | { type: "signal"; signal: number; ended?: number; oomKilled?: boolean };
 
 /** One request of a held job (see {@link JobOps.open}). */
 export type JobOpen =

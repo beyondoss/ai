@@ -48,6 +48,8 @@ export type JobEnd =
   & {
     /** When the job ended: the time `info` reports, from the end's own frame; `null` from an endpoint that does not say. */
     endedAt: Date | null;
+    /** As {@link RunResult.oomKilled}. */
+    oomKilled?: boolean;
   }
   & (
     | {
@@ -289,6 +291,7 @@ function endOf(
   status: number,
   signal: number | undefined,
   ended: number | undefined,
+  oomKilled: boolean | undefined,
 ): JobEnd {
   const endedAt = endedAtOf(ended);
   if (signal !== undefined) {
@@ -298,38 +301,48 @@ function endOf(
       signal: signalName(signal),
       status,
       endedAt,
+      ...(oomKilled === undefined ? {} : { oomKilled }),
     };
   }
-  return status === LOST_CODE ? lost(endedAt) : {
+  return status === LOST_CODE ? lost(endedAt, oomKilled) : {
     type: "exited",
     exitCode: status,
     signal: null,
     status,
     endedAt,
+    ...(oomKilled === undefined ? {} : { oomKilled }),
   };
 }
 
-const lost = (endedAt: Date | null): JobEnd => ({
+const lost = (
+  endedAt: Date | null,
+  oomKilled: boolean | undefined,
+): JobEnd => ({
   type: "lost",
   exitCode: null,
   signal: null,
   status: null,
   endedAt,
+  ...(oomKilled === undefined ? {} : { oomKilled }),
 });
 
 function endOfFrame(f: JobFrame): JobEnd | undefined {
-  if (f.type === "exit") return endOf(f.code, undefined, f.ended);
-  if (f.type === "signal") return endOf(128 + f.signal, f.signal, f.ended);
+  if (f.type === "exit") {
+    return endOf(f.code, undefined, f.ended, f.oomKilled);
+  }
+  if (f.type === "signal") {
+    return endOf(128 + f.signal, f.signal, f.ended, f.oomKilled);
+  }
   return undefined;
 }
 
 /** A job as the wire lists it, in this surface's shape. */
 export function infoOf(w: JobInfoWire): JobInfo {
   const end = w.state === "lost"
-    ? lost(endedAtOf(w.ended))
+    ? lost(endedAtOf(w.ended), w.oomKilled)
     : w.code === null
     ? null
-    : endOf(w.code, w.signal, w.ended);
+    : endOf(w.code, w.signal, w.ended, w.oomKilled);
   return {
     id: w.id,
     state: w.state === "gone" ? "lost" : w.state,

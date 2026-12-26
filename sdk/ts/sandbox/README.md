@@ -244,6 +244,8 @@ There is no time limit on a command unless you set one.
 
 - `exec(command, args, { timeoutMs })` kills the command in the sandbox; the result has
   `timedOut` and exit code 124.
+- A result, a stream's last frame and a job's end have `oomKilled`: `true` = the kernel stopped a
+  program in this command for memory; `false` = it did not; absent = this server can't tell.
 - `job.wait({ timeoutMs })` stops waiting; the job runs on.
 - A stream silent for 30 seconds is dead. A quiet command is not silent: `execd` sends a heartbeat.
 - A request must be answered within 60 seconds (10 minutes for a large upload). A file read or

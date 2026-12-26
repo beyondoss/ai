@@ -737,12 +737,12 @@ def instant(epoch: int) -> datetime:
         raise ProtocolError("the sandbox sent a time that is none") from None
 
 
-def end_of(code: int, signal: int | None, ended: int | None) -> JobEnd:
+def end_of(code: int, signal: int | None, ended: int | None, *, oom_killed: bool | None) -> JobEnd:
     """How a job ended, from the wire's status. execd's status for an end nobody saw is -1."""
     when = instant(ended) if ended else None
     if signal is not None:
-        return JobKilled(signal, when)
-    return JobLost(when) if code < 0 else JobExited(code, when)
+        return JobKilled(signal, when, oom_killed)
+    return JobLost(when, oom_killed) if code < 0 else JobExited(code, when, oom_killed)
 
 
 def authority_of(k: Kernel, status: int, body: bytes, ours: str) -> str:
@@ -782,6 +782,8 @@ class Line:
     run: int | None = None
     #: A final frame's end time, in epoch seconds.
     ended: int | None = None
+    #: A final frame's ``oom_killed``.
+    oom_killed: bool | None = None
     #: Why the frame is bad.
     note: str = ""
 
@@ -826,9 +828,9 @@ def _read_frame(said: _api.Frame, sent_key: str) -> Line:
     if said.shell_exit is not None:
         return Line(Frame.shell_exit(said.shell_exit))
     if said.exit_code is not None:
-        return Line(Frame.exit(said.exit_code, 0), ended=said.ended)
+        return Line(Frame.exit(said.exit_code, 0), ended=said.ended, oom_killed=said.oom_killed)
     if said.signal is not None:
-        return Line(Frame.exit(0, said.signal), ended=said.ended)
+        return Line(Frame.exit(0, said.signal), ended=said.ended, oom_killed=said.oom_killed)
     if said.timed_out:
         return bad_line("the sandbox timed the job out")
     return Line(Frame.HEARTBEAT)

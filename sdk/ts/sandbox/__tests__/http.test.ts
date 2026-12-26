@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { text, utf8 } from "../src/bytes.js";
-import { decodeFrameLine, excerpt, HttpTransport } from "../src/http.js";
+import {
+  decodeFrameLine,
+  decodeOutput,
+  excerpt,
+  HttpTransport,
+} from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
 import type { Frame } from "../src/transport.js";
 import { fakeEndpoint, json, ok } from "./fake-endpoint.js";
@@ -487,6 +492,48 @@ describe("HttpTransport.stream", () => {
       }
       expect(frames.at(-1)!.type).toBe(type);
     }
+  });
+
+  it("says oom_killed as the final frame did, and leaves it absent when the frame did", async () => {
+    for (
+      const last of ["\"exit_code\":137", "\"signal\":9", "\"timed_out\":true"]
+    ) {
+      for (
+        const [member, said] of [
+          [",\"oom_killed\":true", true],
+          [",\"oom_killed\":false", false],
+          ["", undefined],
+          [",\"oom_killed\":\"yes\"", undefined],
+        ] as const
+      ) {
+        const e = await streamingEndpoint((res) =>
+          res.end(`{${last}${member}}\n`)
+        );
+        const frames: Frame[] = [];
+        for await (
+          const f of new HttpTransport({ url: e.url }).stream("x", [])
+        ) {
+          frames.push(f);
+        }
+        const got = frames.at(-1)!;
+        expect("oomKilled" in got ? got.oomKilled : undefined).toBe(said);
+        expect("oomKilled" in got).toBe(said !== undefined);
+      }
+    }
+  });
+
+  it("says oom_killed as a one-shot answer did, and never infers it from 137", () => {
+    const answer = { exit_code: 137, stdout: "", stderr: "" };
+    const read = (more: Record<string, unknown>) =>
+      decodeOutput({ ...answer, ...more }, "u", 1024);
+    expect(read({ oom_killed: true }).oomKilled).toBe(true);
+    expect(read({ oom_killed: false }).oomKilled).toBe(false);
+    expect(read({ timed_out: true, oom_killed: true })).toMatchObject({
+      timedOut: true,
+      oomKilled: true,
+    });
+    expect("oomKilled" in read({})).toBe(false);
+    expect("oomKilled" in read({ oom_killed: 1 })).toBe(false);
   });
 
   it("closes the stream when the caller's AbortSignal fires", async () => {

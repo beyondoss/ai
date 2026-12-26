@@ -36,6 +36,7 @@ from beyond_execd import (
     EndpointError,
     InvalidRequestError,
     JobExistsError,
+    JobExited,
     JobGoneError,
     JobLost,
     KeyConflictError,
@@ -453,6 +454,20 @@ def test_a_job_the_sandbox_lost_has_that_end() -> None:
     with fake(handle) as server:
         (info,) = client(server.url).jobs.list()
     assert info.state == "lost" and isinstance(info.end, JobLost)
+
+
+@pytest.mark.parametrize("said", [True, False, None])
+def test_an_ended_rows_oom_killed_is_on_its_end(said: bool | None) -> None:
+    def handle(conn: Conn, seen: Seen) -> bool:
+        ended = row(state="ended", code=137)
+        if said is not None:
+            ended["oom_killed"] = said
+        conn.answer(json.dumps({"jobs": [ended]}).encode())
+        return True
+
+    with fake(handle) as server:
+        (info,) = client(server.url).jobs.list()
+    assert isinstance(info.end, JobExited) and info.end.oom_killed is said
 
 
 def test_a_pattern_of_bytes_is_refused_and_dropped_output_is_said() -> None:
