@@ -128,7 +128,7 @@ A `Job` holds no connection: keep `job.cursor` and rebuild it with `sb.jobs.resu
 | `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`      | Other jobs of the scope                                                   |
 
 A `JobEnd` is `{ type: "exited", exitCode }`, `{ type: "killed", signal }` or `{ type: "lost" }`
-(the sandbox no longer knows), each with `endedAt`. `exitCode` is `null` unless the shell exited;
+(the sandbox no longer knows), each with `endedAt` and, when the server says, `oomKilled`. `exitCode` is `null` unless the shell exited;
 `signal` is a Linux name or `null`. In `list()`, a state this version does not know is
 `"unknown"`, with the word in `rawState`.
 

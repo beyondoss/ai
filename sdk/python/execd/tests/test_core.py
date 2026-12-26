@@ -890,6 +890,33 @@ def test_no_time_limit_is_none_or_infinity() -> None:
         assert [json.loads(r.body).get("timeout_ms") for r in server.requests] == [None, 1500]
 
 
+# ---- out of memory -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("member", "said"),
+    [(b',"oom_killed":true', True), (b',"oom_killed":false', False), (b"", None)],
+)
+def test_oom_killed_is_what_the_sandbox_said_and_never_read_from_137(
+    member: bytes, said: bool | None
+) -> None:
+    def handle(conn: Conn, seen: Seen) -> bool:
+        if json.loads(seen.body).get("stream"):
+            conn.stream()
+            conn.chunk(b'{"exit_code":137%s}\n' % member)
+            conn.end()
+        else:
+            conn.answer(b'{"exit_code":137,"stdout":"","stderr":""%s}' % member)
+        return True
+
+    with fake(handle) as server:
+        sb = client(server.url)
+        assert sb.exec(["x"]).oom_killed is said
+        with sb.stream(["x"]) as frames:
+            (last,) = list(frames)
+    assert last == beyond_execd.Exit(137, oom_killed=said)
+
+
 # ---- errors ------------------------------------------------------------------------------------
 
 

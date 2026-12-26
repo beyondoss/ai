@@ -136,9 +136,13 @@ function faultClass(
   }
 }
 
-/** A final frame's end time, when the endpoint said one: absent stays absent. */
-const endedOf = (l: { ended?: number } | undefined): { ended?: number } =>
-  l?.ended === undefined ? {} : { ended: l.ended };
+/** A final frame's end time and `oom_killed`, when the endpoint said them: absent stays absent. */
+const endOfLine = (
+  l: JobLine | undefined,
+): { ended?: number; oomKilled?: boolean } => ({
+  ...(l?.ended === undefined ? {} : { ended: l.ended }),
+  ...(l?.oomKilled === undefined ? {} : { oomKilled: l.oomKilled }),
+});
 
 /** Frames in order, `started` first for a start and the last `exit` or `signal`. Closing detaches. */
 export async function* held(
@@ -370,8 +374,8 @@ export async function* held(
           case "deliverExit":
             if (a.dropped > 0) yield { type: "gap", bytes: a.dropped };
             yield a.killed
-              ? { type: "signal", signal: a.signal, ...endedOf(line) }
-              : { type: "exit", code: a.code, ...endedOf(line) };
+              ? { type: "signal", signal: a.signal, ...endOfLine(line) }
+              : { type: "exit", code: a.code, ...endOfLine(line) };
             ev = { t: "exitTaken" };
             break;
           case "sleep":

@@ -1416,8 +1416,14 @@ export function decodeOutput(
     stdout,
     stderr,
     ...(v.timed_out === true ? { timedOut: true } : {}),
+    ...oomOf(v.oom_killed),
     ...backgroundOf(v.background, url),
   };
+}
+
+/** The `oom_killed` member of an answer, absent when the answer has none: absent is never `false`. */
+function oomOf(v: unknown): { oomKilled?: boolean } {
+  return typeof v === "boolean" ? { oomKilled: v } : {};
 }
 
 /** The `background` member of a result or a final frame, absent when the answer has none. */
@@ -1503,15 +1509,19 @@ export function decodeFrameLine(line: Uint8Array, url = "endpoint"): Decoded[] {
     out.push({
       type: "exit",
       code: v.exit_code,
+      ...oomOf(v.oom_killed),
       ...backgroundOf(v.background, url),
     });
   } else if (typeof v.signal === "number" && Number.isInteger(v.signal)) {
     out.push({
       type: "signal",
       signal: v.signal,
+      ...oomOf(v.oom_killed),
       ...backgroundOf(v.background, url),
     });
-  } else if (v.timed_out === true) out.push({ type: "timed_out" });
+  } else if (v.timed_out === true) {
+    out.push({ type: "timed_out", ...oomOf(v.oom_killed) });
+  }
   if (out.length === 0) out.push("heartbeat");
   return out;
 }
@@ -1864,6 +1874,7 @@ class HttpJobs implements JobOps {
         id: j.id,
         ...st,
         ...jobSignal(j, st),
+        ...oomOf(j.oom_killed),
         kept: j.kept === true,
         num: typeof j.num === "number" ? j.num : null,
         kind: typeof j.kind === "string" ? j.kind : null,
@@ -1926,6 +1937,7 @@ class HttpJobs implements JobOps {
     return {
       ...st,
       ...jobSignal(v, st),
+      ...oomOf(v.oom_killed),
       offset: count(v.offset),
       end: count(v.end),
       data,
@@ -2272,6 +2284,8 @@ export interface JobLine {
   run?: number;
   /** A final frame's end time (epoch seconds), when the endpoint's frame carries one. */
   ended?: number;
+  /** A final frame's `oom_killed`, when the endpoint's frame carries one. */
+  oomKilled?: boolean;
   /** Why the frame is `bad`. */
   note?: string;
 }
@@ -2429,11 +2443,17 @@ export function decodeJobLine(line: Uint8Array, sentKey?: string): JobLine {
   }
   if (typeof v.exit_code === "number") {
     if (!int32(v.exit_code)) return bad("an exit_code that is not an integer");
-    return withEnded({ frame: { t: "exit", code: v.exit_code, signal: 0 } }, v);
+    return withEnded({
+      frame: { t: "exit", code: v.exit_code, signal: 0 },
+      ...oomOf(v.oom_killed),
+    }, v);
   }
   if (typeof v.signal === "number") {
     if (!int32(v.signal)) return bad("a signal that is not an integer");
-    return withEnded({ frame: { t: "exit", code: 0, signal: v.signal } }, v);
+    return withEnded({
+      frame: { t: "exit", code: 0, signal: v.signal },
+      ...oomOf(v.oom_killed),
+    }, v);
   }
   if (v.timed_out === true) return bad("the endpoint timed the job out");
   return { frame: { t: "heartbeat" } };

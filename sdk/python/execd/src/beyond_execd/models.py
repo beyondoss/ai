@@ -36,6 +36,9 @@ class ExecResult:
         stderr: What it wrote to stderr.
         timed_out: ``timeout`` ended it. (A command may exit 124 by itself.)
         background: Processes it left running, which were killed.
+        oom_killed: ``True``: the kernel stopped a program in this command for memory, whatever the
+            exit code says. ``False``: it did not. ``None``: this server can't tell (exit code 137
+            alone does not).
     """
 
     argv: tuple[str, ...]
@@ -44,6 +47,7 @@ class ExecResult:
     stderr: bytes
     timed_out: bool = False
     background: tuple[Process, ...] = ()
+    oom_killed: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -117,10 +121,12 @@ class Exit:
     Attributes:
         code: Its exit code.
         background: Processes it left running, which were killed.
+        oom_killed: As ``ExecResult.oom_killed``.
     """
 
     code: int
     background: tuple[Process, ...] = ()
+    oom_killed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,15 +136,23 @@ class Killed:
     Attributes:
         signal: The signal's number.
         background: Processes it left running, which were killed.
+        oom_killed: As ``ExecResult.oom_killed``.
     """
 
     signal: int
     background: tuple[Process, ...] = ()
+    oom_killed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TimedOut:
-    """The last frame: ``timeout`` ended the command."""
+    """The last frame: ``timeout`` ended the command.
+
+    Attributes:
+        oom_killed: As ``ExecResult.oom_killed``.
+    """
+
+    oom_killed: bool | None = None
 
 
 Frame = Stdout | Stderr | ShellExit | Exit | Killed | TimedOut
@@ -155,10 +169,12 @@ class JobExited:
     Attributes:
         exit_code: Its exit code.
         ended_at: When it ended, or ``None`` when the sandbox did not say.
+        oom_killed: As ``ExecResult.oom_killed``.
     """
 
     exit_code: int
     ended_at: datetime | None = None
+    oom_killed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,10 +184,12 @@ class JobKilled:
     Attributes:
         signal: The signal's number.
         ended_at: When it ended, or ``None`` when the sandbox did not say.
+        oom_killed: As ``ExecResult.oom_killed``.
     """
 
     signal: int
     ended_at: datetime | None = None
+    oom_killed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,9 +198,11 @@ class JobLost:
 
     Attributes:
         ended_at: When it ended, or ``None`` when the sandbox did not say.
+        oom_killed: As ``ExecResult.oom_killed``.
     """
 
     ended_at: datetime | None = None
+    oom_killed: bool | None = None
 
 
 JobEnd = JobExited | JobKilled | JobLost

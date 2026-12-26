@@ -365,7 +365,9 @@ async def follow(
                     if a.dropped:
                         batch.append(Gap(a.dropped))
                     signal = a.signal if a.killed else None
-                    batch.append(Ended(K.end_of(a.code, signal, line.ended)))
+                    batch.append(
+                        Ended(K.end_of(a.code, signal, line.ended, oom_killed=line.oom_killed))
+                    )
                     yield batch
                     batch = []
                     event = K.Event.EXIT_TAKEN

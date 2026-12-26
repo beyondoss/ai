@@ -133,9 +133,9 @@ def info_of(row: _api.Job) -> JobInfo:
     state: JobState = _STATES.get(row.state, "unknown")
     end: JobEnd | None = None
     if state == "lost":
-        end = JobLost(_when(row.ended))
+        end = JobLost(_when(row.ended), row.oom_killed)
     elif row.code is not None:
-        end = K.end_of(row.code, row.signal, row.ended)
+        end = K.end_of(row.code, row.signal, row.ended, oom_killed=row.oom_killed)
     pty = row.pty
     return JobInfo(
         id=row.id,

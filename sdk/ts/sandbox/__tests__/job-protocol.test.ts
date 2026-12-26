@@ -73,6 +73,18 @@ describe("job frames keep their stream", () => {
     }
   });
 
+  it("reads a final frame's oom_killed, and leaves it absent when the endpoint sends none", () => {
+    for (const last of [{ exit_code: 137 }, { signal: 9 }]) {
+      for (const oom_killed of [true, false]) {
+        expect(decodeJobLine(line({ ...last, oom_killed, ended: 1 })))
+          .toMatchObject({ oomKilled: oom_killed, ended: 1 });
+      }
+      expect("oomKilled" in decodeJobLine(line(last))).toBe(false);
+      expect("oomKilled" in decodeJobLine(line({ ...last, oom_killed: null })))
+        .toBe(false);
+    }
+  });
+
   it("reads the mark an endpoint echoes, and says `bad` for what is not a frame", () => {
     expect(
       decodeJobLine(line({ attached: { mark: "00ff", from: 9 } })).frame,
@@ -118,6 +130,18 @@ describe("job ops over HTTP", () => {
     closers.push(e.close);
     return { t: new HttpTransport({ url: e.url }), seen };
   }
+
+  it("reads a job read's oom_killed", async () => {
+    const { t } = await jobs(() => [200, {
+      state: "ended",
+      code: 137,
+      oom_killed: true,
+      offset: 0,
+      end: 0,
+      data: "",
+    }]);
+    expect((await t.jobs.read("s", "aa", 0, 10)).oomKilled).toBe(true);
+  });
 
   it("reads stderr_ranges", async () => {
     const { t } = await jobs(() => [200, {
@@ -882,6 +906,18 @@ describe("a list from a newer or a broken sandbox", () => {
     expect(await listing([row({ state: "paused" })])).toMatchObject([
       { id: "aa", state: "unknown", rawState: "paused", end: null },
     ]);
+  });
+
+  it("says an ended row's oom_killed on its end, and leaves it absent when the row does", async () => {
+    const ended = { state: "ended", code: 137, ended: 2 };
+    const [yes, no, unsaid] = await listing([
+      row({ ...ended, oom_killed: true }),
+      row({ ...ended, oom_killed: false }),
+      row(ended),
+    ]);
+    expect(yes!.end?.oomKilled).toBe(true);
+    expect(no!.end?.oomKilled).toBe(false);
+    expect("oomKilled" in unsaid!.end!).toBe(false);
   });
 
   it("skips no row: one that breaks the contract is a ProtocolError", async () => {

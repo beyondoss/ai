@@ -163,11 +163,11 @@ def _events(frame: _api.Frame) -> list[Frame]:
             f"the sandbox failed mid-command: {frame.error} (the command may have been killed)"
         )
     if frame.exit_code is not None:
-        events.append(Exit(frame.exit_code, _processes(frame.background)))
+        events.append(Exit(frame.exit_code, _processes(frame.background), frame.oom_killed))
     elif frame.signal is not None:
-        events.append(Killed(frame.signal, _processes(frame.background)))
+        events.append(Killed(frame.signal, _processes(frame.background), frame.oom_killed))
     elif frame.timed_out:
-        events.append(TimedOut())
+        events.append(TimedOut(frame.oom_killed))
     return events
 
 
@@ -219,5 +219,6 @@ async def run(transport: AsyncTransport, call: Call, *, check: bool) -> ExecResu
         stderr=answer.stderr,
         timed_out=bool(answer.timed_out),
         background=_processes(answer.background),
+        oom_killed=answer.oom_killed,
     )
     return result.check() if check else result
