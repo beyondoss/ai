@@ -387,6 +387,8 @@ async fn a_probe_an_execd_could_not_remove_goes_at_the_next_start() {
     if left {
         sudo(&["rmdir", stale.to_str().unwrap()]);
     }
+    // execd's own shared one stays for the next.
+    sudo(&["rmdir", parent.join("execd-shared").to_str().unwrap()]);
     sudo(&["rmdir", parent.to_str().unwrap()]);
     assert!(!left, "the stale probe is still there");
 }

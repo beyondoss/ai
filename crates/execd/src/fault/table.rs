@@ -135,6 +135,7 @@ points! {
     SpoolRemove "spool.remove" EFFECT Blocking "spool.rs: a spool removed";
     TreeUnlink "tree.unlink" EFFECT Blocking "rmtree.rs: one entry of a tree";
     CgroupMkdir "cgroup.mkdir" EFFECT Blocking "fence.rs: a cgroup made";
+    CgroupMemory "cgroup.memory" EFFECT Blocking "fence.rs: the memory controller turned on for the cgroups of a named parent";
     CgroupRmdir "cgroup.rmdir" EFFECT Blocking "fence.rs: a cgroup removed";
     CgroupKill "cgroup.kill" EFFECT Blocking "fence.rs: everything in one killed";
     CgroupThread "cgroup.thread" EFFECT Blocking "fence.rs: the thread that waits to remove one";

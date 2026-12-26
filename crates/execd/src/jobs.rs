@@ -152,6 +152,9 @@ pub(crate) struct Job {
     /// The ledger never vouches for its output: a sync of it failed, or a restart found it over
     /// (`persist::found_over_unvouched`).
     unvouched: bool,
+    /// Whether it ran out of memory ([`fence::oom_killed`]), read at its end. `None` until then, and where
+    /// that is not known.
+    oom_killed: Option<bool>,
     /// An unkeyed start with no cgroup, whose row is saved before its spawn (`kernel::fence::unnamed_intent`).
     intent: bool,
 }
@@ -164,6 +167,11 @@ pub(crate) struct Argv {
 }
 
 impl Job {
+    /// Whether it ran out of memory, once it is said to have ended.
+    fn oom_killed(&self) -> Option<bool> {
+        self.oom_killed.filter(|_| self.k.ended())
+    }
+
     /// The end's stamp, set once, when the job is first known ended: at or after its last read and its birth.
     fn stamp_end(&mut self) {
         if self.end_ns == 0 && self.k.ended() {
@@ -418,6 +426,7 @@ impl Jobs {
                 )?;
                 let mut row = row;
                 (row.born, row.end_ns) = (j.born, j.end_ns);
+                row.oom_killed = j.oom_killed;
                 row.halted = self.halted.load(Ordering::Acquire);
                 Some(
                     if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
@@ -1249,6 +1258,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         name: j.name.as_deref(),
         notify_lost: j.notify_lost,
         num: j.k.num(),
+        oom_killed: j.oom_killed(),
         output_end: j.out_end,
         output_start: j.out_base,
         pty: pty_of(j),
@@ -1264,6 +1274,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
 struct Status {
     code: Option<i32>,
     end: u64,
+    oom_killed: Option<bool>,
     pty: Option<answer::Pty>,
     signal: Option<i32>,
     state: &'static str,
@@ -1274,6 +1285,7 @@ fn status_of(j: &Job) -> Status {
     Status {
         code,
         end: j.out_end,
+        oom_killed: j.oom_killed(),
         pty: pty_of(j),
         signal: j.k.signal(),
         state,
@@ -1295,6 +1307,7 @@ fn read_answer(
         data: answer::B64(&data),
         end: s.end,
         offset: from,
+        oom_killed: s.oom_killed,
         pty: s.pty,
         signal: s.signal,
         state: s.state,
@@ -3360,6 +3373,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 keeper: None,
                                 pipes_lost: false,
                                 unsynced: false,
+                                oom_killed: None,
                                 unvouched: false,
                                 intent: false,
                             }));
@@ -4361,7 +4375,8 @@ async fn supervise_after(
     output::finish(ctx, cell, false).await;
     drop(exits);
     fault::point_blocking(At::EndOutputFinished, Who::Mark(&mark));
-    // Nothing is left in the job's cgroup: it goes.
+    // Nothing is left in the job's cgroup: it goes, and what it counted is kept.
+    let oom_killed = fence::oom_killed(&mark);
     fence::release(&mark).await;
     if cfg!(feature = "mut_end_waits_for_output_sync") {
         let _ = sync_output(ctx, cell).await;
@@ -4369,6 +4384,7 @@ async fn supervise_after(
     // The end is observable from here on: notify calls back. The disk is not waited for ([`settle`]).
     {
         let mut j = locked(cell);
+        j.oom_killed = oom_killed;
         let act = kernel::step(
             &mut j.k,
             Ev::GroupEmpty {
@@ -4707,8 +4723,14 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         } else {
             None
         };
-        // A job that does not come back as running holds no cgroup.
+        // A row that says how the job ended says this too.
+        let mut oom_killed = e
+            .oom_killed
+            .filter(|_| stands || matches!(e.phase, Saved::Ended));
+        // A job that does not come back as running holds no cgroup: one that ended while no execd ran left its
+        // count there.
         if pg.is_none() {
+            oom_killed = oom_killed.or_else(|| fence::oom_killed(&e.mark));
             fence::release_now(&e.mark);
         }
         // The job's spool, which the old execd made and the ledger names, and whose log its keeper still writes.
@@ -4831,6 +4853,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             keeper,
             pipes_lost,
             unsynced: unvouched,
+            oom_killed,
             unvouched,
             intent: false,
         };
@@ -5063,6 +5086,7 @@ async fn supervise_adopted(ctx: Arc<Ctx>, cell: JobCell, key: Key, pg: proc::Pg)
         }
     }
     drop(exits);
+    let oom_killed = fence::oom_killed(&mark);
     fence::release(&mark).await;
     finish_output(&ctx, &cell).await;
     output::finish(&ctx, &cell, false).await;
@@ -5079,6 +5103,7 @@ async fn supervise_adopted(ctx: Arc<Ctx>, cell: JobCell, key: Key, pg: proc::Pg)
         };
         let (code, signal) =
             kernel::adopted_status(row, left, false).unwrap_or((kernel::LOST_CODE, None));
+        j.oom_killed = oom_killed;
         let act = kernel::step(
             &mut j.k,
             Ev::GroupEmpty {
@@ -5273,7 +5298,7 @@ async fn follow(
             /// would hold up the job's writer, and with it one of the few turns at the disk.
             Data(Option<(output::Guard, output::Upto)>),
             Frame(Bytes),
-            End(i32, Option<i32>, u64),
+            End(i32, Option<i32>, u64, Option<bool>),
             /// Over, with its output not known yet.
             Unsettled,
             Wait,
@@ -5312,7 +5337,7 @@ async fn follow(
                                 if j.unseen && output {
                                     break Next::Unsettled;
                                 }
-                                break Next::End(c, signal, j.k.ended_at());
+                                break Next::End(c, signal, j.k.ended_at(), j.oom_killed());
                             }
                             (Follow::Wait, _) => {
                                 sent = at;
@@ -5384,7 +5409,7 @@ async fn follow(
             // Made a frame above.
             Next::Data(..) => {}
             Next::Frame(f) => sink.put(f).await?,
-            Next::End(c, signal, ended) => {
+            Next::End(c, signal, ended, oom) => {
                 // As a stream reports it: `signal` in place of `exit_code` for a death by signal, and
                 // `ended`, the epoch second `info` and `list` give, once the job has one.
                 let mut last = match signal {
@@ -5393,6 +5418,9 @@ async fn follow(
                 };
                 if ended > 0 {
                     last["ended"] = json!(ended);
+                }
+                if let Some(oom) = oom {
+                    last["oom_killed"] = json!(oom);
                 }
                 sink.put_final(frame::json(&last)).await?;
                 return Ok(StreamEnd::Finished);
@@ -5555,6 +5583,7 @@ mod retention_policy_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
+            oom_killed: None,
             unvouched: false,
             intent: false,
         }
@@ -5948,6 +5977,7 @@ mod answer_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
+            oom_killed: None,
             unvouched: false,
             intent: false,
         }

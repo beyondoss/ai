@@ -149,6 +149,9 @@ pub(crate) struct Entry {
     /// execd puts it back (K6), so a start retried across the restart replays the job. `None`: an unkeyed start.
     #[serde(default)]
     pub idem: Option<Idem>,
+    /// Whether the job ran out of memory (`jobs::Job`), once it ended; absent where that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_killed: Option<bool>,
     /// The path of the job's cgroup, when it has one: a restart adopts it (and an execd whose ledger
     /// does not name a job cgroup kills what runs in it). Absent for an unfenced job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +467,7 @@ impl Entry {
             started: k.started,
             born: 0,
             end_ns: 0,
+            oom_killed: None,
             spool: spool.map(|p| p.to_string_lossy().into_owned()),
             out,
             term: match k.term {

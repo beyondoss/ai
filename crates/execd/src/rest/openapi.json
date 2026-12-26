@@ -4109,6 +4109,10 @@
             "type": "boolean",
             "description": "`true` when `timeout_ms` ended the command. Absent otherwise: a program can exit 124 by itself."
           },
+          "oom_killed": {
+            "type": "boolean",
+            "description": "`true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."
+          },
           "background": {
             "type": "array",
             "description": "Present only when the command left processes running. A one-shot is one-shot: every process it started that was still alive when it ended, in its group or gone from it by `setsid`, was killed before this answer. Run a server as a job (`POST /jobs`) instead.",
@@ -4185,6 +4189,10 @@
           "timed_out": {
             "type": "boolean",
             "description": "Final frame: `timeout_ms` hit; the group is already killed."
+          },
+          "oom_killed": {
+            "type": "boolean",
+            "description": "Final frame. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."
           },
           "ended": {
             "type": "integer",
@@ -4465,6 +4473,10 @@
             "type": "integer",
             "description": "Present when a signal killed the shell."
           },
+          "oom_killed": {
+            "type": "boolean",
+            "description": "Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."
+          },
           "started": {
             "type": "integer",
             "description": "Epoch seconds."
@@ -4635,6 +4647,10 @@
           },
           "signal": {
             "type": "integer"
+          },
+          "oom_killed": {
+            "type": "boolean",
+            "description": "Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."
           },
           "offset": {
             "type": "integer",
@@ -5268,6 +5284,10 @@
           "signal": {
             "type": "integer",
             "description": "The signal that killed the job."
+          },
+          "oom_killed": {
+            "type": "boolean",
+            "description": "`true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."
           },
           "scope": {
             "type": "string",

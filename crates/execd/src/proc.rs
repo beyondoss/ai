@@ -1775,7 +1775,7 @@ mod tests {
         cmd.arg("30");
         let proc = spawn(
             &mut cmd,
-            fence::Base::open(None).unwrap().join(None).unwrap(),
+            fence::Base::open(None, false).unwrap().join(None).unwrap(),
         )
         .await
         .unwrap();

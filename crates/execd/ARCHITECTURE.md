@@ -88,7 +88,7 @@ variables alone ([Configuration](#configuration)).
 execd has no command-line flags. It is configured by `EXECD_*` environment variables, each read once at startup in
 `src/config.rs` and nowhere else: `EXECD_LISTEN`, `EXECD_ROOT`, `EXECD_HOME`, `EXECD_BEARER_FILE`, `EXECD_BEARER`,
 `EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`, `EXECD_CGROUP_PARENT`,
-`EXECD_LOG`, `EXECD_WORKER_THREADS`, `EXECD_IDLE_TIMEOUT_MS`, and the four retention knobs `EXECD_JOB_OUTPUT_MS`,
+`EXECD_CGROUP_MEMORY`, `EXECD_LOG`, `EXECD_WORKER_THREADS`, `EXECD_IDLE_TIMEOUT_MS`, and the four retention knobs `EXECD_JOB_OUTPUT_MS`,
 `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX` and `EXECD_JOB_ENTRY_MS` (the table is in the README; see "Ended jobs: retention").
 The pool that bounds off-loop disk work is not a variable: it is the constant `DISK_WRITERS` (eight), and the reasons for the number
 are under "Job output is written off the runtime". A value that does not parse is an error
@@ -1831,9 +1831,9 @@ each and a job's `trap` running on each.
   from the Fargate and E2B kernels, and are not used.
 - **The job's cgroup (the fence).** Each job is born into a cgroup of its own, `<base>/job-<owner>-<mark>`, where `<base>` is
   the cgroup named by `EXECD_CGROUP_PARENT` (`Options::cgroup_parent`), else execd's own (`/proc/self/cgroup`), and `<owner>` a hash of the state
-  directory, so a restart finds its own and sweeps only its own. No controller is enabled on these children, so membership,
-  `cgroup.kill` and `cgroup.events` (all core files) are all it takes, the no-internal-processes rule does not apply, and the
-  memory limits of the cgroup above still cover every job. The child enters it before it execs: it writes `0` to the
+  directory, so a restart finds its own and sweeps only its own. Membership,
+  `cgroup.kill` and `cgroup.events` (all core files) are all it takes, so no controller is needed on these children, and the
+  memory limits of the cgroup above cover every job. The child enters it before it execs: it writes `0` to the
   cgroup's `cgroup.procs` in a `pre_exec` closure (`crates/execd-cgroup`, the only `unsafe` in execd, because `std::process`
   has no `CLONE_INTO_CGROUP`; the descriptor is opened before the fork and the closure makes one `write`), so no process of
   the job exists outside it, and a failed write fails the start. A one-shot's child makes the same write as its first step,
@@ -1873,16 +1873,27 @@ each and a job's `trap` running on each.
 - **The named parent.** With `EXECD_CGROUP_PARENT` everything execd starts for a caller is born under that cgroup and none of
   it in execd's: a job, a one-shot and a stream in cgroups of their own inside it; a terminal's keeper in its job's cgroup
   (the job's kill must reach it and the session it starts, and it is the job's work); the run-as file helper, `tar`, `mkdir`
-  and the archive apply's `sh`, and a job or command that could not be fenced, in the parent itself. A memory limit there
+  and the archive apply's `sh`, and a job or command that could not be fenced, in one they share there (`execd-shared`). A memory limit there
   then covers all of it and not execd. It is structural: `proc::spawn` and `proc::spawn_oneshot` are the only starts, each
   takes the `Join` that only `fence::Base` makes, and `tests/spawn_sites.rs` lists every spawn in the crates so a new one
   turns it red. execd checks at start that the directory is on `cgroup2`, that a cgroup can be made and removed under it,
-  and that a process can move into it (a probe), and refuses to start otherwise; a child that cannot move in later fails
-  its start. Do not enable domain controllers for the parent's children (`cgroup.subtree_control`): no process could join
-  it. Recovery adopts and sweeps under the same base. Where execd's own `oom_score_adj` is below 0 (the deployment
+  and that a process can move into the shared one (a probe), and refuses to start otherwise; a child that cannot move in later fails
+  its start. execd puts no process in the parent itself, so its children may have domain controllers (`cgroup.subtree_control`), which
+  no process could join it with. Recovery adopts and sweeps under the same base. Where execd's own `oom_score_adj` is below 0 (the deployment
   protects it from the OOM killer), every child's is put back to 0 before it execs. A child that joins a cgroup by
   `pre_exec` (a job, a helper) costs a `fork`; a one-shot and a stream do not. `tests/cgroup_parent.rs` drives each path
   (red under `mut_unfenced_left_outside` and `mut_oom_score_inherited`).
+
+- **Out of memory.** With `EXECD_CGROUP_MEMORY` execd turns `memory` on for the named parent's children, and each command's and
+  job's cgroup has a `memory.events`, where the kernel counts what it killed there for want of memory (`oom_kill`). It is read
+  once, at the end and before the cgroup is let go, and told as `oom_killed` on a command's answer, on the last frame of a
+  stream, on an ended job (its row, a read, its last frame, `exited` in the logs) and in the ledger. It is never guessed from
+  a status: 137 is any `SIGKILL`, and `hog; echo done` exits 0 (F7, `fence::oom_killed`). A cgroup from the one-shot pool has
+  counted other commands' kills, so its count when it is given back is what the next command starts from; one whose count
+  cannot be read is not lent again. A job that ended while no execd ran left its count in its cgroup, where the restart reads
+  it. Where it cannot be counted (no named parent, no controller, an unfenced command) the member is absent, never `false`.
+  It sets no limit: who is killed, and when, is as without it. A job that loses a worker and runs on says so at its end.
+  `tests/cgroup_parent.rs` (red under `mut_oom_blames_next`).
 
 - **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per

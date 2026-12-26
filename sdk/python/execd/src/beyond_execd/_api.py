@@ -79,6 +79,8 @@ class ExecResult(Struct, frozen=True, kw_only=True):
     """Standard base64, exact bytes."""
     timed_out: bool | None = None
     """`true` when `timeout_ms` ended the command. Absent otherwise: a program can exit 124 by itself."""
+    oom_killed: bool | None = None
+    """`true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."""
     background: list[ExecResultBackgroundItem] | None = None
     """Present only when the command left processes running. A one-shot is one-shot: every process it started that was still alive when it ended, in its group or gone from it by `setsid`, was killed before this answer. Run a server as a job (`POST /jobs`) instead."""
 
@@ -105,6 +107,8 @@ class Frame(Struct, frozen=True, kw_only=True):
     """Final frame: this signal killed it."""
     timed_out: bool | None = None
     """Final frame: `timeout_ms` hit; the group is already killed."""
+    oom_killed: bool | None = None
+    """Final frame. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."""
     ended: int | None = None
     """Final job frame: epoch second the job ended."""
     error: str | None = None
@@ -173,6 +177,8 @@ class Job(Struct, frozen=True, kw_only=True):
     """Exit code (128+S when signalled); null while running."""
     signal: int | None = None
     """Present when a signal killed the shell."""
+    oom_killed: bool | None = None
+    """Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."""
     started: int
     """Epoch seconds."""
     ended: int
@@ -304,6 +310,8 @@ class JobOutput(Struct, frozen=True, kw_only=True):
     state: str
     code: int | None
     signal: int | None = None
+    oom_killed: bool | None = None
+    """Once the job has ended. `true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."""
     offset: int
     """Where `data` starts: the requested offset, clamped up to the oldest retained byte."""
     end: int
@@ -407,6 +415,8 @@ class LogExited(Struct, frozen=True, kw_only=True, tag_field="type", tag="exited
     """The exit code; -1 when none is known."""
     signal: int | None = None
     """The signal that killed the job."""
+    oom_killed: bool | None = None
+    """`true`: the kernel killed at least one of its processes because memory ran out, whatever the exit code says. `false`: it killed none for that. Absent when it could not be counted."""
     scope: str | None = None
     """With `all_scopes`: the job's scope."""
 

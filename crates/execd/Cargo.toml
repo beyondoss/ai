@@ -107,6 +107,9 @@ mut_upload_crash_forgotten = [] # a restart does not finish an interrupted archi
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
 mut_archive_retire_trusts_unsynced = [] # an upload is over once its stage or record is gone, synced or not (`tests/file_commit_model.rs`)
 mut_archive_replay_ignores_stage = []
+mut_oom_blames_next = [
+  "beyond-execd-jobs/mut_oom_blames_next",
+] # an earlier command's kill in a kept cgroup is told of the next one (F7)
 mut_unfenced_start_unnamed = [
   "beyond-execd-jobs/mut_unfenced_start_unnamed",
 ] # an unkeyed start with no cgroup writes nothing before its spawn

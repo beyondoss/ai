@@ -23,6 +23,8 @@ pub struct Config {
     pub jobs_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub cgroup_parent: Option<PathBuf>,
+    /// `EXECD_CGROUP_MEMORY`: see `Options::cgroup_memory`.
+    pub cgroup_memory: bool,
     /// `EXECD_TERMINALS_MAX`: a cap on open terminals, for tests (see `Options::terminals_max`).
     pub terminals_max: Option<usize>,
     /// `EXECD_JOB_OUTPUT_MS`, `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX`, `EXECD_JOB_ENTRY_MS`:
@@ -56,6 +58,7 @@ execd takes no arguments; it is configured by environment variables:
   EXECD_JOBS_DIR                  where a kept job's last 8 MiB of output is spooled (default $TMPDIR, else /tmp)
   EXECD_STATE_DIR                 where the jobs ledger and each job's output files are kept, so a restart (SIGHUP) of execd leaves its jobs running and finds them; a stop (SIGTERM) always ends them (default none: a restart kills them too; use a tmpfs directory)
   EXECD_CGROUP_PARENT             a cgroup2 directory everything execd starts is born under; execd refuses to start if it cannot use it (default: execd's own cgroup)
+  EXECD_CGROUP_MEMORY             1|true|0|false: with EXECD_CGROUP_PARENT, count memory for each command and job, which then say whether they ran out of it (oom_killed); nothing else may run in that cgroup itself (default 0)
   EXECD_LOG                       off, error, warn, info, debug or trace (default info)
   EXECD_WORKER_THREADS            1 (default) one thread, 0 a worker per CPU, N workers
   EXECD_MAX_STREAMS               the most requests in flight, each over its limit answered 503: unset sizes it from the descriptor limit, 0 no cap
@@ -101,6 +104,7 @@ pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
         jobs_dir: get("EXECD_JOBS_DIR").map(PathBuf::from),
         state_dir: get("EXECD_STATE_DIR").map(PathBuf::from),
         cgroup_parent: get("EXECD_CGROUP_PARENT").map(PathBuf::from),
+        cgroup_memory: boolean("EXECD_CGROUP_MEMORY", get("EXECD_CGROUP_MEMORY"))?,
         terminals_max: number("EXECD_TERMINALS_MAX", get("EXECD_TERMINALS_MAX"))?,
         running_bytes: number::<u64>("EXECD_JOBS_RUNNING_BYTES", get("EXECD_JOBS_RUNNING_BYTES"))?
             .unwrap_or(execd::RUNNING_BYTES),
@@ -239,6 +243,7 @@ mod tests {
             ("EXECD_MAX_RESPONSE_BYTES", "1024"),
             ("EXECD_JOBS_DIR", "/var/jobs"),
             ("EXECD_CGROUP_PARENT", "/sys/fs/cgroup/work"),
+            ("EXECD_CGROUP_MEMORY", "1"),
             ("EXECD_LOG", "debug"),
             ("EXECD_WORKER_THREADS", "0"),
             ("EXECD_IDLE_TIMEOUT_MS", "1500"),
@@ -253,6 +258,7 @@ mod tests {
         assert_eq!(c.max_response_bytes, 1024);
         assert_eq!(c.jobs_dir, Some("/var/jobs".into()));
         assert_eq!(c.cgroup_parent, Some("/sys/fs/cgroup/work".into()));
+        assert!(c.cgroup_memory);
         assert_eq!(c.log_level, Level::Debug);
         assert_eq!(c.worker_threads, 0);
         assert_eq!(c.idle_timeout, Some(Duration::from_millis(1500)));

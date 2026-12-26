@@ -1,8 +1,9 @@
 //! `EXECD_CGROUP_PARENT`: everything execd starts for a caller is born under the named cgroup, and
 //! none of it in execd's own; execd refuses to start on a cgroup it cannot use; and a protected
-//! execd (a lowered `oom_score_adj`) hands none of its protection on. Runs execd as root (the CI's
+//! execd (a lowered `oom_score_adj`) hands none of its protection on. With `EXECD_CGROUP_MEMORY` a command
+//! and a job say whether they ran out of memory, and everything still starts there. Runs execd as root (the CI's
 //! and this host's `sudo -n`) and fails when it cannot: a test that lacks its environment never
-//! skips. Red under `mut_unfenced_left_outside` and `mut_oom_score_inherited`.
+//! skips. Red under `mut_unfenced_left_outside`, `mut_oom_score_inherited` and `mut_oom_blames_next`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
@@ -45,6 +46,18 @@ impl Parent {
         Self(dir)
     }
 
+    /// One whose processes have 64 MiB between them, as a sandbox's have its memory. Its children are not
+    /// counted: that is for execd to turn on.
+    fn small() -> Self {
+        let p = Self::new();
+        assert!(sudo(&format!(
+            "echo +memory > /sys/fs/cgroup/cgroup.subtree_control; echo 64M > {0}/memory.max; \
+             [ ! -e {0}/memory.swap.max ] || echo 0 > {0}/memory.swap.max",
+            p.path()
+        )));
+        p
+    }
+
     fn path(&self) -> &str {
         self.0.to_str().unwrap()
     }
@@ -52,6 +65,13 @@ impl Parent {
     /// As `/proc/<pid>/cgroup` names it.
     fn rel(&self) -> String {
         format!("0::/{}", self.0.file_name().unwrap().to_str().unwrap())
+    }
+}
+
+impl Parent {
+    /// Where what has no cgroup of its own is born.
+    fn shared(&self) -> String {
+        format!("{}/execd-shared", self.rel())
     }
 }
 
@@ -112,7 +132,7 @@ fn assert_born(what: &str, said: &str, parent: &Parent, job: bool) {
     let want = if job {
         format!("{}/job-", parent.rel())
     } else {
-        parent.rel()
+        parent.shared()
     };
     let ok = if job {
         cgroup.starts_with(&want)
@@ -171,9 +191,16 @@ async fn rest(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> (u16, 
 
 #[tokio::test]
 async fn everything_execd_starts_is_born_under_the_named_parent() {
-    let parent = Parent::new();
+    // Counted or not, everything starts, and in the same places.
+    for memory in ["0", "1"] {
+        everything_is_born_under(&[("EXECD_CGROUP_MEMORY", memory)]).await;
+    }
+}
+
+async fn everything_is_born_under(settings: &[(&str, &str)]) {
+    let parent = Parent::small();
     let (fake, born) = fakes();
-    let e = start(&parent, fake.path(), &[]);
+    let e = start(&parent, fake.path(), settings);
     let addr = SocketAddr::V4(e.addr);
 
     let one = post(addr, &[], &json!({"command":"sh","args":["-c",WHERE]})).await;
@@ -249,12 +276,12 @@ async fn everything_execd_starts_is_born_under_the_named_parent() {
         );
     }
     for l in &lines {
-        // A command's `sh` is in its job's cgroup; a helper is in the parent itself.
+        // A command's `sh` is in its job's cgroup; a helper is in the shared one. None is in the parent itself.
         let mut f = l.split(' ');
         let (_, cgroup, oom) = (f.next(), f.next().unwrap(), f.next().unwrap());
         assert!(
-            cgroup.starts_with(&parent.rel()),
-            "born outside the parent: {l}"
+            cgroup.starts_with(&format!("{}/job-", parent.rel())) || cgroup == parent.shared(),
+            "born elsewhere: {l}"
         );
         assert_eq!(oom, "0", "inherited execd's oom_score_adj: {l}");
     }
@@ -300,7 +327,7 @@ async fn the_run_as_file_helper_is_born_under_the_named_parent() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     let cgroup = std::fs::read_to_string(helper.join("cgroup")).unwrap();
-    assert_eq!(cgroup.trim(), parent.rel(), "the helper's cgroup");
+    assert_eq!(cgroup.trim(), parent.shared(), "the helper's cgroup");
     let oom = std::fs::read_to_string(helper.join("oom_score_adj")).unwrap();
     assert_eq!(oom.trim(), "0", "the helper's oom_score_adj");
     drop(sock);
@@ -364,12 +391,202 @@ fn execd_refuses_to_start_on_a_parent_it_cannot_use() {
     refused(tmp.path().to_str().unwrap());
     refused("/sys/fs/cgroup/execd-no-such-cgroup");
     refused("relative");
-    // Controllers enabled for its children: no process can join it.
-    let parent = Parent::new();
-    // (A domain controller: `pids` or `cpu` would not stop it.)
-    assert!(sudo(&format!(
-        "echo +memory > /sys/fs/cgroup/cgroup.subtree_control; echo +memory > {}/cgroup.subtree_control",
-        parent.path()
-    )));
-    refused(parent.path());
+}
+
+/// Fills memory until something stops it: the last line of an endless input with none.
+const HOG: &str = "tail /dev/zero";
+
+async fn sh(addr: SocketAddr, script: &str) -> Value {
+    let a = post(addr, &[], &json!({"command":"sh","args":["-c",script]})).await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    a.json()
+}
+
+async fn job(addr: SocketAddr, mut op: Value, script: &str) -> Value {
+    op["scope"] = json!("s");
+    let a = post(
+        addr,
+        &[],
+        &json!({"command":"sh","args":["-c",script],"job":op}),
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    a.json()
+}
+
+/// The job's row once it ended.
+async fn ended(addr: SocketAddr, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let l = job(addr, json!({"op":"list"}), "").await;
+        let rows = l["jobs"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        if row["state"] == "ended" {
+            return row;
+        }
+        assert!(row.get("oom_killed").is_none(), "said while it runs: {row}");
+        assert!(Instant::now() < deadline, "{id} did not end: {row}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const MEMORY: (&str, &str) = ("EXECD_CGROUP_MEMORY", "1");
+
+/// A command says that the kernel killed something of it for want of memory, whatever it exits with, and
+/// nothing else says so: not another `SIGKILL`, not the next command in the same cgroup, not a neighbour.
+#[tokio::test]
+async fn a_command_that_ran_out_of_memory_says_so_and_no_other_does() {
+    let parent = Parent::small();
+    let (fake, _) = fakes();
+    let e = start(&parent, fake.path(), &[MEMORY]);
+    let addr = SocketAddr::V4(e.addr);
+    let own = "sed s/.*job/job/ /proc/self/cgroup";
+    for (script, code, oom) in [
+        (format!("{own}; exec {HOG}"), 137, true),
+        // The cgroup just used, with its kill counted.
+        (own.to_string(), 0, false),
+        (format!("{own}; {HOG}; echo after"), 0, true),
+        (format!("{own}; kill -9 $$"), 137, false),
+        (format!("{own}; exit 137"), 137, false),
+    ] {
+        let a = sh(addr, &script).await;
+        assert_eq!(
+            (&a["exit_code"], &a["oom_killed"]),
+            (&json!(code), &json!(oom)),
+            "{script}: {a}"
+        );
+    }
+    // The commands above ran in one cgroup, or the second and later say nothing about a kept one.
+    let (a, b) = (sh(addr, own).await, sh(addr, own).await);
+    assert_eq!(a["stdout"], b["stdout"], "not a kept cgroup");
+
+    for (script, oom) in [(HOG, true), ("exit 137", false), ("kill -9 $$", false)] {
+        let a = post(
+            addr,
+            &[],
+            &json!({"command":"sh","args":["-c",script],"stream":true}),
+        )
+        .await;
+        let frames = a.frames();
+        assert_eq!(
+            frames.last().unwrap()["oom_killed"],
+            json!(oom),
+            "{script}: {frames:?}"
+        );
+    }
+
+    let (beside, hog) = tokio::join!(sh(addr, "sleep 1"), sh(addr, HOG));
+    assert_eq!(hog["oom_killed"], json!(true), "{hog}");
+    assert_eq!(beside["oom_killed"], json!(false), "{beside}");
+}
+
+/// A job says it wherever its end is told, and still does after a restart, whether it ended before execd
+/// went away, after, or in between.
+#[tokio::test]
+async fn a_job_that_ran_out_of_memory_says_so_across_a_restart() {
+    let parent = Parent::small();
+    let (fake, _) = fakes();
+    let (state, jobs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let settings = [
+        ("EXECD_STATE_DIR", state.path().to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
+        MEMORY,
+    ];
+    let e = start(&parent, fake.path(), &settings);
+    let addr = SocketAddr::V4(e.addr);
+    let go = state.path().join("go");
+    let begin = |id: &'static str, script: String| async move {
+        let op = json!({"op":"start","id":id,"name":id,"hold":false});
+        job(addr, op, &script).await
+    };
+    begin("before", HOG.to_string()).await;
+    begin("fine", "exit 3".to_string()).await;
+    let expected = [("before", true), ("fine", false)];
+    for (id, oom) in expected {
+        let row = ended(addr, id).await;
+        assert_eq!(row["oom_killed"], json!(oom), "{row}");
+        let read = job(addr, json!({"op":"read","id":id,"offset":0,"max":1}), "").await;
+        assert_eq!(read["oom_killed"], json!(oom), "{read}");
+        let attach = json!({"command":"true","job":{"op":"attach","scope":"s","id":id,"offset":0}});
+        let frames = post(addr, &[], &attach).await.frames();
+        assert_eq!(
+            frames.last().unwrap()["oom_killed"],
+            json!(oom),
+            "{frames:?}"
+        );
+        let (status, logs) = rest(addr, "GET", &format!("/v1/logs?scope=s&job={id}"), b"").await;
+        let logs: Value = serde_json::from_slice(&logs).unwrap();
+        let entries = logs["entries"].as_array().unwrap();
+        let exited = entries.iter().find(|e| e["type"] == "exited").unwrap();
+        assert_eq!(
+            (status, &exited["oom_killed"]),
+            (200, &json!(oom)),
+            "{logs}"
+        );
+    }
+    // One ends while no execd runs, one once the next has adopted it.
+    let wait = |more: &str| {
+        format!(
+            "while [ ! -e {}{more} ]; do sleep 0.05; done; {HOG}",
+            go.display()
+        )
+    };
+    begin("between", wait("")).await;
+    begin("adopted", wait("2")).await;
+    assert!(sudo(&format!("kill -KILL {}", e.pid())));
+    std::fs::write(&go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !processes(&format!("{} ]", go.display())).is_empty() {
+        assert!(Instant::now() < deadline, "the job did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(e);
+    let e = start(&parent, fake.path(), &settings);
+    let addr = SocketAddr::V4(e.addr);
+    std::fs::write(state.path().join("go2"), "").unwrap();
+    for (id, oom) in expected
+        .into_iter()
+        .chain([("between", true), ("adopted", true)])
+    {
+        let row = ended(addr, id).await;
+        assert_eq!(row["oom_killed"], json!(oom), "{row}");
+    }
+}
+
+/// Where it cannot be counted nothing is claimed: not asked for, or refused by a parent that has a process of
+/// its own, which execd starts on all the same.
+#[tokio::test]
+async fn what_cannot_be_counted_is_not_said() {
+    for (settings, holds) in [(&[][..], false), (&[MEMORY][..], true)] {
+        let parent = Parent::small();
+        let mut inside = holds.then(|| {
+            Command::new("sudo")
+                .args(["-n", "sh", "-c"])
+                .arg(format!(
+                    "echo $$ > {}/cgroup.procs; exec sleep 60",
+                    parent.path()
+                ))
+                .spawn()
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while holds
+            && std::fs::read_to_string(parent.0.join("cgroup.procs"))
+                .unwrap()
+                .is_empty()
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (fake, _) = fakes();
+        let e = start(&parent, fake.path(), settings);
+        let a = sh(SocketAddr::V4(e.addr), HOG).await;
+        assert_eq!(a["exit_code"], json!(137), "{a}");
+        assert!(a.get("oom_killed").is_none(), "{a}");
+        drop(e);
+        drop(parent);
+        if let Some(p) = &mut inside {
+            p.wait().unwrap();
+        }
+    }
 }
