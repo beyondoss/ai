@@ -10,6 +10,7 @@ mod support;
 
 use std::os::unix::fs::MetadataExt as _;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use beyond_test_support::ports;
 use serde_json::{Value, json};
@@ -320,6 +321,16 @@ async fn it_starts_open_on_loopback_and_on_a_network_only_when_told_or_secured()
     let bearer = token("it_starts_op");
     // Loopback, no bearer: allowed, and loud.
     let open = Execd::start_on(ports::CHILD_LISTEN, &[], &[]);
+    // The port is open before the log is written; the warning comes before the `listening` line.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !open.log().contains(" listening listen=") {
+        assert!(
+            Instant::now() < deadline,
+            "never said it listens: {}",
+            open.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(open.log().contains("NO BEARER CONFIGURED"));
     // All interfaces with a bearer: allowed, and it answers 401 without it.
     let secured = Execd::start_on(ports::CHILD_LISTEN_ALL, &[], &[("EXECD_BEARER", &bearer)]);

@@ -120,6 +120,7 @@ error that names the variable and the value (exit 2), and so is any argument: ex
 | `EXECD_BEARER_FILE`          | unset                                              | a file holding the bearer token (mode 0600)                                                                                                                                                                                                                                      |
 | `EXECD_BEARER`               | unset                                              | the bearer token itself, a weaker way: execd re-execs to move it out of its environment, and refuses to start if it cannot                                                                                                                                                       |
 | `EXECD_INSECURE_NO_AUTH`     | `false`                                            | serve with no bearer on a non-loopback address; without it execd refuses to start                                                                                                                                                                                                |
+| `EXECD_ALLOW_ORIGINS`        | unset                                              | web origins whose pages may call execd from a browser (CORS), comma separated, or `*` alone, which needs a bearer; see [Browsers](#browsers-cors)                                                                                                                                |
 | `EXECD_RUN_AS`               | unset                                              | run every command as `user`, `uid`, `user:group` or `uid:gid` with the user's groups; execd must be root                                                                                                                                                                         |
 | `EXECD_MAX_RESPONSE_BYTES`   | 16 MiB                                             | most output one one-shot answer carries; match the agent's `--exec-max-response-bytes`                                                                                                                                                                                           |
 | `EXECD_JOBS_DIR`             | `$TMPDIR`, else `/tmp`                             | where a kept job's last 8 MiB of output is spooled, with a ledger too (in `execd-spool-<tag>/` there, which a restart finds); use a disk-backed directory                                                                                                                        |
@@ -137,6 +138,29 @@ error that names the variable and the value (exit 2), and so is any argument: ex
 | `EXECD_MAX_STREAMS`          | sized from `RLIMIT_NOFILE`                         | the most requests in flight; one more is answered `503` with `retry-after`. `0` is no cap                                                                                                                                                                                        |
 | `EXECD_RAISE_NOFILE`         | `1`                                                | raise the soft `RLIMIT_NOFILE` to the hard limit at start; `0` leaves the inherited one                                                                                                                                                                                          |
 | `EXECD_SHED_WHEN_OUT_OF_FDS` | `1`                                                | out of descriptors, answer the connections waiting in the kernel's queue `503`; `0` leaves them waiting, as before                                                                                                                                                               |
+
+## Browsers (CORS)
+
+By default execd sends no CORS header, so no web page on another origin can read its answers. To call it from a browser,
+list the pages' origins:
+
+```sh
+EXECD_ALLOW_ORIGINS=https://app.example.com,http://localhost:3000 EXECD_BEARER_FILE=/run/execd-bearer execd
+```
+
+An entry is an origin exactly as a browser sends it: `scheme://host` or `scheme://host:port`, lower case, with no path, no
+trailing slash and no default port. `*` alone allows every origin, and needs a bearer. Anything else stops the start.
+
+For a listed origin:
+
+- A preflight is answered `204` before authentication and before anything runs. It allows the asked method (at most 32
+  bytes) and headers (at most 1024 bytes of names) for 10 minutes; a longer ask is allowed nothing.
+- Every other answer, `401`s and streams included, carries `Access-Control-Allow-Origin` and
+  `Access-Control-Expose-Headers: *` (with `Vary: origin` unless the list is `*`).
+
+`Access-Control-Allow-Credentials` is never sent: the page passes the bearer in `Authorization`, and the request is
+authenticated as any other. An origin that is not listed gets nothing added. The `503` for running out of file
+descriptors, and answers to a request head hyper cannot parse, carry no CORS headers.
 
 ## The heartbeat interval
 

@@ -21,6 +21,7 @@ fn ctx() -> Arc<Ctx> {
     let activity = Arc::new(tokio::sync::watch::Sender::new(0));
     Arc::new(Ctx {
         opts: crate::Options::new("/"),
+        cors: crate::cors::Cors::Off,
         scrub: Vec::new(),
         jobs: Jobs::new(activity.clone(), Ledger::disabled()),
         spool: crate::spool::JobsDir::open(None, None).unwrap(),

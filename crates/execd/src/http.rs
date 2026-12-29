@@ -803,68 +803,17 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             peer: peer.clone(),
         });
         async move {
-            // The embedder's route hook sees a request after the authorizer and before anything
-            // reads it. A claimed request is not execd's work and is never counted, so a stream
-            // it holds open keeps neither the server nor its connection awake. A declined one is
-            // counted and handled as ever, with the authorizer's verdict already in hand.
-            let mut checked = false;
-            if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| {
-                !is_health(&req)
-                    && ctx
-                        .opts
-                        .route_hook_filter
-                        .is_none_or(|select| select(req.uri().path()))
-            }) {
-                if !authorized(&ctx, req.headers()) {
-                    crate::log_info!("request kind=auth status=401");
-                    let guard = InFlight::enter(&tracked, &ctx)
-                        .ok()
-                        .map(|g| Arc::new(Hold(Mutex::new(Some(g)))));
-                    let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
-                        crate::rest::ApiError::unauthorized().into_resp()
-                    } else {
-                        error_response(401, "unauthorized")
-                    };
-                    return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, guard)));
-                }
-                match hook(req) {
-                    Route::Claimed(answer) => {
-                        return Ok(answer.await.map(Tracked::claimed));
-                    }
-                    Route::Declined(r) => req = r,
-                }
-                checked = true;
-            }
-            // The health paths are not work: they neither count nor keep a connection awake.
-            let mut weak = None;
-            let guard = if is_health(&req) {
-                None
-            } else {
-                match InFlight::enter(&tracked, &ctx) {
-                    Ok(guard) => {
-                        let hold = Arc::new(Hold(Mutex::new(Some(guard))));
-                        weak = Some(Arc::downgrade(&hold));
-                        Some(hold)
-                    }
-                    Err(Admit::Retiring) => {
-                        // Intake is shut: only the host's `commit` and `reopen` are served, uncounted (they are
-                        // not work, and the gate is what they act on); everything else is `503`.
-                        let resp = route(ctx, req, checked, true, None).await;
-                        return Ok(resp.map(|b| Tracked::own(b, None)));
-                    }
-                    Err(_) => {
-                        let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
-                            overloaded_rest(&ctx)
-                        } else {
-                            overloaded(&ctx)
-                        };
-                        return Ok(resp.map(|b| Tracked::own(b, None)));
-                    }
-                }
+            let Some(origin) = ctx.cors.allow(req.headers()) else {
+                return Ok::<_, Infallible>(answer(ctx, tracked, req).await);
             };
-            let resp = route(ctx, req, checked, false, weak).await;
-            // The guard rides the body: a stream is in flight until its last frame is written.
-            Ok(resp.map(|b| Tracked::own(b, guard)))
+            // A preflight asks only whether the call may be made: it is not work, carries no credential and
+            // reaches nothing.
+            if let Some(resp) = ctx.cors.preflight(&req, &origin) {
+                return Ok(resp.map(|b| Tracked::own(b, None)));
+            }
+            let mut resp = answer(ctx.clone(), tracked, req).await;
+            ctx.cors.mark(resp.headers_mut(), origin);
+            Ok(resp)
         }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -934,6 +883,76 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             }
         }
     }
+}
+
+/// Everything a request gets but its CORS headers, a preflight from a listed origin excepted.
+async fn answer(
+    ctx: Arc<Ctx>,
+    tracked: Arc<ConnActivity>,
+    mut req: HttpRequest<Incoming>,
+) -> Response<Tracked> {
+    // The embedder's route hook sees a request after the authorizer and before anything
+    // reads it. A claimed request is not execd's work and is never counted, so a stream
+    // it holds open keeps neither the server nor its connection awake. A declined one is
+    // counted and handled as ever, with the authorizer's verdict already in hand.
+    let mut checked = false;
+    if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| {
+        !is_health(&req)
+            && ctx
+                .opts
+                .route_hook_filter
+                .is_none_or(|select| select(req.uri().path()))
+    }) {
+        if !authorized(&ctx, req.headers()) {
+            crate::log_info!("request kind=auth status=401");
+            let guard = InFlight::enter(&tracked, &ctx)
+                .ok()
+                .map(|g| Arc::new(Hold(Mutex::new(Some(g)))));
+            let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
+                crate::rest::ApiError::unauthorized().into_resp()
+            } else {
+                error_response(401, "unauthorized")
+            };
+            return resp.map(|b| Tracked::own(b, guard));
+        }
+        match hook(req) {
+            Route::Claimed(claimed) => {
+                return claimed.await.map(Tracked::claimed);
+            }
+            Route::Declined(r) => req = r,
+        }
+        checked = true;
+    }
+    // The health paths are not work: they neither count nor keep a connection awake.
+    let mut weak = None;
+    let guard = if is_health(&req) {
+        None
+    } else {
+        match InFlight::enter(&tracked, &ctx) {
+            Ok(guard) => {
+                let hold = Arc::new(Hold(Mutex::new(Some(guard))));
+                weak = Some(Arc::downgrade(&hold));
+                Some(hold)
+            }
+            Err(Admit::Retiring) => {
+                // Intake is shut: only the host's `commit` and `reopen` are served, uncounted (they are
+                // not work, and the gate is what they act on); everything else is `503`.
+                let resp = route(ctx, req, checked, true, None).await;
+                return resp.map(|b| Tracked::own(b, None));
+            }
+            Err(_) => {
+                let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
+                    overloaded_rest(&ctx)
+                } else {
+                    overloaded(&ctx)
+                };
+                return resp.map(|b| Tracked::own(b, None));
+            }
+        }
+    };
+    let resp = route(ctx, req, checked, false, weak).await;
+    // The guard rides the body: a stream is in flight until its last frame is written.
+    resp.map(|b| Tracked::own(b, guard))
 }
 
 /// The one unauthenticated answer's paths, read with GET or HEAD: `/livez` and its common name.

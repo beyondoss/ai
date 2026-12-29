@@ -18,6 +18,8 @@ pub struct Config {
     pub home: Option<PathBuf>,
     pub bearer_file: Option<PathBuf>,
     pub insecure_no_auth: bool,
+    /// `EXECD_ALLOW_ORIGINS`, comma separated: see `Options::allow_origins`, which `serve` checks.
+    pub allow_origins: Vec<String>,
     pub run_as: Option<String>,
     pub max_response_bytes: usize,
     pub jobs_dir: Option<PathBuf>,
@@ -53,6 +55,7 @@ execd takes no arguments; it is configured by environment variables:
   EXECD_BEARER_FILE               a file holding the bearer token every request must present (mode 0600 is best)
   EXECD_BEARER                    the bearer token itself, a weaker way than the file; execd refuses to start if it cannot move it out of the environment
   EXECD_INSECURE_NO_AUTH          1|true|0|false: serve with no bearer on a non-loopback address (default 0)
+  EXECD_ALLOW_ORIGINS             web origins whose pages may call execd from a browser (CORS), comma separated, or * alone, which needs a bearer (default none: no CORS headers)
   EXECD_RUN_AS                    run every command as user, uid, user:group or uid:gid; execd must be root
   EXECD_MAX_RESPONSE_BYTES        the most output one answer carries (default 16777216)
   EXECD_JOBS_DIR                  where a kept job's last 8 MiB of output is spooled (default $TMPDIR, else /tmp)
@@ -98,6 +101,9 @@ pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
         home: get("EXECD_HOME").map(PathBuf::from),
         bearer_file: get("EXECD_BEARER_FILE").map(PathBuf::from),
         insecure_no_auth: boolean("EXECD_INSECURE_NO_AUTH", get("EXECD_INSECURE_NO_AUTH"))?,
+        allow_origins: get("EXECD_ALLOW_ORIGINS")
+            .map(|v| v.split(',').map(|o| o.trim().to_string()).collect())
+            .unwrap_or_default(),
         run_as: get("EXECD_RUN_AS"),
         max_response_bytes: number("EXECD_MAX_RESPONSE_BYTES", get("EXECD_MAX_RESPONSE_BYTES"))?
             .unwrap_or(execd::MAX_RESPONSE_BYTES),

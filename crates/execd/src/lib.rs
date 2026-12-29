@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admit;
 mod answer;
+mod cors;
 mod decided;
 mod durable;
 mod exec;
@@ -311,6 +312,13 @@ pub struct Options {
     /// (the default, and the binary's only choice): nothing is granted and every `logs` request sees its own
     /// scope. Only the `logs` op consults it; no other op can read another scope.
     pub log_grant: Option<LogGrant>,
+    /// The web origins whose pages may call this server from a browser (CORS). Empty (the default): execd does
+    /// nothing about CORS. Each entry is an exact origin, `scheme://host[:port]` as a browser sends it, or the list
+    /// is `*` alone. A listed origin's preflight is answered `204` before authentication and before anything runs,
+    /// and every other answer to it, a refusal or a stream included, can be read by the page. Requests are still
+    /// authenticated, and `Access-Control-Allow-Credentials` is never sent. [`serve`] returns `InvalidInput` for a
+    /// malformed entry, for `*` beside others, and for `*` with no [`Self::bearer`] or [`Self::authorizer`].
+    pub allow_origins: Vec<String>,
     /// Allow [`serve`] with no bearer on a listener that is not loopback: anyone who can reach it
     /// runs commands. Off by default, so an embedding host cannot do it by forgetting the bearer.
     pub insecure_no_auth: bool,
@@ -434,6 +442,7 @@ impl Options {
             bearer: None,
             authorizer: None,
             log_grant: None,
+            allow_origins: Vec::new(),
             insecure_no_auth: false,
             heartbeat: HEARTBEAT_INTERVAL,
             run_as: None,
@@ -470,6 +479,7 @@ impl std::fmt::Debug for Options {
             .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
             .field("authorizer", &self.authorizer.is_some())
             .field("log_grant", &self.log_grant.is_some())
+            .field("allow_origins", &self.allow_origins)
             .field("insecure_no_auth", &self.insecure_no_auth)
             .field("heartbeat", &self.heartbeat)
             .field("run_as", &self.run_as)
@@ -593,6 +603,8 @@ impl Drop for Held {
 /// Everything a request handler shares.
 pub(crate) struct Ctx {
     pub opts: Options,
+    /// [`Options::allow_origins`], checked.
+    pub cors: cors::Cors,
     /// The environment variables no command may inherit: every `EXECD_*` execd was started with.
     pub scrub: Vec<std::ffi::OsString>,
     pub jobs: jobs::Jobs,
@@ -925,6 +937,10 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
             "Options::bearer and Options::authorizer are both set: choose one way to authenticate",
         ));
     }
+    let cors = cors::Cors::new(
+        &opts.allow_origins,
+        opts.bearer.is_some() || opts.authorizer.is_some(),
+    )?;
     // Before any command can be spawned: see `proc::release_signals`.
     proc::release_signals();
     proc::start_spares()?;
@@ -963,6 +979,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .bounded(opts.running_bytes, opts.job_output_retention as u64);
     let ctx = Arc::new(Ctx {
         opts,
+        cors,
         scrub,
         jobs,
         spool,

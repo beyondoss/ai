@@ -78,6 +78,7 @@ variables alone ([Configuration](#configuration)).
 | `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end (one that will not go is tried again at each later removal, and by the next start); every decision is `execd-jobs::fence`                                              |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
+| `src/cors.rs`                  | the CORS headers `Options::allow_origins` puts on answers, and the preflight                                                                                                                                                                                                                |
 | `src/spool.rs`                 | the jobs directory, each job's spool in it, and stale-directory cleanup                                                                                                                                                                                                                     |
 | `src/ledger.rs`                | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table, and each name's run high-water mark (`marks`), which outlives the rows                          |
 | `src/frame.rs`                 | streaming frame encoding                                                                                                                                                                                                                                                                    |
@@ -87,7 +88,7 @@ variables alone ([Configuration](#configuration)).
 
 execd has no command-line flags. It is configured by `EXECD_*` environment variables, each read once at startup in
 `src/config.rs` and nowhere else: `EXECD_LISTEN`, `EXECD_ROOT`, `EXECD_HOME`, `EXECD_BEARER_FILE`, `EXECD_BEARER`,
-`EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`, `EXECD_CGROUP_PARENT`,
+`EXECD_INSECURE_NO_AUTH`, `EXECD_ALLOW_ORIGINS`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`, `EXECD_CGROUP_PARENT`,
 `EXECD_CGROUP_MEMORY`, `EXECD_LOG`, `EXECD_WORKER_THREADS`, `EXECD_IDLE_TIMEOUT_MS`, and the four retention knobs `EXECD_JOB_OUTPUT_MS`,
 `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX` and `EXECD_JOB_ENTRY_MS` (the table is in the README; see "Ended jobs: retention").
 The pool that bounds off-loop disk work is not a variable: it is the constant `DISK_WRITERS` (eight), and the reasons for the number
@@ -1696,6 +1697,29 @@ cargo test -p beyond-execd --features mut_shutdown_signals_jobs --test restart #
 mise run verify:kernels -- --features mut_shutdown_signals_jobs               # red
 ```
 
+## Browsers (CORS)
+
+`Options::allow_origins` (`EXECD_ALLOW_ORIGINS`, comma separated) is empty by default, and execd then does nothing about
+CORS. `serve` checks it before anything starts (`cors.rs`) and returns `InvalidInput` for an entry that is not an origin as
+a browser sends it (it would never match and say nothing), for `*` beside other entries, and for `*` with neither a bearer
+nor an authorizer (`insecure_no_auth` included): every web page could then run commands on the machine.
+
+The decision is taken once per request, in the connection's service (`http.rs`), from its `Origin`. It names one origin and
+that origin is listed, or nothing about CORS happens.
+
+- **Preflight** (`OPTIONS` with `Access-Control-Request-Method`): answered `204` there, before the authorizer, the route
+  hook, admission and any read of a body. It is not work: it is not counted in flight. It echoes the method (at most 32
+  bytes) and the header list (at most 1024 bytes, one header), with `Access-Control-Max-Age: 600`; past a limit the `204`
+  allows nothing.
+- **Every other request**: `answer` produces the response as for any request, then `Access-Control-Allow-Origin`,
+  `Access-Control-Expose-Headers: *` and, for an exact list, `Vary: origin` are added to its head. That one place covers the
+  RPC, `/v1`, refusals, streams and the embedder's claimed answers, whose own `Access-Control-Allow-Credentials` is
+  removed.
+
+CORS is not authentication: it only lets a page read what the request's own credential got. Credentials mode is never
+allowed, so a browser attaches no cookie. Two answers never reach `answer` and carry no CORS header: the `503` written
+when execd is out of file descriptors, and hyper's own answer to a head it cannot parse.
+
 ## Security
 
 execd is remote code execution by design: whoever holds its bearer can run any command in the sandbox. Security here means
@@ -2603,6 +2627,9 @@ fn main() -> ExitCode {
 per request, before the body is read, inline on the connection's task, so it must be quick. Setting it together with `bearer` makes
 `serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener needs no bearer
 with it. The binary cannot supply a closure and is unchanged.
+
+**Browsers.** `Options::allow_origins` (see "Browsers (CORS)") also covers the route hook: a listed origin's preflight to
+a claimed path is answered by execd and never reaches the hook, and execd adds the CORS headers to the claimed answer.
 
 **Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op that sets `all_scopes`: `true` lets that request read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM).
 
