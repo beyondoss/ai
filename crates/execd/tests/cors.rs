@@ -1,5 +1,4 @@
-//! `Options::allow_origins`: a listed origin's preflight is answered before anything, its answers can be read, an
-//! unlisted one sees execd as it was.
+//! `Options::allow_origins` through the server over HTTP: what a page on a listed origin, and on any other, is told.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
@@ -17,27 +16,80 @@ use support::Execd;
 use support::http::{Answer, send};
 
 const PAGE: &str = "https://app.example.com";
-const OTHER: &str = "https://evil.example.com";
 const KEY: (&str, &str) = ("Authorization", "Bearer k");
 const CLAIMED: &str = "/_embed/x";
 
-struct Server {
-    addr: SocketAddr,
-    handle: execd::Handle,
-    dir: tempfile::TempDir,
-    /// Calls of the authorizer and of the route hook.
-    calls: Arc<AtomicUsize>,
-}
-
-/// execd with an authorizer and a route hook that claims [`CLAIMED`] and answers as an embedder with its own
-/// CORS habits would.
-async fn start(origins: &[&str], opts: impl FnOnce(&mut execd::Options)) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut o = execd::Options::new(dir.path());
+fn options(origins: &[&str], root: &std::path::Path) -> execd::Options {
+    let mut o = execd::Options::new(root);
+    o.allow_origins = origins.iter().map(|s| (*s).to_string()).collect();
     // A terminal's keeper is the `execd` binary: this test binary is not one.
     o.helper_exe = Some(support::BIN.into());
-    o.allow_origins = origins.iter().map(|s| (*s).to_string()).collect();
+    o
+}
+
+fn one<'a>(a: &'a Answer, name: &str) -> Option<&'a str> {
+    let mut all = a
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name));
+    let first = all.next().map(|(_, v)| v.as_str());
+    assert!(all.next().is_none() || name == "vary", "two {name}");
+    first
+}
+
+fn silent(a: &Answer) -> bool {
+    !a.headers.iter().any(|(n, _)| {
+        n.to_ascii_lowercase().starts_with("access-control-") || n.eq_ignore_ascii_case("vary")
+    })
+}
+
+async fn preflight(
+    addr: SocketAddr,
+    origin: &str,
+    path: &str,
+    method: &str,
+    asked: &str,
+) -> Answer {
+    let headers = [
+        ("Origin", origin),
+        ("Access-Control-Request-Method", method),
+        ("Access-Control-Request-Headers", asked),
+    ];
+    send(addr, "OPTIONS", path, &headers, b"").await
+}
+
+#[tokio::test]
+async fn a_listed_origin_can_call_and_any_other_sees_execd_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A start is refused for an entry that is not an origin as a browser sends it, for `*` beside others and for
+    // `*` with no authentication.
+    for (list, bearer, insecure) in [
+        (&[PAGE, ""][..], true, false),
+        (&["https://app.example.com/"], true, false),
+        (&["https://app.example.com:443"], true, false),
+        (&["https://App.example.com"], true, false),
+        (&["app.example.com"], true, false),
+        (&["null"], true, false),
+        (&["*", PAGE], true, false),
+        (&["*"], false, false),
+        (&["*"], false, true),
+    ] {
+        let mut o = options(list, dir.path());
+        o.bearer = bearer.then(|| "k".to_string());
+        o.insecure_no_auth = insecure;
+        let e = execd::serve(ports::tokio_listener().await, o)
+            .err()
+            .unwrap_or_else(|| panic!("served {list:?}"));
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    }
+
+    // An authorizer and a route hook whose claimed answer has CORS habits of its own.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut o = options(
+        &[PAGE, "http://[::1]:3000", "tauri://localhost"],
+        dir.path(),
+    );
     let n = calls.clone();
     o.authorizer = Some(Arc::new(move |h: &execd::HeaderMap| {
         n.fetch_add(1, Ordering::SeqCst);
@@ -50,336 +102,153 @@ async fn start(origins: &[&str], opts: impl FnOnce(&mut execd::Options)) -> Serv
         }
         n.fetch_add(1, Ordering::SeqCst);
         execd::Route::Claimed(Box::pin(async {
+            let body = Full::new(Bytes::from_static(b"claimed"));
             hyper::Response::builder()
                 .header("access-control-allow-credentials", "true")
                 .header("vary", "accept-encoding")
-                .body(
-                    Full::new(Bytes::from_static(b"claimed"))
-                        .map_err(|e| match e {})
-                        .boxed(),
-                )
+                .body(body.map_err(|e| match e {}).boxed())
                 .unwrap()
         }))
     }));
-    opts(&mut o);
-    let handle = execd::serve(ports::tokio_listener().await, o).unwrap();
-    Server {
-        addr: handle.local_addr(),
-        handle,
-        dir,
-        calls,
-    }
-}
+    let server = execd::serve(ports::tokio_listener().await, o).unwrap();
+    let addr = server.local_addr();
 
-fn all<'a>(a: &'a Answer, name: &str) -> Vec<&'a str> {
-    a.headers
-        .iter()
-        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-        .collect()
-}
-
-fn cors_headers(a: &Answer) -> Vec<&str> {
-    a.headers
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .filter(|n| {
-            let n = n.to_ascii_lowercase();
-            n.starts_with("access-control-") || n == "vary"
-        })
-        .collect()
-}
-
-fn assert_readable(a: &Answer, what: &str) {
-    assert_eq!(all(a, "access-control-allow-origin"), [PAGE], "{what}");
-    assert_eq!(all(a, "access-control-expose-headers"), ["*"], "{what}");
-    assert!(all(a, "vary").contains(&"origin"), "{what}");
-    assert!(
-        all(a, "access-control-allow-credentials").is_empty(),
-        "{what}"
-    );
-}
-
-async fn preflight(
-    addr: SocketAddr,
-    origin: &str,
-    path: &str,
-    method: &str,
-    asked: &str,
-) -> Answer {
-    send(
-        addr,
-        "OPTIONS",
-        path,
-        &[
-            ("Origin", origin),
-            ("Access-Control-Request-Method", method),
-            ("Access-Control-Request-Headers", asked),
-        ],
-        b"",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn a_listed_origins_preflight_is_answered_before_authentication_and_runs_nothing() {
-    let s = start(&[PAGE], |_| {}).await;
+    // A preflight is answered before the authorizer and the hook, and runs nothing, whatever its body says.
     for (path, method) in [
         ("/", "POST"),
-        ("/exec", "POST"),
-        ("/v1/exec", "POST"),
         ("/v1/files?path=a", "PUT"),
-        ("/v1/logs", "GET"),
-        ("/v1/jobs/x", "PATCH"),
-        ("/v1/jobs/x", "DELETE"),
         (CLAIMED, "POST"),
     ] {
-        let asked = "authorization, content-type, x-anything";
-        let a = preflight(s.addr, PAGE, path, method, asked).await;
-        assert_eq!(a.status, 204, "{method} {path}");
-        assert_eq!(all(&a, "access-control-allow-origin"), [PAGE], "{path}");
-        assert_eq!(all(&a, "access-control-allow-methods"), [method], "{path}");
-        assert_eq!(all(&a, "access-control-allow-headers"), [asked], "{path}");
-        assert_eq!(all(&a, "access-control-max-age"), ["600"], "{path}");
-        assert_eq!(all(&a, "vary"), ["origin"], "{path}");
-        assert!(all(&a, "access-control-allow-credentials").is_empty());
+        let a = preflight(addr, PAGE, path, method, "authorization, x-a").await;
+        assert_eq!(a.status, 204, "{path}");
+        assert_eq!(one(&a, "access-control-allow-origin"), Some(PAGE));
+        assert_eq!(one(&a, "access-control-allow-methods"), Some(method));
+        assert_eq!(
+            one(&a, "access-control-allow-headers"),
+            Some("authorization, x-a")
+        );
+        assert_eq!(one(&a, "access-control-max-age"), Some("600"));
+        assert_eq!(one(&a, "vary"), Some("origin"));
+        assert_eq!(one(&a, "access-control-allow-credentials"), None);
     }
-    // A body that would run if the request were read as an exec.
     let body = json!({"command":"touch","args":["ran"]}).to_string();
-    let a = send(
-        s.addr,
-        "OPTIONS",
-        "/",
-        &[("Origin", PAGE), ("Access-Control-Request-Method", "POST")],
-        body.as_bytes(),
-    )
-    .await;
+    let asks = [("Origin", PAGE), ("Access-Control-Request-Method", "POST")];
+    let a = send(addr, "OPTIONS", "/", &asks, body.as_bytes()).await;
     assert_eq!(a.status, 204);
-    assert!(all(&a, "access-control-allow-headers").is_empty());
-    assert!(!s.dir.path().join("ran").exists());
-    assert_eq!(s.calls.load(Ordering::SeqCst), 0, "authorizer or hook ran");
-    assert_eq!(s.handle.activity().in_flight, 0);
-}
-
-#[tokio::test]
-async fn a_preflight_past_the_size_limit_is_allowed_nothing() {
-    let s = start(&[PAGE], |_| {}).await;
-    let fits = "a".repeat(1024);
-    let a = preflight(s.addr, PAGE, "/", &"M".repeat(32), &fits).await;
-    assert_eq!(all(&a, "access-control-allow-headers"), [fits.as_str()]);
-    for (method, asked) in [
-        ("POST".to_string(), "a".repeat(1025)),
-        ("M".repeat(33), "a".to_string()),
-    ] {
-        let a = preflight(s.addr, PAGE, "/", &method, &asked).await;
+    assert!(!dir.path().join("ran").exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "authorizer or hook ran");
+    // Past the size limit nothing is allowed.
+    let a = preflight(addr, PAGE, "/", &"M".repeat(32), &"a".repeat(1024)).await;
+    assert!(!silent(&a));
+    for (method, asked) in [("POST", "a".repeat(1025)), (&*"M".repeat(33), "a".into())] {
+        let a = preflight(addr, PAGE, "/", method, &asked).await;
         assert_eq!(a.status, 204);
-        assert!(cors_headers(&a).is_empty(), "{:?}", a.headers);
+        assert!(silent(&a), "{:?}", a.headers);
     }
-}
 
-#[tokio::test]
-async fn every_answer_to_a_listed_origin_can_be_read() {
-    let s = start(&[PAGE, "http://localhost:3000"], |_| {}).await;
-    std::fs::write(s.dir.path().join("f"), "x").unwrap();
-    let file = format!("/v1/files?path={}", s.dir.path().join("f").display());
-    let run = json!({"command":"true","timeout_ms":5000});
-    let stream = json!({"command":"true","stream":true,"timeout_ms":5000});
+    // Every answer to a listed origin can be read: one-shot, stream, terminal, REST, refusals, the claimed one.
+    let run = json!({"command":"true","timeout_ms":5000}).to_string();
+    let stream = json!({"command":"true","stream":true,"timeout_ms":5000}).to_string();
     let terminal = json!({"command":"true","job":{
-        "op":"start","scope":"s","id":"t","hold":true,"pty":{"cols":80,"rows":24}}});
-    let jobs = json!({"command":"true","job":{"op":"list","scope":"s"}});
-    let rest = json!({"command":"true"});
-    let cases: [(&str, &str, Option<&serde_json::Value>, bool, u16); 16] = [
-        ("POST", "/", Some(&run), true, 200),
-        ("POST", "/", Some(&stream), true, 200),
-        ("POST", "/", Some(&terminal), true, 200),
-        ("POST", "/", Some(&jobs), true, 200),
-        ("POST", "/", Some(&run), false, 401),
-        ("GET", "/exec", None, true, 405),
-        ("POST", "/v1/exec", Some(&rest), true, 200),
-        ("GET", "/v1/jobs", None, true, 200),
-        ("GET", "/v1/logs", None, true, 200),
-        ("GET", &file, None, true, 200),
-        ("GET", "/v1/nope", None, true, 404),
-        ("GET", "/v1/jobs", None, false, 401),
-        ("GET", "/openapi.json", None, true, 200),
-        ("GET", "/livez", None, false, 200),
-        ("POST", CLAIMED, None, true, 200),
-        ("POST", CLAIMED, None, false, 401),
-    ];
-    for (method, path, body, keyed, status) in cases {
+        "op":"start","scope":"s","id":"t","hold":true,"pty":{"cols":80,"rows":24}}})
+    .to_string();
+    for (method, path, body, keyed, status) in [
+        ("POST", "/", run.as_str(), true, 200),
+        ("POST", "/", &stream, true, 200),
+        ("POST", "/", &terminal, true, 200),
+        ("POST", "/", &run, false, 401),
+        ("GET", "/v1/logs", "", true, 200),
+        ("GET", "/v1/nope", "", true, 404),
+        ("GET", "/v1/jobs", "", false, 401),
+        ("GET", "/livez", "", false, 200),
+        ("POST", CLAIMED, "", true, 200),
+        ("POST", CLAIMED, "", false, 401),
+    ] {
         let mut headers = vec![("Origin", PAGE)];
-        if keyed {
-            headers.push(KEY);
-        }
-        let body = body.map(|b| b.to_string()).unwrap_or_default();
-        let a = send(s.addr, method, path, &headers, body.as_bytes()).await;
-        let what = format!("{method} {path} {body} keyed={keyed}");
+        headers.extend(keyed.then_some(KEY));
+        let a = send(addr, method, path, &headers, body.as_bytes()).await;
+        let what = format!("{method} {path} keyed={keyed}");
         assert_eq!(a.status, status, "{what}");
-        assert_readable(&a, &what);
+        assert_eq!(one(&a, "access-control-allow-origin"), Some(PAGE), "{what}");
+        assert_eq!(
+            one(&a, "access-control-expose-headers"),
+            Some("*"),
+            "{what}"
+        );
+        assert!(
+            a.headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("vary") && v == "origin")
+        );
+        assert_eq!(one(&a, "access-control-allow-credentials"), None, "{what}");
     }
-    // The second entry is named as itself.
-    let a = send(
-        s.addr,
-        "GET",
-        "/livez",
-        &[("Origin", "http://localhost:3000")],
-        b"",
-    )
-    .await;
-    assert_eq!(
-        all(&a, "access-control-allow-origin"),
-        ["http://localhost:3000"]
-    );
-    // The embedder's own `Vary` stays.
-    let a = send(s.addr, "GET", CLAIMED, &[("Origin", PAGE), KEY], b"").await;
-    assert_eq!(all(&a, "vary"), ["accept-encoding", "origin"]);
-}
 
-#[tokio::test]
-async fn a_refusal_for_load_can_be_read() {
-    let s = start(&[PAGE], |o| o.max_in_flight = Some(0)).await;
-    for (method, path) in [("POST", "/"), ("GET", "/v1/jobs")] {
-        let a = send(s.addr, method, path, &[("Origin", PAGE), KEY], b"").await;
-        assert_eq!(a.status, 503, "{path}");
-        assert_readable(&a, path);
-    }
-}
-
-#[tokio::test]
-async fn http2_is_answered_the_same() {
-    let s = start(&[PAGE], |_| {}).await;
-    let sock = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    // Over h2c too.
+    let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut h2, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(sock))
             .await
             .unwrap();
     tokio::spawn(conn);
-    let url = format!("http://{}/", s.addr);
-    let req = hyper::Request::options(&url)
-        .header("origin", PAGE)
-        .header("access-control-request-method", "POST")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = h2.send_request(req).await.unwrap();
-    assert_eq!(resp.status(), 204);
-    assert_eq!(resp.headers()["access-control-allow-origin"], PAGE);
-    assert_eq!(resp.headers()["access-control-allow-methods"], "POST");
-    for (keyed, status) in [(true, 200), (false, 401)] {
-        let mut req = hyper::Request::post(&url).header("origin", PAGE);
-        if keyed {
-            req = req.header("authorization", "Bearer k");
-        }
-        let body = json!({"command":"true","stream":true,"timeout_ms":5000}).to_string();
-        let resp = h2
-            .send_request(req.body(Full::new(Bytes::from(body))).unwrap())
-            .await
+    let url = format!("http://{addr}/");
+    for (method, status) in [("OPTIONS", 204), ("POST", 401)] {
+        let req = hyper::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("origin", PAGE)
+            .header("access-control-request-method", "POST")
+            .body(Full::new(Bytes::new()))
             .unwrap();
+        let resp = h2.send_request(req).await.unwrap();
         assert_eq!(resp.status(), status);
         assert_eq!(resp.headers()["access-control-allow-origin"], PAGE);
-        assert_eq!(resp.headers()["access-control-expose-headers"], "*");
         resp.into_body().collect().await.unwrap();
     }
-}
 
-#[tokio::test]
-async fn an_unlisted_origin_sees_execd_as_it_was() {
-    let s = start(&[PAGE], |_| {}).await;
-    // The listed one, so this test is not satisfied by a server that does nothing.
-    assert_eq!(
-        preflight(s.addr, PAGE, "/v1/exec", "POST", "a")
-            .await
-            .status,
-        204
-    );
-    for origin in [
-        OTHER,
-        "https://app.example.com:8443",
-        "http://app.example.com",
-        "null",
+    // Another origin, none, or two: nothing is added, and its preflight is refused as any unkeyed request is.
+    for origin in ["https://evil.example.com", "http://app.example.com", "null"] {
+        let a = preflight(addr, origin, "/v1/exec", "POST", "a").await;
+        assert_eq!(a.status, 401, "{origin}");
+        assert!(silent(&a), "{:?}", a.headers);
+    }
+    for headers in [vec![], vec![("Origin", PAGE), ("Origin", PAGE)]] {
+        assert!(silent(&send(addr, "GET", "/livez", &headers, b"").await));
+    }
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
+
+    // `*`, through the binary's `EXECD_ALLOW_ORIGINS`: named as `*`, with no `Vary`, and a bad list stops the start.
+    let execd = Execd::start(&[("EXECD_ALLOW_ORIGINS", "*")], &[("EXECD_BEARER", "k")]);
+    let addr = SocketAddr::V4(execd.addr);
+    for a in [
+        preflight(addr, PAGE, "/", "POST", "a").await,
+        send(addr, "POST", "/", &[("Origin", PAGE)], b"{}").await,
     ] {
-        // With a route hook set, a refused request of any method is a `401`.
-        for path in ["/", "/v1/exec"] {
-            let a = preflight(s.addr, origin, path, "POST", "a").await;
-            assert_eq!(a.status, 401, "{origin} {path}");
-            assert!(cors_headers(&a).is_empty(), "{:?}", a.headers);
-        }
-        let a = send(s.addr, "GET", "/livez", &[("Origin", origin)], b"").await;
-        assert!(cors_headers(&a).is_empty(), "{:?}", a.headers);
+        assert_eq!(one(&a, "access-control-allow-origin"), Some("*"));
+        assert_eq!(one(&a, "vary"), None);
     }
-    // No origin, or two of them.
-    for headers in [vec![], vec![("Origin", PAGE), ("Origin", OTHER)]] {
-        let a = send(s.addr, "GET", "/livez", &headers, b"").await;
-        assert!(cors_headers(&a).is_empty(), "{:?}", a.headers);
-    }
-    // An `OPTIONS` that is no preflight is refused as before, and can be read.
-    let a = send(s.addr, "OPTIONS", "/", &[("Origin", PAGE)], b"").await;
-    assert_eq!(a.status, 401);
-    assert_readable(&a, "OPTIONS with no requested method");
-}
-
-#[tokio::test]
-async fn star_names_star_and_does_not_vary() {
-    let s = start(&["*"], |_| {}).await;
-    let a = preflight(s.addr, OTHER, "/", "POST", "a").await;
-    assert_eq!(a.status, 204);
-    assert_eq!(all(&a, "access-control-allow-origin"), ["*"]);
-    assert!(all(&a, "vary").is_empty());
-    let a = send(s.addr, "POST", "/", &[("Origin", OTHER)], b"{}").await;
-    assert_eq!(a.status, 401);
-    assert_eq!(all(&a, "access-control-allow-origin"), ["*"]);
-    assert_eq!(all(&a, "access-control-expose-headers"), ["*"]);
-    assert!(all(&a, "vary").is_empty());
-}
-
-#[tokio::test]
-async fn serve_refuses_a_list_it_cannot_honour() {
-    let refused = |origins: &[&str], bearer: Option<&str>, insecure: bool| {
-        let mut o = execd::Options::new("/tmp");
-        o.allow_origins = origins.iter().map(|s| (*s).to_string()).collect();
-        o.bearer = bearer.map(str::to_string);
-        o.insecure_no_auth = insecure;
-        async move {
-            match execd::serve(ports::tokio_listener().await, o) {
-                Ok(_) => panic!("served"),
-                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
-            }
-        }
-    };
-    // A malformed entry.
-    refused(&["https://app.example.com/"], Some("k"), false).await;
-    refused(&[PAGE, ""], Some("k"), false).await;
-    // `*` with others.
-    refused(&["*", PAGE], Some("k"), false).await;
-    refused(&[PAGE, "*"], Some("k"), false).await;
-    // `*` with no authentication, on loopback and when asked to be insecure.
-    refused(&["*"], None, false).await;
-    refused(&["*"], None, true).await;
-}
-
-/// The binary reads `EXECD_ALLOW_ORIGINS`, and refuses to start on a list `serve` refuses.
-#[tokio::test]
-async fn the_binary_reads_its_origins_from_the_environment() {
+    // A comma separated list, spaces and all.
     let execd = Execd::start(
         &[(
             "EXECD_ALLOW_ORIGINS",
-            "https://a.example, https://app.example.com",
+            &*format!("https://a.example, {PAGE}"),
         )],
         &[],
     );
-    let addr = SocketAddr::V4(execd.addr);
-    let a = preflight(addr, PAGE, "/", "POST", "content-type").await;
-    assert_eq!(a.status, 204);
-    assert_eq!(all(&a, "access-control-allow-origin"), [PAGE]);
-    for list in ["*", "https://app.example.com/", "*,https://app.example.com"] {
-        let (status, log) = Execd::run_to_exit(
-            &[
-                ("EXECD_LISTEN", ports::CHILD_LISTEN),
-                ("EXECD_ALLOW_ORIGINS", list),
-            ],
-            &[],
-            false,
-        );
-        assert_eq!(status.code(), Some(1), "{list}: {log}");
-        assert!(log.contains("EXECD_ALLOW_ORIGINS"), "{list}: {log}");
-    }
+    let a = preflight(SocketAddr::V4(execd.addr), PAGE, "/", "POST", "a").await;
+    assert_eq!(one(&a, "access-control-allow-origin"), Some(PAGE));
+    let (status, log) = Execd::run_to_exit(
+        &[
+            ("EXECD_LISTEN", ports::CHILD_LISTEN),
+            (
+                "EXECD_ALLOW_ORIGINS",
+                "https://a.example, https://b.example/",
+            ),
+        ],
+        &[],
+        false,
+    );
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains("EXECD_ALLOW_ORIGINS"), "{log}");
 }

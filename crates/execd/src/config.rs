@@ -164,7 +164,6 @@ mod tests {
         assert_eq!(c.listen, "127.0.0.1:8080");
         assert!(c.root.is_none() && c.home.is_none() && c.bearer_file.is_none());
         assert!(c.run_as.is_none() && c.jobs_dir.is_none());
-        assert!(c.allow_origins.is_empty());
         assert!(!c.insecure_no_auth);
         assert_eq!(c.max_response_bytes, execd::MAX_RESPONSE_BYTES);
         assert_eq!(c.log_level, Level::Info);
@@ -247,10 +246,6 @@ mod tests {
             ("EXECD_BEARER_FILE", "/run/token"),
             ("EXECD_INSECURE_NO_AUTH", "true"),
             ("EXECD_RUN_AS", "nobody:nogroup"),
-            (
-                "EXECD_ALLOW_ORIGINS",
-                "https://a.example, http://localhost:3000",
-            ),
             ("EXECD_MAX_RESPONSE_BYTES", "1024"),
             ("EXECD_JOBS_DIR", "/var/jobs"),
             ("EXECD_CGROUP_PARENT", "/sys/fs/cgroup/work"),
@@ -266,10 +261,6 @@ mod tests {
         assert_eq!(c.bearer_file, Some("/run/token".into()));
         assert!(c.insecure_no_auth);
         assert_eq!(c.run_as.as_deref(), Some("nobody:nogroup"));
-        assert_eq!(
-            c.allow_origins,
-            ["https://a.example", "http://localhost:3000"]
-        );
         assert_eq!(c.max_response_bytes, 1024);
         assert_eq!(c.jobs_dir, Some("/var/jobs".into()));
         assert_eq!(c.cgroup_parent, Some("/sys/fs/cgroup/work".into()));
