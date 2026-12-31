@@ -503,7 +503,12 @@ impl Jobs {
                     .map_or((0, 0), |t| (t.pts_rdev, t.pts_fs));
                 (j.k.pgid(), j.mark.clone(), ids, j.streams > 0)
             };
-            // The same members the kill path signals: the group and every marked process that left it.
+            // The same members the kill path signals: the group and every marked process that left it. Never the
+            // keeper, which rides the job's cgroup but is execd's: it always has more than the terminal to wait
+            // on, so a host that read it as a member would never find the terminal waiting.
+            let mut members = proc::job_members(pgid, &mark).unwrap_or_default();
+            let keeper = fence::of(&mark).and_then(|f| f.keeper());
+            members.retain(|&pid| Some(pid) != keeper);
             out.push(crate::Terminal {
                 scope,
                 id,
@@ -512,7 +517,7 @@ impl Jobs {
                 pts_fs: fs,
                 attached,
                 // None where they cannot be seen: a terminal with no member is never one that waits.
-                members: proc::job_members(pgid, &mark).unwrap_or_default(),
+                members,
             });
         }
         out
